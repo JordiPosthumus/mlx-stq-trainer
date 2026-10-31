@@ -249,8 +249,9 @@ def load_entry(d, length=None):
 
 # ---------------------------------------------------------------------------------------------------------------- model
 class Model:
-    def __init__(self, pack, layers=LAYERS):
+    def __init__(self, pack, layers=LAYERS, keep_attn_side=False):
         pack = Path(pack)
+        self.keep_attn_side = keep_attn_side
         self.cfg = json.loads((pack / "config.json").read_text())["text_config"]
         trunk = stq.quant_from_config(str(pack / "config.json"), "trunk_quant")
         expert = stq.quant_from_config(str(pack / "config.json"), "expert_quant")
@@ -268,7 +269,7 @@ class Model:
         block._tick("load_entry", t0)
         hs, pres, saved = [h], [pre], {}
         for L in self.layers:
-            layer = Layer(self.weights[L], scale, keep_ffn_side=keep)
+            layer = Layer(self.weights[L], scale, keep_ffn_side=keep, keep_attn_side=keep and self.keep_attn_side)
             outs, nxt, store = layer.forward(hs, pres, lora[L], state)
             if keep:
                 saved[L] = (hs, pres, store, layer)
@@ -292,7 +293,7 @@ class Model:
         block._tick("load_entry", t0)
         saved = {}
         for L in self.layers:
-            layer = Layer(self.weights[L], scale)
+            layer = Layer(self.weights[L], scale, keep_attn_side=self.keep_attn_side)
             outs, nxt, store = layer.forward(hs, pres, lora[L], state)
             saved[L] = (hs, pres, store, layer)
             hs, pres = outs, nxt

@@ -332,6 +332,8 @@ def main():
                     help="0 (default, round-0 14:45): eval at step 0, mid-epoch and end of each epoch only")
     ap.add_argument("--row-cap", type=int, default=6144)
     ap.add_argument("--smoke-cache", type=int, default=0)
+    ap.add_argument("--keep-attn-side", action="store_true",
+                    help="keep q/window/core per row for the backward (+~1.6 GB per 3k row; skips a recompute)")
     ap.add_argument("--rows-per-pass", type=int, default=1,
                     help="layer-major sub-batch size inside a step (shares expert reads; per-row grads, same fold)")
     ap.add_argument("--attempt", default=os.environ.get("KFORGE_ATTEMPT", "0"))
@@ -376,7 +378,7 @@ def main():
     sites = tuple(s for s in block.SITES if s in a.sites.split(","))
     base_identity = json.loads(Path(a.base_identity).read_text())["base_identity"]
     t0 = time.perf_counter()
-    model = T.Model(a.pack)
+    model = T.Model(a.pack, keep_attn_side=a.keep_attn_side) if a.keep_attn_side else T.Model(a.pack)
     if a.smoke_cache:
         groups = smoke_groups(roots, a.smoke_cache)
         val_groups = groups

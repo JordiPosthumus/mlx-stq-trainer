@@ -231,12 +231,15 @@ def expert_slots(idx_np, n_exp):
 # ---------- the layer ----------
 class Layer:
     def __init__(self, W: LayerWeights, scale: float, query_chunk=16, token_chunk=1024, expert_chunk=8,
-                 deterministic=True, keep_ffn_side=True):
+                 deterministic=True, keep_ffn_side=True, keep_attn_side=False):
         self.W, self.scale, self.qc, self.tc, self.ec = W, scale, query_chunk, token_chunk, expert_chunk
         self.deterministic = deterministic  # P1.6: atomics-free sparse-core window grads
         # keep the forward's (attn_pre, h_mid, xf, post2, comb2) for the backward instead of recomputing A1/core/A2/F1
         # (~160 MB per layer per 3k-token row; values identical: the kernels are deterministic). False = low-mem.
         self.keep_ffn_side = keep_ffn_side
+        # also keep (q, window, post, comb, core_out): skips the backward's second A1 + core recompute (~400 MB per layer
+        # per 3k-token row; off by default for memory)
+        self.keep_attn_side = keep_attn_side
         self.n_exp = W.config["n_routed_experts"]
 
     def _attention_core(self, q, window, state, r):
@@ -250,7 +253,7 @@ class Layer:
         Returns (h_outs, ffn_pres, store)."""
         W, n = self.W, len(hs)
         lora, _ = as_lora(lora)
-        xfs, mids, idxs, wts = [], [], [], []
+        xfs, mids, idxs, wts, attn_keep = [], [], [], [], []
         for r in range(n):
             t0 = time.perf_counter()
             q, window, attn_pre, post, comb, x, qr = A1(W, hs[r], pres[r], lora, self.scale)
@@ -263,6 +266,8 @@ class Layer:
             t0 = _tick("fwd_indexer", t0)
             core_out = self._attention_core(q, window, state, r)
             t0 = _tick("fwd_core", t0)
+            if self.keep_attn_side:
+                attn_keep.append((q, window, post, comb, core_out))
             del q, window
             h_mid = A2(W, core_out, hs[r], post, comb, lora, self.scale)
             xf, ffn_pre, post2, comb2 = F1(W, h_mid, attn_pre)
@@ -286,6 +291,8 @@ class Layer:
         store = {"moe_out": moe_outs, "idx": idxs, "w": wts, "slots": slots}
         if self.keep_ffn_side:
             store["ffn_side"] = [(m[4], m[0], xfs[r], m[1], m[2]) for r, m in enumerate(mids)]
+        if self.keep_attn_side:
+            store["attn_side"] = attn_keep
         return outs, [m[3] for m in mids], store
 
     def _moe_forward(self, slots, xs, ws):
@@ -378,9 +385,12 @@ class Layer:
             dhm = dhm_a + dhm_b  # bf16 + bf16 (torch autograd sums bf16 grads in bf16)
             ev(dhm, dattn_pre)
             t0 = _tick("bwd_shared_gate_F1", t0)
-            q, window, _, post, comb, _, _ = A1(W, hs[r], pres[r], lora, sc)  # recompute the attention side
-            ev(q, window, post, comb)
-            core_out = self._attention_core(q, window, state, r)
+            if "attn_side" in store:
+                q, window, post, comb, core_out = store["attn_side"][r]
+            else:
+                q, window, _, post, comb, _, _ = A1(W, hs[r], pres[r], lora, sc)  # recompute the attention side
+                ev(q, window, post, comb)
+                core_out = self._attention_core(q, window, state, r)
             outs = self._chunked_vjp(
                 lambda c0, oo, hh, pp, cc, *ps: A2(W, oo, hh, pp, cc, {**lora, **unflat(ps, lora, A2_SITES)}, sc,
                                                    start=c0),

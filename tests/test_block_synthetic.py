@@ -69,8 +69,8 @@ def _lora(W, r=4, seed=1):
     return d
 
 
-def _run(W, lora, keep, rows):
-    layer = Layer(W, 2.0, keep_ffn_side=keep)
+def _run(W, lora, keep, rows, keep_attn=False):
+    layer = Layer(W, 2.0, keep_ffn_side=keep, keep_attn_side=keep_attn)
     hs, pres = [x[0] for x in rows], [x[1] for x in rows]
     state = {k: [x[2][k][0] for x in rows] for k in rows[0][2]}
     outs, nxt, store = layer.forward(hs, pres, lora, state, select=False)
@@ -125,3 +125,14 @@ def test_per_row_sums_to_summed():
         for i in range(2):
             want = per[0][k][i] + per[1][k][i]
             assert mx.allclose(summed[k][i], want, rtol=1e-6, atol=1e-7), k
+
+
+def test_keep_attn_side_equals_recompute():
+    W = SynthW()
+    lora = _lora(W)
+    rows = [_inputs(9)]
+    a = _run(W, lora, True, rows, keep_attn=True)
+    b = _run(W, lora, False, rows, keep_attn=False)
+    assert _eq(a[0], b[0]) and _eq(a[2], b[2]) and _eq(a[3], b[3])
+    for k in a[4][0]:
+        assert _eq(a[4][0][k], b[4][0][k]), k
