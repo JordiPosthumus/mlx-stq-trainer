@@ -1,0 +1,102 @@
+{
+ "spec_sha256": {
+  "attention.py": "94e5a5161de48b6258ff7f0b64eac80e6333be0d6187d68a1b42c66842d79a6b",
+  "sparse.py": "b436296b2e3535ce8b979967febe2cc4d9cf6f9ff6084e9c295e9275381ff444",
+  "act_quant.py": "db5db65eb78e744fe9773c7f655420cc911e92d0fa082c5c052d4e69e90e039f"
+ },
+ "config": {
+  "index_n_heads": 32,
+  "index_head_dim": 128,
+  "index_topk": 512,
+  "compress_ratios": [
+   0,
+   0,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   2,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   0,
+   0,
+   0
+  ],
+  "candidate_block_size": 8,
+  "candidate_source_layer_id": 20,
+  "candidate_topk_blocks": 2048,
+  "index_source_layer_ids": [
+   2,
+   8,
+   14,
+   20,
+   24,
+   28,
+   32,
+   36
+  ],
+  "kv_source_layer_ids": [
+   2,
+   8,
+   14,
+   20
+  ],
+  "sliding_window": 128,
+  "qk_rope_head_dim": 64,
+  "rope_theta": 10000,
+  "compress_rope_theta": 160000,
+  "rope_scaling": {
+   "rope_type": "yarn",
+   "factor": 16,
+   "beta_fast": 32,
+   "beta_slow": 1,
+   "original_max_position_embeddings": 65536
+  },
+  "head_dim": 512
+ },
+ "cases": {
+  "rope": "8dc773d176c620722022fcaac7b8c5638398f8ce70457d134f7f564c984aba51",
+  "core": "87a9eb9252aa4cb6918462225dd5c8eacc7651c9752cc48b49d56fdead78f47e",
+  "select": "2d9d5338d70374b85532cf4a0efb8bd061d058f08a097450bc7dbdbac16d746b",
+  "indexer": "7b1fec61d243977888e5450b6de63a08a4623be09a64d32ed92e94a4b07d8cd2"
+ },
+ "rope_table_sha256_u": [
+  "d0ccecacd38897a04c9cf0fca7e4f8bdfb0999f69ad6755371234c9c1d226af9",
+  "0ba578cb5246d30a4a8ab75d167e5295731f9e06ca38cae5cb1eb51064637dd5"
+ ],
+ "rope_table_sha256_c": [
+  "0383ccfb582efe5ca8d29c84832017817943bbb9463fceab01085fbca3b4b43f",
+  "cdf8b4ad919a2a7342a37d81d20e4c8b7d641b916f7756d829930855e69c0637"
+ ]
+}

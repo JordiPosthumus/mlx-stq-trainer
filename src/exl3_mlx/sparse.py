@@ -1,0 +1,157 @@
+"""Sparse latent attention core and the frozen indexer's selection, ported from the spec (dsv41/sparse.py at
+docs/SPEC_PIN). Shapes here drop the batch axis (one row at a time, as the spec trains).
+
+Core (per query tile, _tile): each query attends to the causal sliding window (the last min(window, S) positions up
+to itself; pads read ZERO rows) plus the selected compressed rows (-1 = pad); keys = values = the latent; scores
+q.k / sqrt(D) in fp32; the per-head sink logit joins the softmax denominator only; out in q.dtype.
+Backward (sparse_attention_backward): recompute each tile; dq tile cast to q.dtype; window / compressed key gradients
+accumulate in fp32 over tiles (both K and V uses) and are cast ONCE at the end.
+
+Indexer selection (select_index_scores, consumer layers): causal mask, restrict to the packed candidate blocks, top-k
+with the low-position tie policy (stable argsort), invalid slots last, output SORTED ASCENDING with -1 padding.
+"""
+from __future__ import annotations
+
+import math
+
+import mlx.core as mx
+import numpy as np
+
+from .act_quant import quantize_activation
+from .gate import stable_topk_desc
+from .rope import rope
+
+NEG_INF = float("-inf")
+
+
+def _gather(values, idx):
+    """values [L, D], idx [Q, K] (negative = pad) -> [Q, K, D]; pads read 0 (not row 0)."""
+    g = mx.take(values, mx.maximum(idx, 0), axis=0)
+    return mx.where((idx >= 0)[..., None], g, mx.zeros((), dtype=values.dtype))
+
+
+def window_indices(start, count, length, window_size):
+    pos = mx.arange(start, start + count)
+    width = min(window_size, length)
+    wi = mx.maximum(pos[:, None] - width + 1, 0) + mx.arange(width)[None, :]
+    return mx.where(wi <= pos[:, None], wi, -1)
+
+
+def _tile(q, window, compressed, selected, sink, start, window_size):
+    """q [Qc, H, D] (any dtype). Returns (out fp32, probs, sink_prob, keys fp32, wi, valid)."""
+    count, _, dim = q.shape
+    wi = window_indices(start, count, window.shape[0], window_size)
+    keys, valid = _gather(window, wi), wi >= 0
+    if selected.shape[-1]:
+        keys = mx.concatenate([keys, _gather(compressed, selected)], axis=1)
+        valid = mx.concatenate([valid, selected >= 0], axis=-1)
+    keys, qa = keys.astype(mx.float32), q.astype(mx.float32)
+    scores = (qa @ keys.transpose(0, 2, 1)) / math.sqrt(dim)  # [Qc, H, K]
+    scores = mx.where(valid[:, None, :], scores, NEG_INF)
+    extra = mx.broadcast_to(sink.astype(mx.float32)[None, :, None], (*scores.shape[:-1], 1))
+    all_probs = mx.softmax(mx.concatenate([scores, extra], axis=-1), axis=-1)
+    probs = all_probs[..., :-1]
+    out = probs @ keys  # [Qc, H, D]
+    return out, probs, all_probs[..., -1], keys, wi, valid
+
+
+def core_forward(q, window, compressed, selected, sink, window_size, query_chunk=16):
+    outs = []
+    for start in range(0, q.shape[0], query_chunk):
+        end = min(start + query_chunk, q.shape[0])
+        out = _tile(q[start:end], window, compressed, selected[start:end], sink, start, window_size)[0]
+        outs.append(out.astype(q.dtype))
+        mx.eval(outs[-1])
+    return mx.concatenate(outs, axis=0)
+
+
+def _scatter_add(acc, idx, values):
+    """acc [L, D] fp32 += values [Q, K, D] at idx [Q, K]; negative idx contribute nothing."""
+    v = mx.where((idx >= 0)[..., None], values, 0.0)
+    return acc.at[mx.maximum(idx, 0).reshape(-1)].add(v.reshape(-1, v.shape[-1]))
+
+
+def core_backward(cot, q, window, compressed, selected, sink, window_size, query_chunk=16, need_window=True):
+    """Manual VJP (the spec's sparse_attention_backward). Returns (dq [q.dtype], dwindow [window.dtype] or None)."""
+    raw_grad = mx.zeros(window.shape, dtype=mx.float32) if need_window else None
+    dq_parts = []
+    scale = 1.0 / math.sqrt(q.shape[-1])
+    for start in range(0, q.shape[0], query_chunk):
+        end = min(start + query_chunk, q.shape[0])
+        qt = q[start:end].astype(mx.float32)
+        dy = cot[start:end].astype(mx.float32)
+        _, p, _, keys, wi, _ = _tile(qt, window, compressed, selected[start:end], sink, start, window_size)
+        dp = dy @ keys.transpose(0, 2, 1)  # [Qc, H, K]
+        expectation = (p * dp).sum(axis=-1, keepdims=True)
+        ds = p * (dp - expectation)
+        dq_parts.append(((ds @ keys) * scale).astype(q.dtype))
+        if need_window:
+            dk = (ds.transpose(0, 2, 1) @ qt) * scale + p.transpose(0, 2, 1) @ dy  # [Qc, K, D]
+            raw_grad = _scatter_add(raw_grad, wi, dk[:, :wi.shape[-1]])
+        mx.eval(dq_parts[-1], *([raw_grad] if need_window else []))
+    dq = mx.concatenate(dq_parts, axis=0)
+    return dq, (raw_grad.astype(window.dtype) if need_window else None)
+
+
+# ---------- indexer selection (consumer layers: candidates restrict the scores) ----------
+def candidate_mask(packed, entries, block_size):
+    """uint8 [Q, P] -> bool [Q, entries] (block i = bit i%8 of byte i//8, LSB first)."""
+    nblocks = (entries + block_size - 1) // block_size
+    blocks = mx.arange(nblocks)
+    byte = mx.take(packed.astype(mx.int32), blocks // 8, axis=-1)
+    keep = ((byte >> (blocks % 8)) & 1) != 0
+    return mx.repeat(keep, block_size, axis=-1)[..., :entries]
+
+
+def select_index_scores(scores, visible, *, topk, block_size=8, candidates=None):
+    """scores [Q, E] fp32, visible [Q] -> int32 [Q, min(topk, E)] sorted ascending, -1 padding last."""
+    entries = scores.shape[-1]
+    scores = mx.where(mx.arange(entries)[None] < visible[:, None], scores, NEG_INF)
+    if candidates is not None and candidates.shape[-1]:
+        scores = mx.where(candidate_mask(candidates, entries, block_size), scores, NEG_INF)
+    k = min(topk, entries)
+    chosen = stable_topk_desc(scores, k).astype(mx.int32)  # argsort returns uint32; -1 padding needs int
+    valid = mx.take_along_axis(scores, chosen, axis=-1) > NEG_INF
+    chosen = mx.sort(mx.where(valid, chosen, entries), axis=-1)
+    return mx.where(chosen < entries, chosen, -1).astype(mx.int32)
+
+
+def indexer_query_weights(x, qr, iq_b_linear, weights_proj, config, start=0):
+    """fp4_e8m0 roped index queries [S, H, Dh] (dtype of the wq_b output) and fp32 head weights [S, H].
+    weights_proj is a bf16 dense frozen matmul whose output is rounded to x.dtype BEFORE widening (the spec's
+    MXFP8Linear-unquantized `x @ W^T` returning x.dtype, then .to(float32))."""
+    heads, dim = config["index_n_heads"], config["index_head_dim"]
+    s = x.shape[0]
+    query = iq_b_linear(mx.stop_gradient(qr)).reshape(s, heads, dim)
+    query = rope(query, config, start=start, compressed=True)
+    query = quantize_activation(query, "fp4_e8m0")
+    w = (mx.stop_gradient(x).astype(mx.float32) @ weights_proj.astype(mx.float32).T).astype(x.dtype).astype(mx.float32)
+    return query, w
+
+
+def indexer_select(query, weights, keys, candidates, config, layer_id, query_chunk=16):
+    """The discrete half (FrozenIndexer.select) for a CONSUMER layer (candidates given). Returns selected [S, K]."""
+    heads, dim = config["index_n_heads"], config["index_head_dim"]
+    s = query.shape[0]
+    keys32 = mx.stop_gradient(keys).astype(mx.float32)
+    out = []
+    ratio = config["compress_ratios"][layer_id]
+    for start in range(0, s, query_chunk):
+        end = min(start + query_chunk, s)
+        score = query[start:end].astype(mx.float32).reshape(-1, dim) @ keys32.T  # [(Qc*H), C]
+        score = mx.maximum(score.reshape(end - start, heads, -1), 0.0) * dim ** -0.5
+        score = (score * (weights[start:end, :, None] * heads ** -0.5)).sum(axis=1)  # [Qc, C]
+        visible = (mx.arange(start, end) + 1) // ratio
+        out.append(select_index_scores(score, visible, topk=config["index_topk"],
+                                       block_size=config.get("candidate_block_size", 8),
+                                       candidates=candidates[start:end]))
+        mx.eval(out[-1])
+    return mx.concatenate(out, axis=0)
+
+
+def sort_selected(sel):
+    """Rows sorted ascending with -1 padding last (for integer comparison with the spec)."""
+    s = np.asarray(sel).astype(np.int64)
+    big = np.iinfo(np.int64).max
+    t = np.sort(np.where(s < 0, big, s), axis=-1)
+    return np.where(t == big, -1, t)
