@@ -233,3 +233,15 @@ def test_linear_real_k_real_magnitude_rows(case):
         assert _per_row_rel_l2(got, ref) <= 1e-5, _per_row_rel_l2(got, ref)
         assert _bf16_within_1ulp(got, ref) >= 0.999, _bf16_within_1ulp(got, ref)
 
+
+
+def test_read_tensor_refuses_integer_dtypes():
+    """read_tensor is float-only: a U32/U8 code-word tensor must raise, not be numerically widened (lossy)."""
+    shard = PACK / "model-globals.safetensors"
+    if not shard.exists():
+        pytest.fail(f"{shard} missing (a missing pack is a failure, not a skip: R6)")
+    hdr = stq.st_header(str(shard))[1]
+    ints = [k for k, v in hdr.items() if k != "__metadata__" and v["dtype"] in ("U32", "U8", "U16", "I32")]
+    assert ints, "expected an integer tensor in model-globals (e.g. embed code words)"
+    with pytest.raises(TypeError):
+        stq.read_tensor(str(shard), ints[0])

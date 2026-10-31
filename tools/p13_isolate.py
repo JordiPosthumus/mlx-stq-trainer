@@ -17,7 +17,7 @@ from exl3_mlx.act_quant import quantize_activation  # noqa: E402
 from exl3_mlx.block import Layer, LayerWeights, expert_slots, lora_apply, shared_expert  # noqa: E402
 from exl3_mlx.hc import hc_post, hc_pre, rms_norm  # noqa: E402
 from exl3_mlx.rope import rope  # noqa: E402
-from exl3_mlx.sparse import core_forward  # noqa: E402
+from exl3_mlx.sparse import core_forward, indexer_query_weights, indexer_select  # noqa: E402
 
 
 def main():
@@ -69,6 +69,14 @@ def main():
                     compressed=True))
     check("wkv", W.wkv(x))
     check("window", quantize_activation(rope(rms_norm(r("wkv"), W.kv_norm, eps), cfg, start=0, compressed=True), "fp8"))
+    if W.index_source:
+        query, iw = indexer_query_weights(x, r("qr"), W.iq_b, W.idx_w, cfg)
+        check("indexer_query", query)
+        check("indexer_weights", iw)
+        sel, sc = indexer_select(r("indexer_query"), r("indexer_weights"), R["in.index_keys"][0],
+                                 R["in.candidates"][0], cfg, L, return_scores=True)
+        cmp.SCORES[f"L{L}.selected"] = np.array(sc)
+        check("selected", sel)
     shared_kv = R["in.shared_kv"][0]
     check("core", core_forward(r("q"), r("window"), shared_kv, r("selected"), W.sink, cfg["sliding_window"], 16))
     check("o_quant", quantize_activation(rope(r("core"), cfg, start=0, compressed=True, inverse=True).reshape(

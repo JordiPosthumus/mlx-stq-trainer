@@ -32,7 +32,7 @@ from .rope import rope
 from .sparse import core_backward, core_forward, indexer_query_weights, indexer_select
 from .stq_linear import stq_base
 
-STATS = {"evals": 0, "t_decode": 0.0, "t_read": 0.0, "bytes_read": 0}
+STATS = {"evals": 0, "t_decode": 0.0, "t_read": 0.0, "bytes_read": 0, "route_flips_recompute": 0}
 
 
 def ev(*xs):
@@ -172,8 +172,10 @@ def expert_slots(idx_np, n_exp):
 
 # ---------- the layer ----------
 class Layer:
-    def __init__(self, W: LayerWeights, scale: float, query_chunk=16, token_chunk=1024, expert_chunk=8):
+    def __init__(self, W: LayerWeights, scale: float, query_chunk=16, token_chunk=1024, expert_chunk=8,
+                 deterministic=True):
         self.W, self.scale, self.qc, self.tc, self.ec = W, scale, query_chunk, token_chunk, expert_chunk
+        self.deterministic = deterministic  # P1.6: atomics-free sparse-core window grads
         self.n_exp = W.config["n_routed_experts"]
 
     def _attention_core(self, q, window, state, r):
@@ -257,7 +259,9 @@ class Layer:
             del q, window
             h_mid = A2(W, core_out, hs[r], post, comb, ao, bo, sc)
             xf, _, post2, comb2 = F1(W, h_mid, attn_pre)
-            ev(h_mid, xf, post2, comb2, attn_pre)
+            idx2 = W.gate.select(W.gate.scores(xf))  # recompute must reproduce the taped routing (flip counter)
+            ev(h_mid, xf, post2, comb2, attn_pre, idx2)
+            STATS["route_flips_recompute"] += int(mx.any(idx2 != store["idx"][r], axis=-1).sum().item())
             del core_out
             ffn.append((attn_pre, h_mid, xf, post2, comb2))
             dmo, dhm_a, dp2, dc2 = self._chunked_vjp(lambda c0, a, b, c, d: F2(a, b, c, d),
@@ -287,7 +291,7 @@ class Layer:
                 [core_out, hs[r], post, comb, ao, bo], [dhm], param_idx=(4, 5))
             del core_out
             dq, dwin = core_backward(dcore, q, window, state["shared_kv"][r], state["selected"][r], W.sink,
-                                     W.config["sliding_window"], self.qc)
+                                     W.config["sliding_window"], self.qc, deterministic=self.deterministic)
             del q, window
             dh_b, dpre_lag, daq, dbq = self._chunked_vjp(
                 lambda c0, hh, pl, a_, b_: A1(W, hh, pl, a_, b_, sc, start=c0)[:5],

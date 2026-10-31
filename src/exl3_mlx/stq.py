@@ -289,9 +289,13 @@ def layer_group_sizes(path: str, layer: int, prefix: str = "model.layers", proj:
 
 
 def read_tensor(path: str, name: str) -> mx.array:
-    """A plain (non-trellis) pack tensor as fp32 (BF16 bits widened exactly; F16/F32 cast)."""
-    a = st_read(path, name)
+    """A plain (non-trellis) FLOAT pack tensor as fp32 (BF16 bits widened exactly; F16/F32 exact). Integer / packed
+    dtypes (U8/U16/U32/I32/F8 code words) raise: a numeric widen would be lossy for U32 code words - use st_read for
+    raw bits (prefix-builder finding, 2026-10-31)."""
     t = st_header(path)[1][name]
+    if t["dtype"] not in ("BF16", "F16", "F32"):
+        raise TypeError(f"read_tensor({name}): dtype {t['dtype']} is not a float tensor; use st_read for raw bits")
+    a = st_read(path, name)
     if t["dtype"] == "BF16":
         a = (a.astype(np.uint32) << 16).view(np.float32)
     return mx.array(a.reshape(t["shape"]).astype(np.float32))
