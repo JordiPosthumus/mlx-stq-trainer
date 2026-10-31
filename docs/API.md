@@ -100,3 +100,31 @@ API version: 1 (2026-10-31)
   - Determinism: the P1.6 deliverable. Until it lands, grads differ run to run by about 1e-4 rel.
 - Checkpoint layout for the LoRA weights plus Adam state: to be defined in P1.5 / R5, together with the run contract,
   which records the regime (arch, NAX off, dtype policy).
+
+## Orchestrator interface (agreed v0, 2026-10-31; implemented in P2, toy trainer by the orchestration agent)
+```python
+class Trainer:
+    @classmethod
+    def from_spec(cls, spec: dict, release: str, *, deterministic: bool = True) -> "Trainer": ...
+        # refuses a release / spec-pin / regime (arch, NAX, dtype policy) mismatch
+    def row_grads(self, row_ids: list[int]) -> tuple[dict[str, mx.array], list[dict]]: ...
+        # fwd+bwd per row; per row: g_r = grad(token-mean NLL_r * sft_weight_r), fp32, NOT divided by R.
+        # Returns the CANONICAL-TREE partial sum over row_ids (see below) + per-row stats
+        # {row_id, n_tokens, nll_mean, logprob_sum, nonfinite, flips, t_s, peak_gb}.
+    def preflight(self, s_max: int, r: int, host: dict) -> int: ...   # R_max per step for this host; caller sub-steps
+    def probe(self, probe_set, step: int) -> dict: ...                 # analyze_sweep-compatible JSON
+def apply_step(params, grads_sum, R: int, opt_state, cfg) -> tuple[params, opt_state, dict]:
+    # g = grads_sum / R; global L2 norm in fp32 over tensors in sorted-name order; clip 1.0;
+    # bias-corrected Adam (MLXAdam port, plan D6). Adapter tensors only; runs on the parameter server.
+def save_checkpoint(path, params, opt_state, step, data_pos, rng, meta) / load_checkpoint(path) -> ...
+    # meta: release sha, SPEC_PIN sha, numerics regime (arch, NAX off, dtype policy, mlx version), tree version.
+    # Same-host resume is bit-identical; resume refuses a regime change (R5).
+```
+**Canonical reduction tree.**
+- The rows of a step have positions 0..R-1, in sample_indices order. The tree is a fixed pairwise (left-to-right) tree
+  over these positions.
+- A host must be given an ALIGNED subtree: a contiguous span [k·2^j, (k+1)·2^j) clipped to R. It returns that
+  subtree's sum, tagged with (lo, hi).
+- The parameter server combines the subtrees in the same tree.
+- Single-host runs use the same function. So data-parallel == single-host bit-for-bit, once the per-row grads are
+  deterministic (P1.6).
