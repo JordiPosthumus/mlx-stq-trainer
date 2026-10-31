@@ -1,0 +1,26 @@
+{
+ "source": "dsv41.engram.dequant_rows (spec, torch 2.8.0) on 100k sampled records per layer of the rows the 112 sweep36 rows need (records read on the M5 Max from the release tables; byte-equal to sushi's container)",
+ "records_file": "~/experiments/mlx-stq-trainer-cache/prefix-work/sweep_engram_sample_records.npz",
+ "1": {
+  "rows": 100000,
+  "ids_sha256": "d8cafb99a96b642b4025ae5ccae26afd77d4869d0a7e4a3dc0699cd35a7d03ab",
+  "rec_sha256": "7649afe1a7b17b5d88973c577867a658f836937c30553d2292fd6b3ea2af38e9",
+  "spec_bf16_sha256": "9ab44dee7921fff1192786ce995ed04b3e2a0a2d414482f5000181554586cdf9"
+ },
+ "14": {
+  "rows": 100000,
+  "ids_sha256": "9b45216c95a1732a84c726af8463fdb787dc3b6ef6c07c807966e5a0f691fa01",
+  "rec_sha256": "02bd6c9dad79b82d2fae77e7b3a4c4229541532a4405a90639eb4b0cf55d00e3",
+  "spec_bf16_sha256": "968dcc4c4d120cd42190b9d56d1d9747b18218b50f299faae692178fe5baed02"
+ },
+ "all_112_rows_release_eq_container": {
+  "1": {
+   "rows": 2580832,
+   "records_sha256": "9fd71f37d4566d5df5b78a2e98a85933ac8c447981ca1507ad3a62149e7f3087"
+  },
+  "14": {
+   "rows": 2580810,
+   "records_sha256": "19fd85398de97dff3167bf4653b648de4a5659a9ade8d956cdd6dfd0f84edba0"
+  }
+ }
+}

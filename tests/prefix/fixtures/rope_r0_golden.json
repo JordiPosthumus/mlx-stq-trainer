@@ -1,0 +1,13 @@
+{
+ "ratio0": {
+  "n": 16384,
+  "cos_sha256": "3b1a8ccc68580d750a9aec8ac6e042dabcb61695d058700ecea5ce8154b55e8e",
+  "sin_sha256": "6ab5ee9911dfe91a9512480f010ed4e9a38b4823183f583e41fd9039f8828b4f"
+ },
+ "compressed": {
+  "n": 16384,
+  "cos_sha256": "5903dfe2241c657a0387e59dc1aaaa1f9abf32a79e4998ca8b5cd7ae47cc1278",
+  "sin_sha256": "fb940ef32fbc041221b1a6f1acfc7329c55293bf92334b63565a35a872e175b7"
+ },
+ "source": "dsv41.attention.rope_cos_sin (spec), torch 2.8.0, computed on the Studio 2026-10-31"
+}

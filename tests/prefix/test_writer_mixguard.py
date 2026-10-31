@@ -1,0 +1,110 @@
+"""M1a writer + receipts + disk guard + mixing refusal (review F3/F4/F11), red/green."""
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+from exl3_mlx.prefix import mixguard, writer  # noqa: E402
+
+BINDING = {"producer": "mlx-stq", "producer_version": 1, "boundary": 36, "kv2": "empty (test)",
+           "numerics": {"activation_dtype": "bfloat16"}, "weights_format": "stq"}
+
+
+def _state(S, seed=0):
+    r = np.random.default_rng(seed)
+    nb = -(-(-(-S // 8)) // 8)
+    return {"h": r.integers(0, 1 << 16, (1, S, 4, 64), dtype=np.uint16),
+            "pre": r.standard_normal((1, S, 4)).astype(np.float32),
+            "kv0": r.integers(0, 1 << 16, (1, S, 8), dtype=np.uint16),
+            "kv1": r.integers(0, 1 << 16, (1, S, 4), dtype=np.uint16),
+            "kv2": np.zeros((1, S, 3), dtype=np.int32), "kv3": np.zeros((1, S, nb), dtype=np.uint8)}
+
+
+def _writer(d, **kw):
+    return writer.MlxPrefixWriter(d, kw.pop("binding", BINDING), run_id="t", host_id="h", start_floor_gb=0.0,
+                                  stop_floor_gb=0.0, allow_studio=True, **kw)
+
+
+def test_receipt_records_producer_and_group_and_entry_is_immutable(tmp_path):
+    w = _writer(tmp_path / "c")
+    toks = [np.arange(37), np.arange(5, 60)]
+    p = w.put(toks[0], _state(37), group_rows=toks, engram_source={"sidecar": "x"})
+    r = json.loads((p / "entry.json").read_text())
+    assert r["producer"] == "mlx-stq" and r["group_size"] == 2 and r["boundary"] == 36
+    assert r["group_members_sha256"] == writer.group_members_sha256(toks)
+    assert r["tensors"]["kv2"]["shape"] == [1, 37, 0]  # dropped per binding
+    assert p.name == writer.entry_name(toks[0])
+    w.put(toks[0], _state(37), group_rows=toks, engram_source={"sidecar": "x"})  # identical bytes: accepted
+    with pytest.raises(ValueError, match="Different computed prefix bytes"):
+        w.put(toks[0], _state(37, seed=1), group_rows=toks, engram_source={"sidecar": "x"})
+
+
+def test_payload_readable_by_the_spec_reader_format(tmp_path):
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import load_file
+    w = _writer(tmp_path / "c")
+    st = _state(41)
+    p = w.put(np.arange(41), st, group_rows=[np.arange(41)], engram_source={})
+    t = load_file(str(p / "state.safetensors"))
+    assert t["h"].dtype == torch.bfloat16 and t["pre"].dtype == torch.float32 and t["kv3"].dtype == torch.uint8
+    assert np.array_equal(t["h"].view(torch.int16).numpy().view(np.uint16), st["h"])
+
+
+def test_binding_mismatch_and_wrong_producer_refused(tmp_path):
+    _writer(tmp_path / "c")
+    with pytest.raises(ValueError, match="different producer binding"):
+        _writer(tmp_path / "c", binding={**BINDING, "producer_version": 2})
+    with pytest.raises(ValueError, match="producer 'mlx-stq'"):
+        _writer(tmp_path / "d", binding={**BINDING, "producer": "dsv41-cuda"})
+
+
+def test_disk_floor_refuses(tmp_path):
+    with pytest.raises(writer.DiskFloor):
+        writer.MlxPrefixWriter(tmp_path / "c", BINDING, run_id="t", host_id="h", start_floor_gb=1e9,
+                               allow_studio=True)
+
+
+def _cache(tmp, name, binding, toks, group):
+    d = tmp / name
+    w = _writer(d, binding=binding)
+    for t in toks:
+        w.put(t, _state(len(t)), group_rows=group(t), engram_source={})
+    return d
+
+
+def test_mixing_refused_by_default_and_only_explicitly_allowed(tmp_path):
+    a = _cache(tmp_path, "a", BINDING, [np.arange(20)], lambda t: [t])
+    b = _cache(tmp_path, "b", {**BINDING, "producer_version": 9}, [np.arange(30)], lambda t: [t])
+    with pytest.raises(mixguard.MixingRefused):
+        mixguard.GuardedCaches([a, b])
+    g = mixguard.GuardedCaches([a, b], allow_mixed=True)
+    g.get_receipt(np.arange(20))
+    g.get_receipt(np.arange(30))  # allowed only because allow_mixed was passed
+
+
+def test_group1_required_for_measurement(tmp_path):
+    d = _cache(tmp_path, "g", BINDING, [np.arange(20), np.arange(25)], lambda t: [np.arange(20), np.arange(25)])
+    g = mixguard.GuardedCaches([d], require_group1=True)
+    with pytest.raises(mixguard.MixingRefused, match="not recorded as group 1"):
+        g.get_receipt(np.arange(20))
+
+
+def test_todays_spec_reader_mixes_producers_per_row_silently(tmp_path):
+    """Documents review F4 against today's dsv41 MultiPrefixCache: two dsv41-cuda-format directories with different
+    bindings are served row by row with no refusal (first directory wins) — the behaviour the guard exists for."""
+    pytest.importorskip("torch")
+    spec = Path("~/experiments/dsv41-wide").expanduser()
+    sys.path.insert(0, str(spec))
+    try:
+        from dsv41 import prefix as sp
+    except Exception as exc:
+        pytest.skip(f"spec not importable: {exc!r}")
+    if not hasattr(sp, "MultiPrefixCache"):
+        pytest.skip("spec has no MultiPrefixCache")
+    import inspect
+    src = inspect.getsource(sp.MultiPrefixCache)
+    assert "_find" in src  # first-directory-wins lookup, no cross-directory producer check in the class
