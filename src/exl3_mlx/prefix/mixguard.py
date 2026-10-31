@@ -6,7 +6,9 @@
   producer.
 - Group composition: entries whose receipt records group_size != 1 are refused for MEASUREMENT use (require_group1),
   and a receipt without group fields counts as unknown (refused when group-1 is required) — the 3090's dsv41-cuda
-  receipts carry no group field, so for those the caller must supply a ledger (out of scope here).
+  receipts carry no group field, so for those the caller must supply a ledger (out of scope here). Exception: a
+  receipt whose numerics say {"per_sequence": true} (bytes proven independent of the group, e.g. dsv41-cpu with
+  layer_major_step(batched=False)) is accepted at any group size (coordinator decision 2026-10-31).
 """
 from __future__ import annotations
 
@@ -50,6 +52,8 @@ class GuardedCaches:
         self.served.add(ident)
         if len(self.served) > 1 and not self.allow_mixed:
             raise MixingRefused(f"second producer/binding served in one reader: {sorted(self.served)}")
-        if self.require_group1 and r.get("group_size") != 1:
-            raise MixingRefused(f"{path.name}: entry is not recorded as group 1 (group_size={r.get('group_size')!r})")
+        per_sequence = (r.get("numerics") or {}).get("per_sequence") is True
+        if self.require_group1 and r.get("group_size") != 1 and not per_sequence:
+            raise MixingRefused(f"{path.name}: entry is not recorded as group 1 (group_size={r.get('group_size')!r}) "
+                                f"nor as per-sequence numerics")
         return r

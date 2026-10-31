@@ -39,6 +39,8 @@ def main():
     ap.add_argument("--host-id", required=True)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--keys", default="", help="file with one row key per line (without row_); default all")
+    ap.add_argument("--allow-studio", action="store_true", help="writer refuses the Studio unless set (keep it small: "
+                    "sync entries off and free them)")
     ap.add_argument("--max-groups", type=int, default=0, help="stop after N groups (so a loop can release the lock)")
     ap.add_argument("--start-floor-gb", type=float, default=40.0)
     ap.add_argument("--stop-floor-gb", type=float, default=20.0)
@@ -71,6 +73,12 @@ def main():
         keys = keys[: a.limit]
     rows = {k: z[k].reshape(-1).astype(np.int64) for k in keys}
 
+    # CPU bytes differ per chip (Accelerate GEMM summation order; M4 Pro vs M5 Pro differ from layer 1 on), so the
+    # chip is part of the binding and of the per-row producer class (LEARNINGS O12, coordinator 2026-10-31)
+    import subprocess
+    chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    producer_class = "dsv41-cpu/" + "-".join(chip.lower().split())
     prefix_stq._sp.install()
     prod = prefix_stq.StqPrefixProducer(root, boundary=36, device="cpu")
     numerics = {**prod.numerics(), "expert_batching": "per-sequence (layer_major_step batched=False; bit-identical "
@@ -81,11 +89,11 @@ def main():
                "kv2": "empty (the boundary layer's indexer recomputes it)" if sp.kv2_droppable(config, 36) else "stored",
                "model": rv.pack_identity(root), "numerics": numerics, "weights_format": "stq",
                "state_layout": {k: config[k] for k in ("hidden_size", "hc_mult", "head_dim", "index_head_dim")},
-               "torch": torch.__version__, "device": f"cpu ({platform.machine()}, {platform.mac_ver()[0]})",
+               "torch": torch.__version__, "device": f"cpu ({platform.machine()}, {platform.mac_ver()[0]}, {chip})",
                "engram_rows": "verified sidecars from the release tables / proven-equal sushi container",
                "use": "Mac trainer only, training rows only (review F1-F4 open)"}
     writer = MlxPrefixWriter(a.out, binding, run_id=a.run_id, host_id=a.host_id, producer="dsv41-cpu",
-                             start_floor_gb=a.start_floor_gb, stop_floor_gb=a.stop_floor_gb)
+                             producer_class=producer_class, allow_studio=a.allow_studio, start_floor_gb=a.start_floor_gb, stop_floor_gb=a.stop_floor_gb)
     out = Path(os.path.expanduser(a.out))
     logf = (out / f"produce-{a.run_id}.log").open("a")
 
@@ -96,7 +104,7 @@ def main():
         logf.flush()
 
     todo = [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists()]
-    log(f"{len(keys)} rows, {len(todo)} to produce, group {a.group}, threads {a.threads}, binding producer dsv41-cpu")
+    log(f"{len(keys)} rows, {len(todo)} to produce, group {a.group}, threads {a.threads}, binding producer dsv41-cpu, class {producer_class}")
     if not todo:
         log("nothing to produce")
         sys.exit(3)  # produce_loop.sh: all assigned rows exist
@@ -132,7 +140,9 @@ def main():
                      "kv1": kv[1].contiguous().view(torch.int16).numpy().view(np.uint16),
                      "kv2": kv[2].contiguous().numpy(), "kv3": kv[3].contiguous().numpy()}
             writer.put(rows[k], state, group_rows=[rows[kk] for kk in grp],
-                       engram_source={"sidecar_sha256": side[k].receipt["key"]})
+                       engram_source={"sidecar_sha256": side[k].receipt["key"]},
+                       numerics={"per_sequence": True, "expert_batching": "layer_major_step(batched=False)",
+                                 "torch_threads": a.threads, "nice": os.nice(0)})
         dt = time.monotonic() - t0
         import resource
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30  # bytes on macOS

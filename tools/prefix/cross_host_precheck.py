@@ -81,7 +81,8 @@ def main():
         r = ref[k]
         same = tuple(v.shape) == tuple(r.shape) and torch.equal(v.contiguous().view(-1).view(torch.uint8),
                                                                 r.contiguous().view(-1).view(torch.uint8))
-        entry = {"identical": bool(same), "shape": list(v.shape)}
+        entry = {"identical": bool(same), "shape": list(v.shape),
+                 "sha256": hashlib.sha256(v.contiguous().view(-1).view(torch.uint8).numpy().tobytes()).hexdigest()}
         if not same and v.shape == r.shape and v.numel():
             entry["frac_diff"] = float((v.contiguous().view(-1).view(torch.uint8) !=
                                         r.contiguous().view(-1).view(torch.uint8)).float().mean())

@@ -123,7 +123,7 @@ def _sha256(path: Path) -> str:
 
 class MlxPrefixWriter:
     def __init__(self, directory, binding: dict, *, run_id: str, host_id: str, start_floor_gb=40.0,
-                 stop_floor_gb=20.0, allow_studio=False, producer=PRODUCER):
+                 stop_floor_gb=20.0, allow_studio=False, producer=PRODUCER, producer_class=None):
         self.dir = Path(directory).expanduser()
         if self.dir.is_symlink():
             raise ValueError("prefix cache directory must not be a symlink")
@@ -141,6 +141,9 @@ class MlxPrefixWriter:
         self.boundary = self.binding["boundary"]
         self.drop_kv2 = str(self.binding.get("kv2", "stored")).startswith("empty")
         self.run_id, self.host_id = run_id, host_id
+        # producer_class: which numerically-distinct producer made the bytes (e.g. "dsv41-cpu/apple-m4-pro"); CPU
+        # results differ per chip (Accelerate GEMM order), so measurement rows must share one class (LEARNINGS O12)
+        self.producer_class = producer_class
         record = {"format": FORMAT, "binding": self.binding}
         manifest = self.dir / "binding.json"
         with self._lock():
@@ -177,9 +180,11 @@ class MlxPrefixWriter:
                 and r.get("key") == key_metadata(tokens) and r.get("sha256") == _sha256(p)
                 and r.get("producer") == self.producer)
 
-    def put(self, tokens, state: dict, *, group_rows, engram_source: dict) -> Path:
+    def put(self, tokens, state: dict, *, group_rows, engram_source: dict, numerics: dict | None = None) -> Path:
         """state = {h (uint16 bf16 bits), pre f32, kv0/kv1 (uint16 bf16 bits), kv2 i32, kv3 u8}; group_rows = the
-        token rows of the group this entry was produced in (recorded, review F3)."""
+        token rows of the group this entry was produced in (recorded, review F3). numerics: recorded as-is; set
+        {"per_sequence": True, ...} only when the bytes are independent of the group (proven, e.g. dsv41-cpu with
+        layer_major_step(batched=False)); mixguard then accepts the entry for measurement use at any group size."""
         if free_gb(self.dir) < self.stop_floor_gb:
             raise DiskFloor(f"{self.dir}: below stop floor {self.stop_floor_gb} GB; stopping cleanly")
         arrays = {k: np.ascontiguousarray(state[k]) for k in NAMES}
@@ -214,6 +219,10 @@ class MlxPrefixWriter:
                            "producer": self.producer, "boundary": self.boundary,
                            "group_size": len(group_rows), "group_members_sha256": group_members_sha256(group_rows),
                            "run_id": self.run_id, "host_id": self.host_id, "engram_source": engram_source}
+                if self.producer_class is not None:
+                    receipt["producer_class"] = self.producer_class
+                if numerics is not None:
+                    receipt["numerics"] = numerics
                 _write_durable(stage / "entry.json", canonical(receipt))
                 _fsync_dir(stage)
                 os.rename(stage, target)

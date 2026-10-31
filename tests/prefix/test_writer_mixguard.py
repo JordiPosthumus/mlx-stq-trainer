@@ -93,6 +93,29 @@ def test_group1_required_for_measurement(tmp_path):
         g.get_receipt(np.arange(20))
 
 
+def test_per_sequence_numerics_accepted_for_measurement_at_any_group_size(tmp_path):
+    """Coordinator 2026-10-31: val rows may be produced grouped when the numerics are per-sequence (dsv41-cpu,
+    layer_major_step(batched=False), byte-identical to group 1); the receipt must SAY so, nothing is inferred."""
+    d = tmp_path / "ps"
+    w = _writer(d, producer_class="dsv41-cpu/apple-m4-pro")
+    rows = [np.arange(20), np.arange(25)]
+    for t in rows:
+        w.put(t, _state(len(t)), group_rows=rows, engram_source={}, numerics={"per_sequence": True})
+    w.put(np.arange(31), _state(31), group_rows=[np.arange(31), np.arange(7)], engram_source={},
+          numerics={"per_sequence": False})
+    g = mixguard.GuardedCaches([d], require_group1=True)
+    r = g.get_receipt(np.arange(20))
+    assert r["group_size"] == 2 and r["numerics"] == {"per_sequence": True}
+    assert r["producer_class"] == "dsv41-cpu/apple-m4-pro"
+    with pytest.raises(mixguard.MixingRefused, match="nor as per-sequence"):
+        g.get_receipt(np.arange(31))
+    # a truthy non-True value is not a claim
+    d2 = tmp_path / "ps2"
+    _writer(d2).put(np.arange(20), _state(20), group_rows=rows, engram_source={}, numerics={"per_sequence": "yes"})
+    with pytest.raises(mixguard.MixingRefused):
+        mixguard.GuardedCaches([d2], require_group1=True).get_receipt(np.arange(20))
+
+
 def test_todays_spec_reader_mixes_producers_per_row_silently(tmp_path):
     """Documents review F4 against today's dsv41 MultiPrefixCache: two dsv41-cuda-format directories with different
     bindings are served row by row with no refusal (first directory wins) — the behaviour the guard exists for."""
