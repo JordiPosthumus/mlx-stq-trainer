@@ -182,9 +182,11 @@ class Layer:
         shared_kv, selected = state["shared_kv"][r], state["selected"][r]
         return core_forward(q, window, shared_kv, selected, self.W.sink, self.W.config["sliding_window"], self.qc)
 
-    def forward(self, hs, pres, lora, state, select=True):
+    def forward(self, hs, pres, lora, state, select=True, taped_idx=None):
         """pass 1 over the step's rows (layer-major). state: per-row shared_kv, index_keys, candidates, selected
-        (selected is (re)computed here on an index source). Returns (h_outs, ffn_pres, store)."""
+        (selected is (re)computed here on an index source unless select=False). taped_idx: per-row route indices to
+        replay instead of re-selecting (the spec's TapedMoE replay; route weights are still recomputed for them).
+        Returns (h_outs, ffn_pres, store)."""
         W, n = self.W, len(hs)
         aq, bq, ao, bo = lora
         xfs, mids, idxs, wts = [], [], [], []
@@ -199,7 +201,7 @@ class Layer:
             del q, window
             h_mid = A2(W, core_out, hs[r], post, comb, ao, bo, self.scale)
             xf, ffn_pre, post2, comb2 = F1(W, h_mid, attn_pre)
-            idx = W.gate.select(W.gate.scores(xf))
+            idx = W.gate.select(W.gate.scores(xf)) if taped_idx is None else taped_idx[r]
             w = gate_weights(W, xf, idx)
             ev(h_mid, xf, ffn_pre, post2, comb2, idx, w)
             xfs.append(xf); mids.append((h_mid, post2, comb2, ffn_pre)); idxs.append(idx); wts.append(w)
