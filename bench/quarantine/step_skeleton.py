@@ -169,20 +169,20 @@ def expert(x, w, ms):
 
 
 # ---------- segments ----------
-def A1(h, pre_lag, aq, bq, tr, scale):
+def A1(h, pre_lag, aq, bq, tr, scale, pos0=0):
     s = h.shape[0]
     attn_pre, post, comb = tr.hc_attn(h)
     x = rms_norm(hc_pre(h, pre_lag), tr.attn_norm)
     qr = rms_norm(lora_lin(x, tr.wq_a, aq, bq, scale), tr.q_norm)
-    pos = mx.arange(s)
+    pos = mx.arange(pos0, pos0 + s)
     q = rope(lin(qr, tr.wq_b).reshape(s, HEADS, HEAD_D), pos)
     kv = rope(rms_norm(lin(x, tr.wkv), tr.kv_norm), pos)
     return q, kv, attn_pre, post, comb
 
 
-def A2(o, h, post, comb, ao, bo, tr, scale):
+def A2(o, h, post, comb, ao, bo, tr, scale, pos0=0):
     s = o.shape[0]
-    oq = rope(o, -mx.arange(s)).reshape(s, O_GROUPS, (HEADS // O_GROUPS) * HEAD_D)
+    oq = rope(o, -mx.arange(pos0, pos0 + s)).reshape(s, O_GROUPS, (HEADS // O_GROUPS) * HEAD_D)
     oa = mx.concatenate([lin(oq[:, g], tr.wo_a[g]) for g in range(O_GROUPS)], axis=-1)
     return hc_post(lora_lin(oa, tr.wo_b, ao, bo, scale), h, post, comb)
 
@@ -349,6 +349,72 @@ class LayerRun:
             ev(outs[-1])
         return outs, [m[3] for m in mids], {"routed": routed, "idx": idx_out, "slots": slots}
 
+    def backward_lowmem(self, hs, pres, ad, store, d_out, d_pre_out, tc=1024):
+        """Same math as backward(); memory-bounded: (1) every token-local segment VJP (A1, A2, F1, F2) runs in token
+        chunks of `tc` with an eval per chunk; (2) only the FFN-side activations of all rows live across the MoE
+        backward; q/kv/o are recomputed per row afterwards (one extra A1 + core forward per row)."""
+        tr, n, sc = self.tr, len(hs), self.scale
+
+        def chunked_vjp(fn, prim, cots, param_idx=()):
+            s = prim[0].shape[0]
+            outs = [[] for _ in prim]
+            for c0 in range(0, s, tc):
+                c1 = min(s, c0 + tc)
+                p_c = [p if i in param_idx else p[c0:c1] for i, p in enumerate(prim)]
+                c_c = [c[c0:c1] for c in cots]
+                _, g = mx.vjp(lambda *a: fn(c0, *a), p_c, c_c)
+                ev(*g)
+                for i, gi in enumerate(g):
+                    outs[i].append(gi)
+            return [sum(o[1:], o[0]) if i in param_idx else mx.concatenate(o, axis=0) for i, o in enumerate(outs)]
+
+        ffn, part = [], []
+        for r in range(n):
+            q, kv, attn_pre, post, comb = A1(hs[r], pres[r], ad[0], ad[1], tr, sc)
+            ev(q, kv)
+            o = core_fwd(q, kv, self.comps[r], self.sels[r], tr.sink, self.chunk)
+            h_mid = A2(o, hs[r], post, comb, ad[2], ad[3], tr, sc)
+            xf, ffn_pre, post2, comb2, w = F1(h_mid, attn_pre, store["idx"][r], tr)
+            ev(h_mid, xf, post2, comb2, w, attn_pre)
+            del q, kv, o
+            ffn.append((attn_pre, h_mid, xf, post2, comb2, w))
+            dxf_s, droute, dhm_a, dp2, dc2 = chunked_vjp(
+                lambda c0, a, b, c, d, e: F2(a, b, c, d, e, tr),
+                [xf, store["routed"][r], h_mid, post2, comb2], [d_out[r]])
+            part.append((dxf_s, droute, dhm_a, dp2, dc2))
+        dxf_moe, dws = moe_bwd(self.banks, store["slots"], [f[2] for f in ffn], [f[5] for f in ffn],
+                               [p[1] for p in part])
+        grads = [mx.zeros(a.shape) for a in ad]
+        dh_in, dpre_in = [], []
+        for r in range(n):
+            attn_pre, h_mid, xf, post2, comb2, w = ffn[r]
+            dxf_s, _, dhm_a, dp2, dc2 = part[r]
+            dxf = (dxf_s.astype(mx.float32) + dxf_moe[r]).astype(xf.dtype)
+            dpo = d_pre_out[r] if d_pre_out is not None else mx.zeros(attn_pre.shape, dtype=mx.float32)
+            idx = store["idx"][r]
+            dhm_b, dattn_pre_f = chunked_vjp(
+                lambda c0, hm, ap: F1(hm, ap, idx[c0:c0 + hm.shape[0]], tr), [h_mid, attn_pre],
+                [dxf, dpo, dp2, dc2, dws[r]])
+            dhm = (dhm_a.astype(mx.float32) + dhm_b.astype(mx.float32)).astype(h_mid.dtype)
+            ev(dhm, dattn_pre_f)
+            q, kv, _, post, comb = A1(hs[r], pres[r], ad[0], ad[1], tr, sc)  # recompute the attention side
+            ev(q, kv, post, comb)
+            o = core_fwd(q, kv, self.comps[r], self.sels[r], tr.sink, self.chunk)
+            do, dh_a, dpost, dcomb, dao, dbo = chunked_vjp(
+                lambda c0, oo, hh, pp, cc, aa, bb: A2(oo, hh, pp, cc, aa, bb, tr, sc, pos0=c0),
+                [o, hs[r], post, comb, ad[2], ad[3]], [dhm], param_idx=(4, 5))
+            del o
+            dq, dkv = core_bwd(q, kv, self.comps[r], self.sels[r], tr.sink, do, self.chunk)
+            del q, kv
+            dh_b, dpre_lag, daq, dbq = chunked_vjp(
+                lambda c0, hh, pl, aa, bb: A1(hh, pl, aa, bb, tr, sc, pos0=c0),
+                [hs[r], pres[r], ad[0], ad[1]], [dq, dkv, dattn_pre_f, dpost, dcomb], param_idx=(2, 3))
+            dh_in.append((dh_a.astype(mx.float32) + dh_b.astype(mx.float32)).astype(hs[r].dtype))
+            dpre_in.append(dpre_lag)
+            grads = [grads[0] + daq, grads[1] + dbq, grads[2] + dao, grads[3] + dbo]
+            ev(*grads, dh_in[-1], dpre_in[-1])
+        return dh_in, dpre_in, grads
+
     def backward(self, hs, pres, ad, store, d_out, d_pre_out):
         """pass 2 over rows: recompute, then the manual VJP chain. Returns d h_in, d pre_in, LoRA grads."""
         tr, n, sc = self.tr, len(hs), self.scale
@@ -448,12 +514,15 @@ def main():
     ap.add_argument("--query-chunk", type=int, default=128)
     ap.add_argument("--cache-limit-gb", type=float, default=1.0)
     ap.add_argument("--steps", type=int, default=1)
+    ap.add_argument("--lowmem", type=int, default=1, help="token-chunked segment VJPs + per-row attention recompute")
+    ap.add_argument("--vjp-chunk", type=int, default=1024)
     a = ap.parse_args()
     SD = mx.bfloat16 if a.policy == "bf16" else mx.float32
     mx.set_cache_limit(int(a.cache_limit_gb * 2**30))
     pack = Path(a.pack)
     env = benchlib.environment(TREE)
-    env.update(gpu_users_start=benchlib.gpu_users(), load1_start=benchlib.load1(), policy=a.policy,
+    env.update(gpu_users_start=benchlib.gpu_users(), load1_start=benchlib.load1(), policy=a.policy, lowmem=a.lowmem,
+               vjp_chunk=a.vjp_chunk, swap_start=subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True).stdout.strip(),
                MLX_METAL_GPU_ARCH=os.environ.get("MLX_METAL_GPU_ARCH"), arch_effective=mx.device_info().get("architecture"),
                rec_working_set_gb=mx.device_info().get("max_recommended_working_set_size", 0) / 1e9,
                memsize_gb=int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / 1e9,
@@ -538,7 +607,10 @@ def main():
         for L in reversed(layers):
             run = LayerRun(trunks[L], banks[L], comps, sels, scale, a.query_chunk)
             h_in, p_in = inputs[L]
-            d_out, d_pre, grads[L] = run.backward(h_in, p_in, adapters[L], stores[L], d_out, d_pre)
+            if a.lowmem:
+                d_out, d_pre, grads[L] = run.backward_lowmem(h_in, p_in, adapters[L], stores[L], d_out, d_pre, a.vjp_chunk)
+            else:
+                d_out, d_pre, grads[L] = run.backward(h_in, p_in, adapters[L], stores[L], d_out, d_pre)
             del stores[L]
             mark(f"s{step}_bwd_L{L}")
         t_bwd = time.perf_counter() - t0

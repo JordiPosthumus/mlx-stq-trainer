@@ -97,6 +97,21 @@ def test_manual_chain_equals_autodiff_per_tensor(setup):
     assert all(v <= 1e-5 for v in errs.values()), errs
 
 
+def test_lowmem_chain_equals_autodiff_per_tensor(setup):
+    """backward_lowmem (token-chunked segment VJPs, attention recomputed after the MoE backward) == autodiff."""
+    K, tr, banks, run, hs, pres, comps, sels, ad, idx, cots, cpre = setup
+    R = len(hs)
+    outs, fpres, store = run.forward(hs, pres, ad, idxs=idx)
+    dh, dpre, grads = run.backward_lowmem(hs, pres, ad, store, cots, cpre, tc=16)
+
+    def f(*args):
+        return composed(K, tr, banks, comps, sels, idx, list(args[:R]), list(args[R:2 * R]), list(args[2 * R:]))
+    _, ref = mx.vjp(f, hs + pres + ad, cots + cpre)
+    names = [f"dh{r}" for r in range(R)] + [f"dpre{r}" for r in range(R)] + ["dA_q", "dB_q", "dA_o", "dB_o"]
+    errs = {n: _rel(g, e) for n, g, e in zip(names, dh + dpre + grads, ref)}
+    assert all(v <= 1e-5 for v in errs.values()), errs
+
+
 def test_lora_grads_match_finite_differences(setup):
     K, tr, banks, run, hs, pres, comps, sels, ad, idx, cots, cpre = setup
     outs, fpres, store = run.forward(hs, pres, ad, idxs=idx)
