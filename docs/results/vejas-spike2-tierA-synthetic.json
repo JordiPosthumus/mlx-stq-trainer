@@ -1,0 +1,250 @@
+{
+ "env": {
+  "host": "vejasmb",
+  "chip": "Apple M5 Pro",
+  "device": {
+   "device_name": "Apple M5 Pro",
+   "architecture": "applegpu_g16s",
+   "max_recommended_working_set_size": 22548578304,
+   "memory_size": 25769803776
+  },
+  "mlx": "0.32.4",
+  "python": "3.13.15",
+  "git": "",
+  "git_dirty": false,
+  "thermal": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded",
+  "power": [
+   "Now drawing from 'AC Power'"
+  ],
+  "started": "2026-10-31 10:15:12 PDT",
+  "gpu_users_start": [
+   "2212 /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
+   "2234 /usr/bin/caffeinate -is /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
+  ],
+  "load1_start": 13.853515625,
+  "pack": "/Users/jasontitus/kforge-mlxtrainer/pack-subset",
+  "MLX_METAL_GPU_ARCH": "applegpu_g16s",
+  "arch_effective": "applegpu_g16s",
+  "finished": "2026-10-31 10:16:15 PDT",
+  "load1_end": 6.177734375,
+  "gpu_users_end": [
+   "2212 /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
+   "2234 /usr/bin/caffeinate -is /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
+  ]
+ },
+ "results": {
+  "trunk_decode_once_s": 0.03584650000266265,
+  "cases": [
+   {
+    "S": 2048,
+    "rows": 1,
+    "tokens": 2048,
+    "query_chunk": 128,
+    "expert_chunk": 8,
+    "t_indexer_s": 0.07208333398739342,
+    "t_pass1_fwd_s": 1.792469959007576,
+    "t_pass2_recompute_bwd_s": 2.692403666995233,
+    "t_layer_total_s": 4.5569569599902024,
+    "s_per_1k_tokens": 2.225076640620216,
+    "pass1": {
+     "t_decode": 0.5005800689978059,
+     "t_routed": 0.8484904499055119,
+     "t_read": 0.1664986289688386,
+     "bytes_read": 2741913600,
+     "evals": 455
+    },
+    "pass2": {
+     "t_decode": 0.43315616116160527,
+     "t_routed": 1.0341392089467263,
+     "t_read": 0.148018647916615,
+     "bytes_read": 2741913600,
+     "evals": 467
+    },
+    "peak_memory_gb": 5.178528836,
+    "nonfinite": 0,
+    "grad_norms_lora": [
+     0.016397112980484962,
+     0.014199555851519108,
+     0.013643096201121807,
+     0.013224732130765915
+    ],
+    "load1_after": 12.82421875
+   },
+   {
+    "S": 2048,
+    "rows": 2,
+    "tokens": 4096,
+    "query_chunk": 128,
+    "expert_chunk": 8,
+    "t_indexer_s": 0.09293224998691585,
+    "t_pass1_fwd_s": 2.707759791999706,
+    "t_pass2_recompute_bwd_s": 4.870208332999027,
+    "t_layer_total_s": 7.670900374985649,
+    "s_per_1k_tokens": 1.8727784118617308,
+    "pass1": {
+     "t_decode": 0.46609468779934105,
+     "t_routed": 1.5441998789901845,
+     "t_read": 0.15549103808007203,
+     "bytes_read": 2753017344,
+     "evals": 483
+    },
+    "pass2": {
+     "t_decode": 0.4765728070633486,
+     "t_routed": 2.0606757131026825,
+     "t_read": 0.1676448698999593,
+     "bytes_read": 2753017344,
+     "evals": 507
+    },
+    "peak_memory_gb": 7.277204476,
+    "nonfinite": 0,
+    "grad_norms_lora": [
+     0.014788377098739147,
+     0.015603450126945972,
+     0.01779164932668209,
+     0.017693793401122093
+    ],
+    "load1_after": 11.15966796875
+   },
+   {
+    "S": 4096,
+    "rows": 1,
+    "tokens": 4096,
+    "query_chunk": 128,
+    "expert_chunk": 8,
+    "t_indexer_s": 0.13838462499552406,
+    "t_pass1_fwd_s": 2.168624791986076,
+    "t_pass2_recompute_bwd_s": 4.177349332996528,
+    "t_layer_total_s": 6.484358749978128,
+    "s_per_1k_tokens": 1.5830953979438789,
+    "pass1": {
+     "t_decode": 0.4971324368088972,
+     "t_routed": 0.9607497999095358,
+     "t_read": 0.1544274010520894,
+     "bytes_read": 2755273728,
+     "evals": 481
+    },
+    "pass2": {
+     "t_decode": 0.47186778899049386,
+     "t_routed": 1.3488039480434963,
+     "t_read": 0.16109579271869734,
+     "bytes_read": 2755273728,
+     "evals": 501
+    },
+    "peak_memory_gb": 8.946635788,
+    "nonfinite": 0,
+    "grad_norms_lora": [
+     0.020687835291028023,
+     0.0140828937292099,
+     0.019137609750032425,
+     0.017677325755357742
+    ],
+    "load1_after": 10.345703125
+   },
+   {
+    "S": 4096,
+    "rows": 2,
+    "tokens": 8192,
+    "query_chunk": 128,
+    "expert_chunk": 8,
+    "t_indexer_s": 0.2480525410064729,
+    "t_pass1_fwd_s": 3.5782298330013873,
+    "t_pass2_recompute_bwd_s": 8.32297787501011,
+    "t_layer_total_s": 12.14926024901797,
+    "s_per_1k_tokens": 1.4830639952414515,
+    "pass1": {
+     "t_decode": 0.5002881000982597,
+     "t_routed": 1.8126603849086678,
+     "t_read": 0.15721552992181387,
+     "bytes_read": 2766377472,
+     "evals": 533
+    },
+    "pass2": {
+     "t_decode": 0.5178773778898176,
+     "t_routed": 2.6229342798906146,
+     "t_read": 0.20689484095782973,
+     "bytes_read": 2766377472,
+     "evals": 573
+    },
+    "peak_memory_gb": 13.4979799,
+    "nonfinite": 0,
+    "grad_norms_lora": [
+     0.019321057945489883,
+     0.028583088889718056,
+     0.023179925978183746,
+     0.026342179626226425
+    ],
+    "load1_after": 8.7119140625
+   },
+   {
+    "S": 6144,
+    "rows": 1,
+    "tokens": 6144,
+    "query_chunk": 128,
+    "expert_chunk": 8,
+    "t_indexer_s": 0.25910420800209977,
+    "t_pass1_fwd_s": 2.9144599590072175,
+    "t_pass2_recompute_bwd_s": 5.960107999999309,
+    "t_layer_total_s": 9.133672167008626,
+    "s_per_1k_tokens": 1.4866002875990603,
+    "pass1": {
+     "t_decode": 0.5744521469750907,
+     "t_routed": 1.1091970929555828,
+     "t_read": 0.41317570106184576,
+     "bytes_read": 2761953792,
+     "evals": 507
+    },
+    "pass2": {
+     "t_decode": 0.457251354077016,
+     "t_routed": 1.6051849931682227,
+     "t_read": 0.16275669903552625,
+     "bytes_read": 2761953792,
+     "evals": 535
+    },
+    "peak_memory_gb": 13.362287628,
+    "nonfinite": 0,
+    "grad_norms_lora": [
+     0.020434996113181114,
+     0.021360384300351143,
+     0.020312989130616188,
+     0.02242857962846756
+    ],
+    "load1_after": 7.68603515625
+   },
+   {
+    "S": 6144,
+    "rows": 2,
+    "tokens": 12288,
+    "query_chunk": 128,
+    "expert_chunk": 8,
+    "t_indexer_s": 0.4866616660001455,
+    "t_pass1_fwd_s": 4.776901499993983,
+    "t_pass2_recompute_bwd_s": 12.644113542002742,
+    "t_layer_total_s": 17.90767670799687,
+    "s_per_1k_tokens": 1.4573304612627662,
+    "pass1": {
+     "t_decode": 0.5396399009187007,
+     "t_routed": 2.1276674649852794,
+     "t_read": 0.4746528900141129,
+     "bytes_read": 2766377472,
+     "evals": 581
+    },
+    "pass2": {
+     "t_decode": 0.7018153309618356,
+     "t_routed": 3.6806203199812444,
+     "t_read": 0.6687357910705032,
+     "bytes_read": 2766377472,
+     "evals": 637
+    },
+    "peak_memory_gb": 19.987223548,
+    "nonfinite": 0,
+    "grad_norms_lora": [
+     0.02640656568109989,
+     0.03086145780980587,
+     0.02948499284684658,
+     0.030090996995568275
+    ],
+    "load1_after": 6.62890625
+   }
+  ]
+ }
+}
