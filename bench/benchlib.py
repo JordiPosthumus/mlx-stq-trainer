@@ -44,7 +44,7 @@ def _sha256(path: Path) -> str:
 
 def provenance(tree: Path) -> dict:
     """git sha (Studio) or the BUILD_STAMP written by tools/sync_to_host.sh (remote Macs), plus sha256 of the running
-    script and of every src module. Refuses to run without either (results must be tied to code)."""
+    script and of every src module (all src/exl3_mlx/*.py); dirty counts include untracked files. Refuses to run without either (results must be tied to code)."""
     import sys
     git = _sh(["git", "-C", str(tree), "rev-parse", "--short", "HEAD"])
     stamp = None
@@ -56,12 +56,11 @@ def provenance(tree: Path) -> dict:
         git = stamp["git"]
         dirty = stamp.get("dirty_files", -1)
     else:
-        dirty = len([ln for ln in _sh(["git", "-C", str(tree), "status", "--porcelain", "--untracked-files=no"]).splitlines() if ln.strip()])
+        dirty = len([ln for ln in _sh(["git", "-C", str(tree), "status", "--porcelain"]).splitlines() if ln.strip()])
     script = Path(sys.argv[0]).resolve()
     return {"git": git, "dirty_files": dirty, "build_stamp": stamp,
             "script": str(script.name), "script_sha256": _sha256(script) if script.exists() else None,
-            "src_sha256": {p.name: _sha256(p) for p in sorted((Path(tree) / "src" / "exl3_mlx").glob("*.py"))
-                           if p.name in ("stq.py", "stq_linear.py", "precision.py", "chain.py", "runenv.py")}}
+            "src_sha256": {p.name: _sha256(p) for p in sorted((Path(tree) / "src" / "exl3_mlx").glob("*.py"))}}
 
 
 def environment(tree: Path) -> dict:

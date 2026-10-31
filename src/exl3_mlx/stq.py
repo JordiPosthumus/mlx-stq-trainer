@@ -285,3 +285,12 @@ def layer_group_sizes(path: str, layer: int, prefix: str = "model.layers", proj:
         sizes.append(h[f"{prefix}.{layer}.mlp.switch_mlp.{proj}.g{g}.trellis"]["shape"][0])
         g += 1
     return sizes
+
+
+def read_tensor(path: str, name: str) -> mx.array:
+    """A plain (non-trellis) pack tensor as fp32 (BF16 bits widened exactly; F16/F32 cast)."""
+    a = st_read(path, name)
+    t = st_header(path)[1][name]
+    if t["dtype"] == "BF16":
+        a = (a.astype(np.uint32) << 16).view(np.float32)
+    return mx.array(a.reshape(t["shape"]).astype(np.float32))

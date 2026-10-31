@@ -141,7 +141,7 @@ def test_planted_old_ffn_post_bug_is_detected(setup):
     o = K.core_fwd(q, kv, comps[r], sels[r], tr.sink, 16)
     h_mid = K.A2(o, hs[r], post, comb, ad[2], ad[3], tr, 2.0)
     xf, _, post2, comb2, _ = K.F1(h_mid, attn_pre, idx[r], tr)
-    f = lambda a, b, c, d, e: K.F2(a, b, c, d, e, tr)
-    _, good = mx.vjp(f, [xf, store["routed"][r], h_mid, post2, comb2], [cots[r]])
-    _, bad = mx.vjp(f, [xf, mx.zeros_like(store["routed"][r]), h_mid, post2, comb2], [cots[r]])
-    assert _rel(bad[3], good[3]) > 1e-2
+    f = lambda a, c, d, e: K.F2m(a, c, d, e)
+    _, good = mx.vjp(f, [store["moe_out"][r], h_mid, post2, comb2], [cots[r]])
+    _, bad = mx.vjp(f, [mx.zeros_like(store["moe_out"][r]), h_mid, post2, comb2], [cots[r]])
+    assert _rel(bad[2], good[2]) > 1e-2

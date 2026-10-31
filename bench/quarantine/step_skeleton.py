@@ -14,9 +14,9 @@ trips; indexer scores over all visible positions (= the candidate set at these l
 
 Schedule (layer-major over the step's rows):
   pass 1: per layer, per row A1 -> core -> A2 -> F1, then the MoE across rows (each expert decoded once; per-row
-          GEMMs), then per row F2. Stored per layer per row: the layer input (h, pre_lag) and the routed_sum (fp32).
+          GEMMs), then per row F2. Stored per layer per row: the layer input (h, pre_lag) and the bf16 moe_out (spec TapedMoE).
   head:   collapse + chunked CE forward/backward per row -> d h_39, d pre_39.
-  pass 2: per layer in reverse: recompute A1/core/A2/F1 per row, F2-VJP (with the STORED routed_sum), MoE backward
+  pass 2: per layer in reverse: recompute A1/core/A2/F1 per row, F2-VJP on the STORED bf16 moe_out + shared-expert VJP, MoE backward
           across rows (decode once; per-row VJP gives dx AND d route weights), F1-VJP (incl. the gate path), A2-VJP,
           chunked core backward, A1-VJP -> d h_in, d pre_lag, LoRA grads.
 Every segment VJP runs outside any MLX transform; evals are explicit (Finding C).
@@ -193,7 +193,20 @@ def F1(h_mid, attn_pre, idx, tr):
     return xf, ffn_pre, post2, comb2, tr.gate.combine(tr.gate.scores(xf), idx)
 
 
+def shared_expert(xf, tr):
+    g = lin(xf, tr.w1).astype(mx.float32)
+    u = lin(xf, tr.w3).astype(mx.float32)
+    g = mx.where(g < LIMIT, g, LIMIT)
+    return lin(((g * mx.sigmoid(g)) * mx.clip(u, -LIMIT, LIMIT)).astype(xf.dtype), tr.w2)
+
+
+def F2m(moe_out, h_mid, post2, comb2):
+    """The ffn hc_post on the STORED bf16 moe_out (spec TapedMoE replay): all the F2 VJP needs."""
+    return hc_post(moe_out, h_mid, post2, comb2)
+
+
 def F2(xf, routed_sum, h_mid, post2, comb2, tr):
+    """Reference composition (tests): moe_out = (routed_sum + shared) rounded once, then hc_post."""
     g = lin(xf, tr.w1).astype(mx.float32)
     u = lin(xf, tr.w3).astype(mx.float32)
     g = mx.where(g < LIMIT, g, LIMIT)
@@ -342,12 +355,15 @@ class LayerRun:
             idx_out.append(idx)
         slots = [expert_slots(np.array(i)) for i in idx_out]
         routed = moe_fwd(self.banks, slots, xfs, wsl)
-        outs = []
+        outs, moe_outs = [], []
         for r in range(n):
             h_mid, post2, comb2, _ = mids[r]
-            outs.append(F2(xfs[r], routed[r], h_mid, post2, comb2, tr))
-            ev(outs[-1])
-        return outs, [m[3] for m in mids], {"routed": routed, "idx": idx_out, "slots": slots}
+            moe_out = (routed[r] + shared_expert(xfs[r], tr).astype(mx.float32)).astype(xfs[r].dtype)
+            outs.append(F2m(moe_out, h_mid, post2, comb2))
+            ev(outs[-1], moe_out)
+            moe_outs.append(moe_out)
+        del routed
+        return outs, [m[3] for m in mids], {"moe_out": moe_outs, "idx": idx_out, "slots": slots}
 
     def backward_lowmem(self, hs, pres, ad, store, d_out, d_pre_out, tc=1024):
         """Same math as backward(); memory-bounded: (1) every token-local segment VJP (A1, A2, F1, F2) runs in token
@@ -378,10 +394,10 @@ class LayerRun:
             ev(h_mid, xf, post2, comb2, w, attn_pre)
             del q, kv, o
             ffn.append((attn_pre, h_mid, xf, post2, comb2, w))
-            dxf_s, droute, dhm_a, dp2, dc2 = chunked_vjp(
-                lambda c0, a, b, c, d, e: F2(a, b, c, d, e, tr),
-                [xf, store["routed"][r], h_mid, post2, comb2], [d_out[r]])
-            part.append((dxf_s, droute, dhm_a, dp2, dc2))
+            dmo, dhm_a, dp2, dc2 = chunked_vjp(
+                lambda c0, a, c, d, e: F2m(a, c, d, e), [store["moe_out"][r], h_mid, post2, comb2], [d_out[r]])
+            (dxf_s,) = chunked_vjp(lambda c0, a: shared_expert(a, tr), [xf], [dmo])
+            part.append((dxf_s, dmo.astype(mx.float32), dhm_a, dp2, dc2))
         dxf_moe, dws = moe_bwd(self.banks, store["slots"], [f[2] for f in ffn], [f[5] for f in ffn],
                                [p[1] for p in part])
         grads = [mx.zeros(a.shape) for a in ad]
@@ -427,11 +443,11 @@ class LayerRun:
             xf, ffn_pre, post2, comb2, w = F1(h_mid, attn_pre, store["idx"][r], tr)
             ev(h_mid, xf, post2, comb2, w)
             rec.append((q, kv, attn_pre, post, comb, o, h_mid, xf, post2, comb2, w))
-            _, (dxf_s, droute, dhm_a, dp2, dc2) = mx.vjp(
-                lambda a, b, c, d, e: F2(a, b, c, d, e, tr),
-                [xf, store["routed"][r], h_mid, post2, comb2], [d_out[r]])  # R3a: the STORED routed_sum
-            ev(dxf_s, droute, dhm_a, dp2, dc2)
-            part.append((dxf_s, droute, dhm_a, dp2, dc2))
+            _, (dmo, dhm_a, dp2, dc2) = mx.vjp(  # R3a/N4d: the STORED bf16 moe_out (spec TapedMoE)
+                lambda a, c, d, e: F2m(a, c, d, e), [store["moe_out"][r], h_mid, post2, comb2], [d_out[r]])
+            _, (dxf_s,) = mx.vjp(lambda a: shared_expert(a, tr), [xf], [dmo])
+            ev(dxf_s, dmo, dhm_a, dp2, dc2)
+            part.append((dxf_s, dmo.astype(mx.float32), dhm_a, dp2, dc2))
         dxf_moe, dws = moe_bwd(self.banks, store["slots"], [x[7] for x in rec], [x[10] for x in rec],
                                [p[1] for p in part])
         grads = [mx.zeros(a.shape) for a in ad]
@@ -481,8 +497,9 @@ def head_dense(gshard, trunk_dec, chunk_cols=8192):
     return mx.concatenate(eye_rows, axis=0)
 
 
-def ce_fwd_bwd(hidden, targets, sup_mask, head, chunk=256):
-    """Target-only CE over supervised positions; returns (nll_sum, d hidden)."""
+def ce_fwd_bwd(hidden, targets, sup_mask, head, chunk=256, scale=1.0):
+    """Target-only CE over supervised positions; returns (nll_sum, d(scale * nll_sum)/d hidden).
+    D19: the caller passes scale = 1 / (n_r * R) so the step loss is the mean over rows of each row's per-token mean."""
     pos = np.nonzero(sup_mask)[0]
     dh = mx.zeros(hidden.shape, dtype=mx.float32)
     nll = 0.0
@@ -496,7 +513,7 @@ def ce_fwd_bwd(hidden, targets, sup_mask, head, chunk=256):
         nll += float((lse - tl).sum().item())
         g = mx.softmax(logits, axis=-1)
         g = g.at[mx.arange(g.shape[0]), t].add(-1.0)
-        dh = dh.at[p].add((g.astype(mx.bfloat16) @ head).astype(mx.float32))
+        dh = dh.at[p].add((g.astype(mx.bfloat16) @ head).astype(mx.float32) * scale)
         ev(dh)
     return nll, dh
 
@@ -594,8 +611,9 @@ def main():
             def collapse(h, p):
                 return final_collapse(h, p, norm_w)
             hidden = collapse(hs[i], pres[i])
-            n_i, dh = ce_fwd_bwd(hidden, targets[i], sup[i], head)
-            nll += n_i
+            n_sup = int(sup[i].sum())
+            n_i, dh = ce_fwd_bwd(hidden, targets[i], sup[i], head, scale=1.0 / (n_sup * len(rows)))
+            nll += n_i / n_sup / len(rows)  # D19: mean over rows of per-row per-token means
             _, (dh39, dp39) = mx.vjp(collapse, [hs[i], pres[i]], [dh.astype(hidden.dtype)])
             ev(dh39, dp39)
             d_out.append(dh39)
@@ -622,7 +640,7 @@ def main():
                         "supervised_tokens": sup_tokens, "t_indexer_s": t_idx, "t_fwd_s": t_fwd, "t_head_s": t_head,
                         "t_bwd_s": t_bwd, "t_step_s": total, "s_per_sequence": total / len(rows),
                         "s_per_1k_processed": total / tokens * 1e3, "s_per_1k_supervised": total / sup_tokens * 1e3,
-                        "nll_per_tok": nll / sup_tokens, "nonfinite_grads": nonfinite,
+                        "loss_d19": nll, "nonfinite_grads": nonfinite,
                         "peak_gb": mx.get_peak_memory() / 1e9, "stats": dict(STATS),
                         "grad_norms": {L: [float(mx.linalg.norm(g).item()) for g in grads[L]] for L in layers}})
         print(json.dumps({k: results[-1][k] for k in ("step", "t_step_s", "t_fwd_s", "t_head_s", "t_bwd_s",

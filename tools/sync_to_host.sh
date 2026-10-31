@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 host="$1"; dest="${2:-kforge-mlxtrainer/tree}"
 sha="$(git rev-parse --short HEAD)"
-dirty="$(git status --porcelain --untracked-files=no | wc -l | tr -d ' ')"
+dirty="$(git status --porcelain | wc -l | tr -d ' ')"
 printf '{"git": "%s", "dirty_files": %s, "synced_at": "%s", "from": "%s"}\n' "$sha" "$dirty" "$(date '+%F %T %Z')" "$(hostname)" > BUILD_STAMP.json
 rsync -a --delete --exclude .git --exclude .venv --exclude runs --exclude 'bench/out' ./ "$host:$dest/"
 echo "synced $sha (dirty files: $dirty) -> $host:$dest"

@@ -44,6 +44,8 @@ def main():
     rng = np.random.default_rng(a.seed)
     manifest = {"source": "dsv41 at " + str(Path(a.dsv41).resolve()), "seed": a.seed,
                 "dsv41_stq_sha256": hashlib.sha256(Path(a.dsv41, "dsv41", "stq.py").read_bytes()).hexdigest(),
+                "spec_pin": {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                             for f in sorted(Path(a.dsv41, "dsv41").glob("*.py"))},
                 "cases": []}
 
     def save(name, **arrs):
