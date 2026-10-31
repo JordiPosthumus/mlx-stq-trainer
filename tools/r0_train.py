@@ -161,16 +161,29 @@ def row_id(row):
     return hashlib.sha256((T.tokens_hex(row["input_ids"]) + f":{row['loss_start']}").encode()).hexdigest()[:20]
 
 
-def reference_cache(model, rows, lora, out):
-    """Per-token reference logpi at lora_scale 0, computed ONCE per row and cached on disk (never recomputed)."""
+def reference_cache(model, rows, lora, out, ref_dir=None, chip=None):
+    """Per-token reference logpi at lora_scale 0, computed ONCE per row and cached on disk (never recomputed).
+    ref_dir (tools/r0_reference.py output) is reused for a row only when its sidecar says the same chip class as this
+    host and the same entry receipt sha; anything else is recomputed here (cross-chip references would put chip
+    noise into every Delta)."""
     d = out / "ref"
     d.mkdir(exist_ok=True)
-    ref = {}
+    ref, reused = {}, 0
     for r in rows:
         f = d / f"{row_id(r)}.npy"
+        if not f.exists() and ref_dir is not None:
+            pre, side = Path(ref_dir) / f"{row_id(r)}.npy", Path(ref_dir) / f"{row_id(r)}.json"
+            if pre.exists() and side.exists():
+                sc = json.loads(side.read_text())
+                esha = json.loads((Path(r["entry"]) / "entry.json").read_text()).get("sha256")
+                if sc.get("chip") == chip and sc.get("entry_sha256") == esha:
+                    f.write_bytes(pre.read_bytes())
+                    (d / f"{row_id(r)}.json").write_text(side.read_text())
+                    reused += 1
         if not f.exists():
             np.save(f, model.logprob(r, lora, 0.0).astype(np.float32))
         ref[row_id(r)] = np.load(f)
+    ref["__reused__"] = reused
     return ref
 
 
@@ -322,6 +335,7 @@ def main():
     ap.add_argument("--rows-per-pass", type=int, default=1,
                     help="layer-major sub-batch size inside a step (shares expert reads; per-row grads, same fold)")
     ap.add_argument("--attempt", default=os.environ.get("KFORGE_ATTEMPT", "0"))
+    ap.add_argument("--ref-dir", default=None, help="precomputed scale-0 references (tools/r0_reference.py)")
     ap.add_argument("--producer", default=None,
                     help="the ONE producer of the measurement (val) entries (round 0: dsv41-cpu); one binding")
     ap.add_argument("--val-binding", default=None, help="pin the val entries' binding_sha256")
@@ -428,8 +442,10 @@ def main():
               "neg_mask_spans": a.neg_mask_spans, "groups_per_step": a.groups_per_step, "round0": a.round0,
               "delivery": {"pos_min": a.delivery_pos_min, "neg_max": a.delivery_neg_max, "undosed_max": a.undosed_max}},
               "os_build": env.get("os_build"), "arch": env.get("MLX_METAL_GPU_ARCH")})
-    ref = reference_cache(model, rows, lora, out) if a.objective == "gaw" else {}
-    log(out, {"event": "reference_cached", "rows": len(ref)})
+    chip = (env.get("device") or {}).get("device_name")
+    ref = reference_cache(model, rows, lora, out, a.ref_dir, chip) if a.objective == "gaw" else {"__reused__": 0}
+    reused = ref.pop("__reused__")
+    log(out, {"event": "reference_cached", "rows": len(ref), "reused_from_ref_dir": reused, "chip": chip})
     v0 = val_eval(model, val_groups, lora, scale)
     log(out, {"event": "eval", "step": 0, **v0})
     pos0 = v0["val_pos_lbar"]

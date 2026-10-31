@@ -212,8 +212,8 @@ def test_c_uncached_reference_goes_red(tmp_path, monkeypatch):
 
     def recompute_every_visit(mp):
         orig_cache = R0.reference_cache
-        def per_visit(model, rows_, lora, out):
-            refs = orig_cache(model, rows_, lora, out)
+        def per_visit(model, rows_, lora, out, *rest):
+            refs = orig_cache(model, rows_, lora, out, *rest)
             class Recomputing(dict):
                 def __getitem__(self, k):
                     r = next(x for x in rows_ if R0.row_id(x) == k)
