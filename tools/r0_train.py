@@ -173,13 +173,19 @@ def reference_cache(model, rows, lora, out, ref_dir=None, chip=None):
         f = d / f"{row_id(r)}.npy"
         if not f.exists() and ref_dir is not None:
             pre, side = Path(ref_dir) / f"{row_id(r)}.npy", Path(ref_dir) / f"{row_id(r)}.json"
-            if pre.exists() and side.exists():
+            try:  # any doubt -> recompute: unreadable/corrupt sidecar or array, chip, entry sha, length
                 sc = json.loads(side.read_text())
                 esha = json.loads((Path(r["entry"]) / "entry.json").read_text()).get("sha256")
-                if sc.get("chip") == chip and sc.get("entry_sha256") == esha:
-                    f.write_bytes(pre.read_bytes())
-                    (d / f"{row_id(r)}.json").write_text(side.read_text())
-                    reused += 1
+                arr = np.load(pre)
+                n = len(r["input_ids"]) - r["loss_start"]
+                ok = (sc.get("chip") == chip and chip is not None and sc.get("entry_sha256") == esha
+                      and arr.dtype == np.float32 and arr.shape == (n,) and bool(np.isfinite(arr).all()))
+            except Exception:  # noqa: BLE001
+                ok = False
+            if ok:
+                np.save(f, arr)
+                (d / f"{row_id(r)}.json").write_text(side.read_text())
+                reused += 1
         if not f.exists():
             np.save(f, model.logprob(r, lora, 0.0).astype(np.float32))
         ref[row_id(r)] = np.load(f)
