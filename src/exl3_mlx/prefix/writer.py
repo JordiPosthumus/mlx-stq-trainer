@@ -23,6 +23,7 @@ import numpy as np
 
 FORMAT = "exl3-frozen-prefix-disk-v1"
 PRODUCER = "mlx-stq"
+PRODUCERS = ("mlx-stq", "dsv41-cpu")  # Mac producers; never "dsv41-cuda" (the 3090's)
 NAMES = ("h", "pre", "kv0", "kv1", "kv2", "kv3")
 _DTYPES = {"h": "BF16", "pre": "F32", "kv0": "BF16", "kv1": "BF16", "kv2": "I32", "kv3": "U8"}
 _SPEC_DTYPE = {"BF16": "bfloat16", "F32": "float32", "I32": "int32", "U8": "uint8"}
@@ -122,7 +123,7 @@ def _sha256(path: Path) -> str:
 
 class MlxPrefixWriter:
     def __init__(self, directory, binding: dict, *, run_id: str, host_id: str, start_floor_gb=40.0,
-                 stop_floor_gb=20.0, allow_studio=False):
+                 stop_floor_gb=20.0, allow_studio=False, producer=PRODUCER):
         self.dir = Path(directory).expanduser()
         if self.dir.is_symlink():
             raise ValueError("prefix cache directory must not be a symlink")
@@ -132,8 +133,9 @@ class MlxPrefixWriter:
         if free_gb(self.dir) < start_floor_gb:
             raise DiskFloor(f"{self.dir}: {free_gb(self.dir):.1f} GB free < start floor {start_floor_gb} GB")
         self.stop_floor_gb = stop_floor_gb
-        if binding.get("producer") != PRODUCER:
-            raise ValueError("an mlx-stq writer needs a binding with producer 'mlx-stq'")
+        if producer not in PRODUCERS or binding.get("producer") != producer:
+            raise ValueError(f"a Mac writer needs producer in {PRODUCERS} and a binding with producer {producer!r}")
+        self.producer = producer
         self.binding = json.loads(canonical(binding))
         self.binding_sha256 = hashlib.sha256(canonical(self.binding)).hexdigest()
         self.boundary = self.binding["boundary"]
@@ -173,7 +175,7 @@ class MlxPrefixWriter:
         r = json.loads(e.read_bytes())
         return (r.get("format") == FORMAT and r.get("binding_sha256") == self.binding_sha256
                 and r.get("key") == key_metadata(tokens) and r.get("sha256") == _sha256(p)
-                and r.get("producer") == PRODUCER)
+                and r.get("producer") == self.producer)
 
     def put(self, tokens, state: dict, *, group_rows, engram_source: dict) -> Path:
         """state = {h (uint16 bf16 bits), pre f32, kv0/kv1 (uint16 bf16 bits), kv2 i32, kv3 u8}; group_rows = the
@@ -209,7 +211,7 @@ class MlxPrefixWriter:
                            "sha256": _sha256(payload), "file_bytes": payload.stat().st_size,
                            "tensors": {k: {"shape": list(v.shape), "dtype": _SPEC_DTYPE[_DTYPES[k]],
                                            "bytes": v.nbytes} for k, v in arrays.items()},
-                           "producer": PRODUCER, "boundary": self.boundary,
+                           "producer": self.producer, "boundary": self.boundary,
                            "group_size": len(group_rows), "group_members_sha256": group_members_sha256(group_rows),
                            "run_id": self.run_id, "host_id": self.host_id, "engram_source": engram_source}
                 _write_durable(stage / "entry.json", canonical(receipt))

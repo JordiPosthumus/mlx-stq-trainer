@@ -58,7 +58,7 @@ def test_binding_mismatch_and_wrong_producer_refused(tmp_path):
     _writer(tmp_path / "c")
     with pytest.raises(ValueError, match="different producer binding"):
         _writer(tmp_path / "c", binding={**BINDING, "producer_version": 2})
-    with pytest.raises(ValueError, match="producer 'mlx-stq'"):
+    with pytest.raises(ValueError, match="Mac writer"):
         _writer(tmp_path / "d", binding={**BINDING, "producer": "dsv41-cuda"})
 
 
