@@ -110,8 +110,12 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", default="A_S256,B_S512,C_S1024")
     ap.add_argument("--config", default="default")
+    ap.add_argument("--device", choices=("gpu", "cpu"), default="gpu",
+                    help="cpu: MLX's CPU stream (Accelerate, the refs' BLAS summation order) - isolates order noise")
     a = ap.parse_args()
     tier = require_tier_a()
+    if a.device == "cpu":
+        mx.set_default_device(mx.cpu)
     pack, refs, out = Path(a.pack), Path(a.refs), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((refs / "manifest.json").read_text())
@@ -126,7 +130,7 @@ def main():
     print(f"weights resident in {time.perf_counter() - t0:.1f}s; peak {mx.get_peak_memory() / 1e9:.1f} GB", flush=True)
     adapter = mx.load(str(refs / f"adapter-{a.config}-init.safetensors"))
     scale = 2.0  # alpha 32 / rank 16 (README)
-    summary = {"tier": tier, "rows": {}}
+    summary = {"tier": tier, "device": a.device, "rows": {}}
     for row in a.rows.split(","):
         name = f"ref-{a.config}-{row}"
         fmeta = manifest["files"][f"{name}.safetensors"] if "files" in manifest else manifest[f"{name}.safetensors"]

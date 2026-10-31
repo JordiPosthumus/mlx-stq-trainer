@@ -209,7 +209,8 @@ def decode(packed: mx.array, dec: StqDecode) -> mx.array:
     (m,) = _kernel()(inputs=[packed, lut(dec, n)],
                      template=[("TK", tk), ("TN", tn), ("N", n), ("PAIR", bool(dec.is_pair))],
                      grid=(total, 1, 1), threadgroup=(256, 1, 1), output_shapes=[(tk * 16, tn * 16)],
-                     output_dtypes=[mx.float16])
+                     output_dtypes=[mx.float16], stream=mx.gpu)  # Metal kernel; bit-exact, so pinned even when the
+    # default device is the CPU (the CPU-stream parity diagnostic)
     return m
 
 
