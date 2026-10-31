@@ -1,21 +1,28 @@
-"""Round-0 training driver on a Mac (PLAN_ROUND0 section 2 + amendment 13:20; trainer core: exl3_mlx.stqtrain).
+"""Round-0 training driver on a Mac (PLAN_ROUND0 section 2 + the round-0 agent's authoritative 14:20 edits; trainer core:
+exl3_mlx.stqtrain).
 
   MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh r0 -- python tools/r0_train.py \
-      --pack <pack-subset> --entries <entry root>[,<root>...] --data data/rft3-sft/round0.pairs.jsonl \
-      --val data/rft3-sft/round0-val.pairs.jsonl --init <init.safetensors> --base-identity tools/base_identity_stq175.json \
-      --out <run dir> [--objective gaw] [--pairs-per-step 8] [--max-epochs 2] [--lr 1e-4]
-  Smoke (cached entries, synthetic +-1 pairs): --smoke-cache N --max-steps 2 --pairs-per-step 2
+      --pack <pack-subset> --entries <entry root>[,<root>...] --data data/rft3-sft/round0.rows.jsonl \
+      --val data/rft3-sft/round0-val.rows.jsonl --summary data/rft3-sft/round0.summary.json \
+      --init <init.safetensors> --base-identity tools/base_identity_stq175.json --out <run dir> \
+      [--neg-row-hinge 0.025 --pos-anchor 0.01 --pos-anchor-weight 1.0 --neg-code-span]   # round 0 sets all ON
+  Smoke (cached entries, synthetic groups pos + 1 neg): --smoke-cache N --max-steps 2 --groups-per-step 2
 
-Run layout: <out>/log.jsonl (one JSON per step / eval), <out>/ref/<row>.npy (cached per-token reference logpi),
-<out>/ckpt/step-NNNNNN/{adapter/ (sushi-loadable: adapter_config.json + adapter.safetensors only), optimizer.safetensors,
-state.json}, <out>/JUDGED -> the judged checkpoint, <out>/export/ (the judged adapter, for the M5 Max gates).
-Stops: router/replay mismatch on recompute; non-finite grads or params; early stop (3 evals without val own-pair
-accuracy gain >= 0.02 over the best); displacement (val positives' mean lbar < step-0 value - 0.05 nats/token)."""
+Data (14:20): <rows>.jsonl + .meta.json, grouped per task as [pos, neg1(, neg2, neg3)]; meta: task, group, role, signed
+weight, tokens, code_span ([a, b) offsets from loss_start, the final metal code block; null for positives). The legacy
+round0.pairs.jsonl (even pos, odd neg) loads as groups of two. Step (D19): `--groups-per-step` groups (8), their rows
+in data order, left fold, / groups in the step, clip 1.0, CPU Adam. Objective defaults = section 2 exactly (flags OFF).
+Guards (abort only, never select): displacement (val positives' mean lbar < step-0 - 0.05) and non-finite/divergence;
+router/replay mismatch on recompute. Val = every solve x fail combination within each val task, mean-token lbar, no masks.
+JUDGED CHECKPOINT = END OF EPOCH 1 (fixed in advance); epoch 2 optional, never judged.
+Run layout: <out>/log.jsonl, <out>/ref/<row>.npy (per-token reference logpi, cached once), <out>/ckpt/step-NNNNNN/
+{adapter/ (sushi-loadable), optimizer.safetensors, state.json}, <out>/JUDGED, <out>/export/ (the judged adapter)."""
 import argparse
 import hashlib
 import json
 import math
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -32,6 +39,7 @@ from exl3_mlx import stqtrain as T  # noqa: E402
 from exl3_mlx.precision import require_tier_a  # noqa: E402
 
 DEFAULT_SITES = ("wq_a", "wq_b", "wkv", "wo_a", "wo_b", "w1", "w2", "w3")
+EOS = 1
 
 
 def log(out, rec):
@@ -41,32 +49,60 @@ def log(out, rec):
     print(json.dumps(rec), flush=True)
 
 
-def load_pairs(path, idx, row_cap, allow_missing=False):
-    rows = [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+def load_groups(path, idx, row_cap, summary=None):
+    """Rows + meta -> groups [[pos, neg, ...], ...] with every 14:20 loader assert. Legacy pairs files (no 'group' in
+    meta) load as consecutive (pos, neg) groups."""
+    path = Path(path)
+    raw = path.read_bytes()
+    rows = [json.loads(l) for l in raw.decode().splitlines() if l.strip()]
     meta = json.loads(Path(str(path) + ".meta.json").read_text())
     meta = meta["rows"] if isinstance(meta, dict) else meta
-    if len(meta) != len(rows) or len(rows) % 2:
-        raise SystemExit(f"{path}: {len(rows)} rows / {len(meta)} meta entries (need equal and even)")
-    out, missing = [], []
+    if len(meta) != len(rows):
+        raise SystemExit(f"{path}: {len(rows)} rows / {len(meta)} meta entries")
+    if summary is not None:
+        want = json.loads(Path(summary).read_text()).get("sha256")
+        got = hashlib.sha256(raw).hexdigest()
+        if want != got:
+            raise SystemExit(f"{path}: rows sha256 {got} != summary {want}")
+    legacy = "group" not in meta[0]
+    out, missing, groups = [], [], []
     for i, (r, m) in enumerate(zip(rows, meta)):
-        role = "pos" if i % 2 == 0 else "neg"
+        role = ("pos" if i % 2 == 0 else "neg") if legacy else m.get("role")
         w = float(m["weight"])
-        if m.get("role") != role or (w > 0) != (role == "pos") or w == 0:
-            raise SystemExit(f"{path} row {i}: role {m.get('role')} / weight {w} do not match position ({role})")
+        n = len(r["input_ids"]) - int(r["loss_start"])
+        if m.get("role") != role or role not in ("pos", "neg") or (w > 0) != (role == "pos") or w == 0:
+            raise SystemExit(f"{path} row {i}: role {m.get('role')} / weight {w} inconsistent")
         if len(r["input_ids"]) > row_cap:
             raise SystemExit(f"{path} row {i}: {len(r['input_ids'])} ids > row cap {row_cap}")
+        if "tokens" in m and int(m["tokens"]) != n:
+            raise SystemExit(f"{path} row {i}: meta tokens {m['tokens']} != len(input_ids) - loss_start = {n}")
+        span = m.get("code_span")
+        if not legacy and role == "neg":
+            if r["input_ids"][-1] == EOS:
+                raise SystemExit(f"{path} row {i}: negative ends with EOS")
+            if span is None or not (0 <= span[0] < span[1] <= n):
+                raise SystemExit(f"{path} row {i}: negative code_span {span} not inside [0, {n})")
         key = T.tokens_hex(r["input_ids"][:-1])
-        if key not in idx:
+        row = {"i": i, "input_ids": r["input_ids"], "loss_start": int(r["loss_start"]), "weight": w, "role": role,
+               "task": m.get("task"), "group": (i // 2) if legacy else int(m["group"]),
+               "code_span": tuple(span) if span is not None else None, "entry": idx.get(key)}
+        if row["entry"] is None:
             missing.append(i)
-            continue
-        out.append({"i": i, "input_ids": r["input_ids"], "loss_start": int(r["loss_start"]), "weight": w,
-                    "role": role, "task": m.get("task"), "entry": idx[key]})
-    if missing and not allow_missing:
+        out.append(row)
+    for row in out:
+        if not groups or groups[-1][0]["group"] != row["group"]:
+            groups.append([row])
+        else:
+            groups[-1].append(row)
+    for g in groups:
+        if g[0]["role"] != "pos" or not 1 <= len(g) - 1 <= 3 or any(x["role"] != "neg" for x in g[1:]):
+            raise SystemExit(f"{path}: group {g[0]['group']} is not one pos followed by 1-3 negs")
+    if missing:
         raise SystemExit(f"{path}: {len(missing)} rows have no prefix entry (first {missing[:10]})")
-    return out, missing
+    return groups
 
 
-def smoke_rows(roots, n):
+def smoke_groups(roots, n):
     ents = []
     for root in roots:
         for d in sorted(Path(root).iterdir()):
@@ -78,9 +114,11 @@ def smoke_rows(roots, n):
     for j, (s, d, hx) in enumerate(ents[:n]):
         ids = np.frombuffer(bytes.fromhex(hx), dtype="<i8").tolist()  # S tokens; the row uses the S-1 entry prefix
         w = 1.0 if j % 2 == 0 else -1.0
+        n_sup = len(ids) - len(ids) // 2
         rows.append({"i": j, "input_ids": ids, "loss_start": len(ids) // 2, "weight": w,
-                     "role": "pos" if w > 0 else "neg", "task": f"smoke{j // 2}", "entry": d})
-    return rows
+                     "role": "pos" if w > 0 else "neg", "task": f"smoke{j // 2}", "group": j // 2,
+                     "code_span": None if w > 0 else (n_sup // 4, n_sup // 2), "entry": d})
+    return [rows[i:i + 2] for i in range(0, len(rows) - 1, 2)]
 
 
 def row_id(row):
@@ -100,12 +138,35 @@ def reference_cache(model, rows, lora, out):
     return ref
 
 
-def val_eval(model, val, lora, scale):
-    lbar = [float(np.mean(model.logprob(r, lora, scale))) for r in val]
-    pos, neg = lbar[0::2], lbar[1::2]
-    acc = float(np.mean([p > q for p, q in zip(pos, neg)]))
-    margin = float(np.mean([p - q for p, q in zip(pos, neg)]))
-    return {"val_acc": acc, "val_margin": margin, "val_pos_lbar": float(np.mean(pos)), "val_lbar": lbar}
+def val_eval(model, val_groups, lora, scale):
+    """Every solve x fail combination within each val task: own-pair accuracy and mean margin of mean-token lbar."""
+    by_task = {}
+    lbar = {}
+    for g in val_groups:
+        for r in g:
+            lbar[row_id(r)] = float(np.mean(model.logprob(r, lora, scale), dtype=np.float64))
+            by_task.setdefault(r["task"], {"pos": [], "neg": []})[r["role"]].append(lbar[row_id(r)])
+    pairs = [(p, q) for t in by_task.values() for p in t["pos"] for q in t["neg"]]
+    pos = [x for t in by_task.values() for x in t["pos"]]
+    return {"val_acc": float(np.mean([p > q for p, q in pairs])) if pairs else float("nan"),
+            "val_margin": float(np.mean([p - q for p, q in pairs])) if pairs else float("nan"),
+            "val_pos_lbar": float(np.mean(pos)) if pos else float("nan"), "val_pairs": len(pairs)}
+
+
+def delivery_margin(groups, dbar_pos, dbar_neg):
+    """Training advantage-weighted margin over each pos with its negs: sum (w_pos dbar_pos - |w_neg| dbar_neg) /
+    sum (|w_pos| + |w_neg|) per (pos, neg) pair; a negative's dbar is over its code span when --neg-code-span."""
+    num = den = 0.0
+    for g in groups:
+        p = g[0]
+        if row_id(p) not in dbar_pos:
+            continue
+        for q in g[1:]:
+            if row_id(q) not in dbar_neg:
+                continue
+            num += p["weight"] * dbar_pos[row_id(p)] - abs(q["weight"]) * dbar_neg[row_id(q)]
+            den += abs(p["weight"]) + abs(q["weight"])
+    return num / den if den else None
 
 
 def save_ckpt(out, step, lora, opt, state, args, base_identity):
@@ -125,24 +186,32 @@ def main():
     ap.add_argument("--entries", required=True, help="comma-separated entry roots")
     ap.add_argument("--data")
     ap.add_argument("--val")
+    ap.add_argument("--summary", help="round0.summary.json: the training rows' sha256 must match")
     ap.add_argument("--init", help="content-addressed LoRA init (safetensors); created if missing (--seed)")
     ap.add_argument("--base-identity", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--objective", choices=("gaw", "sft"), default="gaw")
     ap.add_argument("--sft-weight", type=float, default=1.0)
+    ap.add_argument("--neg-row-hinge", type=float, default=None)
+    ap.add_argument("--pos-anchor", type=float, default=None)
+    ap.add_argument("--pos-anchor-weight", type=float, default=1.0)
+    ap.add_argument("--neg-code-span", action="store_true")
     ap.add_argument("--sites", default=",".join(DEFAULT_SITES))
     ap.add_argument("--rank", type=int, default=64)
     ap.add_argument("--alpha", type=float, default=128.0)
     ap.add_argument("--seed", type=int, default=1031)
     ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--pairs-per-step", type=int, default=8)
-    ap.add_argument("--max-epochs", type=int, default=2)
+    ap.add_argument("--groups-per-step", "--pairs-per-step", dest="groups_per_step", type=int, default=8)
+    ap.add_argument("--max-epochs", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--eval-every", type=int, default=4)
     ap.add_argument("--row-cap", type=int, default=6144)
     ap.add_argument("--smoke-cache", type=int, default=0)
     ap.add_argument("--attempt", default=os.environ.get("KFORGE_ATTEMPT", "0"))
     a = ap.parse_args()
+    flags_on = a.neg_row_hinge is not None or a.pos_anchor is not None or a.neg_code_span
+    if flags_on and a.objective != "gaw":
+        raise SystemExit("--neg-row-hinge / --pos-anchor / --neg-code-span apply to --objective gaw only")
     tier = require_tier_a()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -153,12 +222,13 @@ def main():
     t0 = time.perf_counter()
     model = T.Model(a.pack)
     if a.smoke_cache:
-        rows = smoke_rows(roots, a.smoke_cache)
-        val = rows
+        groups = smoke_groups(roots, a.smoke_cache)
+        val_groups = groups
     else:
         idx = T.index_entries(*roots)
-        rows, _ = load_pairs(a.data, idx, a.row_cap)
-        val, _ = load_pairs(a.val, idx, a.row_cap)
+        groups = load_groups(a.data, idx, a.row_cap, a.summary)
+        val_groups = load_groups(a.val, idx, a.row_cap)
+    rows = [r for g in groups for r in g]
     if a.init and Path(a.init).exists():
         lora = T.tensors_to_lora(T.load_tensors(a.init), model.layers, sites)
         init_sha = T.file_sha256(a.init)
@@ -167,31 +237,41 @@ def main():
         init_path = Path(a.init) if a.init else out / "init.safetensors"
         init_sha = T.save_tensors(T.lora_to_tensors(lora), init_path)
     scale = a.alpha / a.rank
-    params = T.lora_to_tensors(lora)
-    opt = T.new_opt(params)
-    meta = {"env": env, "tier": tier, "args": vars(a), "init_sha256": init_sha, "rows": len(rows), "val_rows": len(val),
-            "attempt": a.attempt, "t_load_s": time.perf_counter() - t0}
+    opt = T.new_opt(T.lora_to_tensors(lora))
+    meta = {"env": env, "tier": tier, "args": vars(a), "init_sha256": init_sha, "groups": len(groups), "rows": len(rows),
+            "val_groups": len(val_groups), "attempt": a.attempt, "t_load_s": time.perf_counter() - t0}
     (out / "run.json").write_text(json.dumps(meta, indent=1, default=str))
-    log(out, {"event": "start", "rows": len(rows), "val": len(val), "init_sha256": init_sha, "sites": sites,
+    log(out, {"event": "start", "groups": len(groups), "rows": len(rows), "val_groups": len(val_groups),
+              "init_sha256": init_sha, "sites": sites, "flags": {"neg_row_hinge": a.neg_row_hinge,
+              "pos_anchor": a.pos_anchor, "pos_anchor_weight": a.pos_anchor_weight, "neg_code_span": a.neg_code_span},
               "os_build": env.get("os_build"), "arch": env.get("MLX_METAL_GPU_ARCH")})
     ref = reference_cache(model, rows, lora, out) if a.objective == "gaw" else {}
     log(out, {"event": "reference_cached", "rows": len(ref)})
-    v0 = val_eval(model, val, lora, scale)
-    log(out, {"event": "eval", "step": 0, **{k: v for k, v in v0.items() if k != "val_lbar"}})
-    best = {"acc": v0["val_acc"], "margin": v0["val_margin"], "step": 0, "dir": None}
+    v0 = val_eval(model, val_groups, lora, scale)
+    log(out, {"event": "eval", "step": 0, **v0})
     pos0 = v0["val_pos_lbar"]
-    since_best, step, stop = 0, 0, None
-    pairs = [(rows[i], rows[i + 1]) for i in range(0, len(rows), 2)]
-    last_delta = {}
-    steps_per_epoch = math.ceil(len(pairs) / a.pairs_per_step)
+    step, stop, judged = 0, None, None
+    dbar_pos, dbar_neg = {}, {}
+    steps_per_epoch = math.ceil(len(groups) / a.groups_per_step)
     for epoch in range(a.max_epochs):
-        for s0 in range(0, len(pairs), a.pairs_per_step):
-            chunk = pairs[s0:s0 + a.pairs_per_step]
+        for s0 in range(0, len(groups), a.groups_per_step):
+            chunk = groups[s0:s0 + a.groups_per_step]
             t_step = time.perf_counter()
-            acc, terms, toks, masked, flips = None, {"pos": 0.0, "neg": 0.0}, 0, {"pos": [0, 0], "neg": [0, 0]}, 0
-            for r in [x for p in chunk for x in p]:
+            acc, toks = None, 0
+            terms = {"pos": 0.0, "neg": 0.0, "anchor": 0.0}
+            sat = {"pos": [0, 0], "neg": [0, 0]}
+            hinge_off = anchor_on = 0
+            for r in [x for g in chunk for x in g]:
                 n = len(r["input_ids"]) - r["loss_start"]
-                fn = T.gaw_token_scale(r["weight"], ref[row_id(r)]) if a.objective == "gaw" else T.sft_token_scale(n)
+                if a.objective == "sft":
+                    fn = T.sft_token_scale(n)
+                elif flags_on:
+                    fn = T.R0TokenScale(r["weight"], ref[row_id(r)],
+                                        code_span=r["code_span"] if (a.neg_code_span and r["role"] == "neg") else None,
+                                        neg_row_hinge=a.neg_row_hinge, pos_anchor=a.pos_anchor,
+                                        anchor_w=a.pos_anchor_weight)
+                else:
+                    fn = T.gaw_token_scale(r["weight"], ref[row_id(r)])  # section 2 exactly (defaults)
                 grads, info = model.row_grads(r, lora, scale, fn)
                 if info["route_flips_recompute"]:
                     stop = f"router/replay mismatch on recompute (row {r['i']}: {info['route_flips_recompute']} flips)"
@@ -202,11 +282,27 @@ def main():
                 acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in acc}  # left fold
                 logp = info["logp"]
                 if a.objective == "gaw":
-                    m = info["cot"] != 0
+                    ref_r = ref[row_id(r)].astype(np.float64)
+                    span = r["code_span"] if (a.neg_code_span and r["role"] == "neg" and r["code_span"]) else (0, n)
+                    m = np.zeros(n, bool)
+                    cot = info["cot"]
+                    if getattr(fn, "info", None):
+                        fi = fn.info
+                        hinge_off += int(fi["hinge_off"])
+                        anchor_on += int(fi["anchor_active"])
+                        terms["anchor"] += fi["anchor_loss"]
+                        sat[r["role"]][0] += fi["masked"]
+                        sat[r["role"]][1] += fi["size"]
+                        m = cot != 0
+                        if fi["anchor_active"]:
+                            m = (cot - np.float32(a.pos_anchor_weight / n)) != 0
+                    else:
+                        m = cot != 0
+                        sat[r["role"]][0] += int((~m).sum())
+                        sat[r["role"]][1] += int(m.size)
                     terms[r["role"]] += float(-(r["weight"] / T.C_GAW) * np.sum(logp[m], dtype=np.float64))
-                    masked[r["role"]][0] += int((~m).sum())
-                    masked[r["role"]][1] += int(m.size)
-                    last_delta[row_id(r)] = float(np.mean(logp.astype(np.float64) - ref[row_id(r)]))
+                    d = float(np.mean(logp[span[0]:span[1]].astype(np.float64) - ref_r[span[0]:span[1]]))
+                    (dbar_pos if r["role"] == "pos" else dbar_neg)[row_id(r)] = d
                 else:
                     terms[r["role"]] += float(-np.mean(logp, dtype=np.float64)) * a.sft_weight
                 toks += n
@@ -216,60 +312,55 @@ def main():
             try:
                 params, opt, st = T.clip_and_adam(params, acc, len(chunk), opt, lr=a.lr)
             except FloatingPointError as e:
-                stop = str(e)
+                stop = f"divergence: {e}"
                 break
             lora = T.tensors_to_lora(params, model.layers, sites)
             step += 1
-            loss = (terms["pos"] + terms["neg"]) / len(chunk)
-            rec = {"event": "step", "step": step, "epoch": epoch, "loss": loss, "term_pos": terms["pos"] / len(chunk),
-                   "term_neg": terms["neg"] / len(chunk), "grad_norm": st["grad_norm"], "clip_scale": st["clip_scale"],
-                   "tokens": toks, "route_flips_recompute": 0, "t_step_s": time.perf_counter() - t_step,
-                   "peak_gb": mx.get_peak_memory() / 1e9}
+            loss = (terms["pos"] + terms["neg"] + terms["anchor"]) / len(chunk)
+            rec = {"event": "step", "step": step, "epoch": epoch, "loss": loss,
+                   **{f"term_{k}": v / len(chunk) for k, v in terms.items()}, "grad_norm": st["grad_norm"],
+                   "clip_scale": st["clip_scale"], "tokens": toks, "route_flips_recompute": 0,
+                   "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9}
             if a.objective == "gaw":
-                rec["sat_pos"] = masked["pos"][0] / max(masked["pos"][1], 1)  # positive tokens at ratio 2 (masked out)
-                rec["sat_neg"] = masked["neg"][0] / max(masked["neg"][1], 1)  # negative tokens at 0.8 (masked out)
+                rec["sat_pos"] = sat["pos"][0] / max(sat["pos"][1], 1)  # positive tokens at ratio 2 (masked out)
+                rec["sat_neg"] = sat["neg"][0] / max(sat["neg"][1], 1)  # negative tokens at 0.8 (masked out)
+                rec["neg_rows_hinged_off"] = hinge_off
+                rec["pos_rows_anchor_active"] = anchor_on
             log(out, rec)
-            if step % a.eval_every == 0 or (a.max_steps and step >= a.max_steps):
-                v = val_eval(model, val, lora, scale)
-                dm = None
-                if a.objective == "gaw" and last_delta:  # training-pair advantage-weighted margin (latest visits)
-                    num = sum(p["weight"] * last_delta.get(row_id(p), 0.0) - q["weight"] * last_delta.get(row_id(q), 0.0)
-                              for p, q in pairs)
-                    den = sum(abs(p["weight"]) + abs(q["weight"]) for p, q in pairs)
-                    dm = num / den
+            end_of_epoch = s0 + a.groups_per_step >= len(groups)
+            last = bool(a.max_steps and step >= a.max_steps)
+            if step % a.eval_every == 0 or end_of_epoch or last:
+                v = val_eval(model, val_groups, lora, scale)
+                dm = delivery_margin(groups, dbar_pos, dbar_neg) if a.objective == "gaw" else None
                 d = save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "cursor": s0 + len(chunk),
-                                                     "init_sha256": init_sha, "attempt": a.attempt}, a, base_identity)
-                gain = v["val_acc"] - best["acc"]
-                if gain >= 0.02 or (best["dir"] is None and v["val_acc"] >= best["acc"]):
-                    best = {"acc": v["val_acc"], "margin": v["val_margin"], "step": step, "dir": str(d)}
-                    since_best = 0
-                else:
-                    since_best += 1
-                log(out, {"event": "eval", "step": step, **{k: x for k, x in v.items() if k != "val_lbar"},
-                          "delivery_margin": dm, "best_step": best["step"], "since_best": since_best, "ckpt": str(d)})
-                if since_best >= 3:
-                    stop = "early stop: 3 evals without val accuracy gain >= 0.02"
+                                                     "end_of_epoch": end_of_epoch, "init_sha256": init_sha,
+                                                     "attempt": a.attempt}, a, base_identity)
+                if end_of_epoch and epoch == 0:
+                    judged = d  # JUDGED = end of epoch 1, fixed in advance
+                log(out, {"event": "eval", "step": step, "epoch": epoch, **v, "delivery_margin": dm, "ckpt": str(d),
+                          "judged": end_of_epoch and epoch == 0})
+                if not all(math.isfinite(x) for x in (v["val_pos_lbar"],)):
+                    stop = "divergence: non-finite val log-prob"
                 elif v["val_pos_lbar"] < pos0 - 0.05:
                     stop = f"displacement: val positives' lbar {v['val_pos_lbar']:.4f} < step-0 {pos0:.4f} - 0.05"
-            if stop or (a.max_steps and step >= a.max_steps):
+            if stop or last:
                 break
         if stop or (a.max_steps and step >= a.max_steps):
             break
     final = out / "ckpt" / f"step-{step:06d}"
-    if not final.exists() and step > 0:
+    if step > 0 and not final.exists():
         final = save_ckpt(out, step, lora, opt, {"step": step, "final": True, "init_sha256": init_sha,
                                                  "attempt": a.attempt}, a, base_identity)
-    # judged checkpoint: the end of the run (epoch 2) unless an early/displacement stop fired -> the best checkpoint
-    judged = Path(best["dir"]) if (stop and stop.startswith(("early", "displacement")) and best["dir"]) else final
-    if step > 0:
+    if judged is None and step > 0 and not stop:
+        judged = final  # a run shorter than one epoch (smoke): its last checkpoint
+    if judged is not None:
         (out / "JUDGED").write_text(str(judged) + "\n")
         exp = out / "export"
         if not exp.exists():
-            import shutil
             shutil.copytree(judged / "adapter", exp)
-    log(out, {"event": "done", "steps": step, "steps_per_epoch": steps_per_epoch, "stop": stop, "judged": str(judged),
-              "t_total_s": time.perf_counter() - t0})
-    if stop and not stop.startswith(("early", "displacement")):
+    log(out, {"event": "done", "steps": step, "steps_per_epoch": steps_per_epoch, "stop": stop,
+              "judged": str(judged) if judged else None, "t_total_s": time.perf_counter() - t0})
+    if stop:
         sys.exit(f"stopped: {stop}")
 
 

@@ -240,6 +240,49 @@ def gaw_token_scale(w, logp_ref):
     return fn
 
 
+class R0TokenScale:
+    """Round-0 GAW (PLAN_ROUND0 section 2) plus the 14:20 flags, all OFF by default (then identical to
+    gaw_token_scale). For one row with signed weight w, cached reference logpi_ref and Delta_t = logpi_t - logpi_ref_t:
+      positives: m = 1[Delta < log 2] over the full supervised span;
+      negatives: m = 1[Delta > log 0.8] over the code span [a, b) when code_span (else the full span), AND, with
+                 neg_row_hinge=d, the whole row only while mean_{[a,b)} Delta > -d (per row per step, no gradient);
+      cotangent of NLL_t = w m_t / C;
+      pos_anchor=e (positives): + anchor_w * max(0, (mean logpi_ref - e) - mean logpi) over the full span, i.e. a
+                 cotangent of anchor_w / n on every token while active (mean-normalised, not C).
+    After a call, .info holds {masked, size, hinge_off, anchor_active, anchor_loss, dbar}."""
+
+    def __init__(self, w, logp_ref, *, code_span=None, neg_row_hinge=None, pos_anchor=None, anchor_w=1.0):
+        self.w, self.ref = float(w), np.asarray(logp_ref, np.float32)
+        self.span, self.hinge, self.anchor, self.anchor_w = code_span, neg_row_hinge, pos_anchor, anchor_w
+        self.info = {}
+
+    def __call__(self, nll):
+        n = nll.shape[0]
+        logp = (-nll).astype(np.float64)
+        delta = logp - self.ref.astype(np.float64)
+        a, b = (0, n) if (self.w > 0 or self.span is None) else (int(self.span[0]), int(self.span[1]))
+        sel = np.zeros(n, bool)
+        sel[a:b] = True
+        if self.w > 0:
+            m = (delta < LOG2) & sel
+        else:
+            m = (delta > LOG08) & sel
+        dbar = float(delta[a:b].mean()) if b > a else 0.0
+        hinge_off = bool(self.w < 0 and self.hinge is not None and not dbar > -float(self.hinge))
+        if hinge_off:
+            m[:] = False
+        cot = (np.float32(self.w) * m.astype(np.float32) / np.float32(C_GAW)).astype(np.float32)
+        anchor_loss, active = 0.0, False
+        if self.w > 0 and self.anchor is not None:
+            gap = (float(self.ref.astype(np.float64).mean()) - float(self.anchor)) - float(logp.mean())
+            if gap > 0:
+                active, anchor_loss = True, float(self.anchor_w) * gap
+                cot = (cot + np.float32(float(self.anchor_w) / n)).astype(np.float32)
+        self.info = {"masked": int((~m & sel).sum()), "size": int(sel.sum()), "hinge_off": hinge_off,
+                     "anchor_active": active, "anchor_loss": anchor_loss, "dbar": dbar}
+        return cot
+
+
 def sft_token_scale(n):
     return lambda nll: np.full(nll.shape, np.float32(1.0 / n), np.float32)
 
