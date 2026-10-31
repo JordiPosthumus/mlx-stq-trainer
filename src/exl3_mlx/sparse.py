@@ -129,24 +129,28 @@ def indexer_query_weights(x, qr, iq_b_linear, weights_proj, config, start=0):
     return query, w
 
 
-def indexer_select(query, weights, keys, candidates, config, layer_id, query_chunk=16):
-    """The discrete half (FrozenIndexer.select) for a CONSUMER layer (candidates given). Returns selected [S, K]."""
+def indexer_select(query, weights, keys, candidates, config, layer_id, query_chunk=16, return_scores=False):
+    """The discrete half (FrozenIndexer.select) for a CONSUMER layer (candidates given). Returns selected [S, K]
+    (and, with return_scores, the raw fp32 index scores [S, C] before the causal/candidate masks: tie diagnostics)."""
     heads, dim = config["index_n_heads"], config["index_head_dim"]
     s = query.shape[0]
     keys32 = mx.stop_gradient(keys).astype(mx.float32)
-    out = []
+    out, raw = [], []
     ratio = config["compress_ratios"][layer_id]
     for start in range(0, s, query_chunk):
         end = min(start + query_chunk, s)
         score = query[start:end].astype(mx.float32).reshape(-1, dim) @ keys32.T  # [(Qc*H), C]
         score = mx.maximum(score.reshape(end - start, heads, -1), 0.0) * dim ** -0.5
         score = (score * (weights[start:end, :, None] * heads ** -0.5)).sum(axis=1)  # [Qc, C]
+        if return_scores:
+            raw.append(score)
         visible = (mx.arange(start, end) + 1) // ratio
         out.append(select_index_scores(score, visible, topk=config["index_topk"],
                                        block_size=config.get("candidate_block_size", 8),
                                        candidates=candidates[start:end]))
-        mx.eval(out[-1])
-    return mx.concatenate(out, axis=0)
+        mx.eval(out[-1], *raw[-1:])
+    sel = mx.concatenate(out, axis=0)
+    return (sel, mx.concatenate(raw, axis=0)) if return_scores else sel
 
 
 def sort_selected(sel):

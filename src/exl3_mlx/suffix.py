@@ -81,9 +81,10 @@ def chunked_nll_backward(hidden, head, targets, scale, *, chunk: int = 32):
     return mx.concatenate(parts, axis=0)
 
 
-def row_head(h, pre, norm_weight, eps, input_ids, loss_start, head, *, chunk: int = 32):
+def row_head(h, pre, norm_weight, eps, input_ids, loss_start, head, *, chunk: int = 32, grad_scale=None):
     """One row's head pass. h [S, hc, D] / pre: the layer-39 streams (S = len(input_ids) - 1). Returns
-    (nll_sum float64, n, d h, d pre) where the grads are of the row's per-token MEAN NLL (scale fp32(1/n))."""
+    (nll_sum float64, n, d h, d pre) where the grads are of the row's per-token MEAN NLL (scale fp32(1/n)), or of
+    grad_scale * nll_sum when given (the parity refs differentiate the sum: grad_scale=1.0)."""
     ids = [int(t) for t in input_ids]
     s_len = len(ids) - 1
     if not 1 <= loss_start <= s_len or h.shape[0] != s_len:
@@ -93,7 +94,8 @@ def row_head(h, pre, norm_weight, eps, input_ids, loss_start, head, *, chunk: in
     hidden = final_collapse(h, pre, norm_weight, eps)
     rows = hidden[loss_start - 1:s_len]
     nll = chunked_nll(rows, head, targets, chunk=chunk)
-    drows = chunked_nll_backward(rows, head, targets, float(np.float32(1.0 / n)), chunk=chunk)
+    scale = float(np.float32(1.0 / n)) if grad_scale is None else float(grad_scale)
+    drows = chunked_nll_backward(rows, head, targets, scale, chunk=chunk)
     dhidden = mx.concatenate([mx.zeros((loss_start - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
     _, (dh, dpre) = mx.vjp(lambda a, b: final_collapse(a, b, norm_weight, eps), [h, pre], [dhidden])
     return nll, n, dh, dpre
