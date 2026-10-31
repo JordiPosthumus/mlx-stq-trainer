@@ -38,6 +38,8 @@ def main():
     ap.add_argument("--run-id", required=True)
     ap.add_argument("--host-id", required=True)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--keys", default="", help="file with one row key per line (without row_); default all")
+    ap.add_argument("--max-groups", type=int, default=0, help="stop after N groups (so a loop can release the lock)")
     ap.add_argument("--start-floor-gb", type=float, default=40.0)
     ap.add_argument("--stop-floor-gb", type=float, default=20.0)
     a = ap.parse_args()
@@ -59,6 +61,12 @@ def main():
     msha = hashlib.sha256((root / "engram" / "engram-manifest.json").read_bytes()).hexdigest()
     z = np.load(os.path.expanduser(a.rows))
     keys = sorted(k for k in z.files if k.startswith("row_"))
+    if a.keys:
+        want = [ln.strip() for ln in Path(os.path.expanduser(a.keys)).read_text().split() if ln.strip()]
+        missing = [w for w in want if f"row_{w}" not in z.files]
+        if missing:
+            raise SystemExit(f"--keys: not in {a.rows}: {missing[:5]}")
+        keys = [f"row_{w}" for w in want]
     if a.limit:
         keys = keys[: a.limit]
     rows = {k: z[k].reshape(-1).astype(np.int64) for k in keys}
@@ -89,9 +97,14 @@ def main():
 
     todo = [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists()]
     log(f"{len(keys)} rows, {len(todo)} to produce, group {a.group}, threads {a.threads}, binding producer dsv41-cpu")
+    if not todo:
+        log("nothing to produce")
+        sys.exit(3)  # produce_loop.sh: all assigned rows exist
     for g0 in range(0, len(todo), a.group):
+        if a.max_groups and g0 // a.group >= a.max_groups:
+            break
         grp = todo[g0:g0 + a.group]
-        side = {k: er.SidecarRows(Path(os.path.expanduser(a.sidecars)) / f"sidecar_{k}.npz", rows[k], token_map,
+        side = {k: er.SidecarRows(Path(os.path.expanduser(a.sidecars)) / f"sidecar_{k[4:]}.npz", rows[k], token_map,
                                   config, layout, msha) for k in grp}
 
         def gather(k, layer, hashes):
@@ -121,8 +134,11 @@ def main():
             writer.put(rows[k], state, group_rows=[rows[kk] for kk in grp],
                        engram_source={"sidecar_sha256": side[k].receipt["key"]})
         dt = time.monotonic() - t0
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30  # bytes on macOS
         log(f"group {g0 // a.group}: {len(grp)} rows / {toks} tokens in {dt:.0f}s "
-            f"({dt / len(grp):.0f} s/row, {dt / toks * 1000:.2f} ms/token)")
+            f"({dt / len(grp):.0f} s/row, {dt / toks * 1000:.2f} ms/token) load1 {os.getloadavg()[0]:.2f} "
+            f"maxrss {rss:.1f}GB keys {','.join(k[4:] for k in grp)}")
     log("done")
 
 

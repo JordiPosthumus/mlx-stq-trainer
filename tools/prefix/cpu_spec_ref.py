@@ -110,15 +110,18 @@ def main():
 
     # --- recorders --------------------------------------------------------------------------------------------
     rec = {"on": False, "scores": False, "label": None, "gate": [], "index": []}
-    orig_gate_call = moe_mod.DeepSeekGate.__call__
+    # Record at DeepSeekGate.select: block.Layer wraps every gate in dsv41.block.TapedGate, whose __call__ calls the
+    # INNER gate's scores()/select() and never DeepSeekGate.__call__ (patching __call__ recorded nothing; the M1c
+    # router-flip counts were therefore absent). select(scores) is the routing decision itself (top-k of scores+bias).
+    orig_gate_select = moe_mod.DeepSeekGate.select
 
-    def gate_call(self, x):
-        w, idx = orig_gate_call(self, x)
+    def gate_select(self, scores):
+        idx = orig_gate_select(self, scores)
         if rec["on"]:
             rec["gate"].append((rec["label"], idx.detach().clone(),
-                                self.scores(x).detach().clone() if rec["scores"] else None))
-        return w, idx
-    moe_mod.DeepSeekGate.__call__ = gate_call
+                                scores.detach().clone() if rec["scores"] else None))
+        return idx
+    moe_mod.DeepSeekGate.select = gate_select
     orig_select = sp_mod.select_index_scores
 
     def select(scores, visible, **kw):
