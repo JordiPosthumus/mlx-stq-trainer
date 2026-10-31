@@ -69,6 +69,10 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     log_f = (out / "run.log").open("a")
 
+    def free_ok(min_gb=16.0):
+        st = os.statvfs(str(out))
+        return st.f_bavail * st.f_frsize / 1e9 >= min_gb
+
     def log(msg):
         line = f"{time.strftime('%F %T')} {msg}"
         print(line, flush=True)
@@ -177,6 +181,9 @@ def main():
             r1, r2 = prod.engram_rows(i, hashes["R1"]), prod.engram_rows(i, hashes["R2"])
             rows_u, rows_b = [r1, r1, r2], [r1, r2]
         rec.update(on=True, scores=i in dumps, label="U", gate=[], index=[])
+        if i in dumps and not free_ok():
+            log(f"layer {i}: SKIPPING dumps, FastExt below 16 GB free")
+            dumps.discard(i)
         if i in dumps:  # dump U.R1's INPUT to this layer (for teacher-forced parity)
             save_file({"h": U[0][0].contiguous(), "pre": U[0][1].contiguous(),
                        **{f"kv{k}": U[0][2][k].contiguous() for k in range(4)}}, str(out / f"R1_in_L{i:02d}.safetensors"))
@@ -204,7 +211,12 @@ def main():
                                                 gu[2] if len(gu) > 2 else None)}
         metrics_f.write(json.dumps(m) + "\n")
         metrics_f.flush()
-        log(f"layer {i}: build {tb:.0f}s U {tu:.0f}s B {tbt:.0f}s | chaos h_frac {m['chaos_R1p_vs_R1']['h_frac_diff']:.4f} "
+        try:
+            import resource
+            m["max_rss_gb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e9, 2)  # bytes on macOS
+        except Exception:
+            pass
+        log(f"layer {i}: rss_peak {m.get('max_rss_gb')} GB build {tb:.0f}s U {tu:.0f}s B {tbt:.0f}s | chaos h_frac {m['chaos_R1p_vs_R1']['h_frac_diff']:.4f} "
             f"rel {m['chaos_R1p_vs_R1']['h_rel_mean_max'][0]:.2e} | batched R1 h_frac "
             f"{m['batched_vs_unbatched_R1']['h_frac_diff']:.4f} rel {m['batched_vs_unbatched_R1']['h_rel_mean_max'][0]:.2e}")
         if i in dumps:
