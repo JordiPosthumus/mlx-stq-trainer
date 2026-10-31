@@ -76,6 +76,9 @@ acq=0
 log "acquired; load1 $(sysctl -n vm.loadavg | awk '{print $2}')"
 running=1
 rc=0
+# keep the host awake for the life of the job (laptops idle-sleep mid-run: vakarismb 2026-10-31 12:25); caffeinate
+# lives in our process group, so cleanup ends it with the job. -s only holds on AC power: long laptop runs need AC + lid open.
+caffeinate -i -s -w $$ &
 "$@" &
 wait $! || rc=$?
 log "job exit $rc"
