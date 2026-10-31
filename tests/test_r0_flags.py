@@ -16,7 +16,7 @@ from exl3_mlx import stqtrain as T
 R0 = G.R0
 
 
-def _write_rows(tmp, n_groups=3, seed=1, negs=(2, 1, 3), break_=None, entry_kw=None):
+def _write_rows(tmp, n_groups=3, seed=1, negs=(2, 1, 3), break_=None, entry_kw=None, pos_spans=False):
     g = np.random.default_rng(seed)
     rows, meta, ents = [], [], tmp / "entries"
     ents.mkdir(exist_ok=True)
@@ -28,7 +28,10 @@ def _write_rows(tmp, n_groups=3, seed=1, negs=(2, 1, 3), break_=None, entry_kw=N
             n = len(ids) - 20
             w = float(g.uniform(0.5, 1.5)) * (1 if role == "pos" else -1)
             m = {"task": f"t{grp}", "group": grp, "role": role, "weight": w, "tokens": n,
-                 "code_span": None if role == "pos" else [3, n - 4]}
+                 "code_span": ([2, n - 2] if pos_spans else None) if role == "pos" else [3, n - 4],
+                 "neg_mask_spans": None if role == "pos" else [[3, 8], [12, n - 6]],
+                 "neg_class": None if role == "pos" else ("compile_error" if j % 2 else "incorrect"),
+                 "format_clean": True}
             rows.append({"input_ids": ids, "loss_start": 20})
             meta.append(m)
             G.write_entry(ents / f"e{i}", ids, **((entry_kw or {}).get(i, {})))
@@ -56,18 +59,20 @@ def _run(tmp, mp, flags=(), steps=3, gps=2, patch=None):
             "--val", str(tmp / "val.rows.jsonl"), "--summary", str(tmp / "summary.json"), "--base-identity",
             str(tmp / "bi.json"), "--out", str(out), "--sites", ",".join(G.SITES), "--rank", str(G.RANK), "--alpha",
             str(2 * G.RANK), "--groups-per-step", str(gps), "--max-steps", str(steps), "--max-epochs", "3",
-            "--eval-every", "100", "--lr", "1e-2", "--producer", "dsv41-cpu", *flags]
+            "--eval-every", "100", "--lr", "1e-1", "--producer", "dsv41-cpu", *flags]
     mp.setattr(R0.sys, "argv", argv)
     R0.main()
     return T.load_tensors(out / "ckpt" / f"step-{steps:06d}" / "adapter" / "adapter.safetensors")
 
 
-def _reference(rows, meta, steps, gps, hinge=None, anchor=None, anchor_w=1.0, span=False, lr=1e-2, scale=2.0):
+def _reference(rows, meta, steps, gps, hinge=None, anchor=None, anchor_w=1.0, span=False, lr=1e-1, scale=2.0,
+               mspan=False):
     fm = G.FakeModel("x")
     P = T.lora_to_tensors(T.init_lora(fm.weights, G.LAYERS, G.SITES, G.RANK, 1031))
     keys = sorted(P)
     rr = [{"i": i, "input_ids": r["input_ids"], "loss_start": r["loss_start"], "weight": m["weight"],
-           "group": m["group"], "span": m["code_span"]} for i, (r, m) in enumerate(zip(rows, meta))]
+           "group": m["group"], "span": m["code_span"], "mspans": m.get("neg_mask_spans")}
+          for i, (r, m) in enumerate(zip(rows, meta))]
     shapes = {k: P[k].shape for k in keys}
     refs = [G.FakeModel.feats(r, keys, shapes)[0] for r in rr]
     groups = []
@@ -84,23 +89,29 @@ def _reference(rows, meta, steps, gps, hinge=None, anchor=None, anchor_w=1.0, sp
         acc = None
         for r in [x for g in chunk for x in g]:
             base, F = G.FakeModel.feats(r, keys, shapes)
-            logp = base + np.float32(scale) * sum(np.tensordot(F[k], P[k], axes=P[k].ndim) for k in keys).astype(np.float32)
+            logp = base + np.float32(scale) * sum(np.tensordot(F[k], P[k], axes=P[k].ndim) for k in G.lin(keys)).astype(np.float32)
             n = logp.size
             delta = logp.astype(np.float64) - refs[r["i"]].astype(np.float64)
-            a, b = (r["span"] if (span and r["weight"] < 0) else (0, n))
             sel = np.zeros(n, bool)
-            sel[a:b] = True
+            if r["weight"] < 0 and mspan:
+                for a, b in r["mspans"]:
+                    sel[a:b] = True
+            elif r["weight"] < 0 and span:
+                sel[r["span"][0]:r["span"][1]] = True
+            else:
+                sel[:] = True
             if r["weight"] > 0:
                 mask = (delta < math.log(2)) & sel
             else:
                 mask = (delta > math.log(0.8)) & sel
-                if hinge is not None and not delta[a:b].mean() > -hinge:
+                if hinge is not None and not delta[sel].mean() > -hinge:
                     mask[:] = False
             cot = np.float32(r["weight"]) * mask.astype(np.float32) / np.float32(2048.0)
             if r["weight"] > 0 and anchor is not None:
                 if (refs[r["i"]].astype(np.float64).mean() - anchor) - logp.astype(np.float64).mean() > 0:
                     cot = (cot + np.float32(anchor_w / n)).astype(np.float32)
-            g = {k: (-np.float32(scale) * np.tensordot(cot.astype(np.float32), F[k], axes=1)).astype(np.float32) for k in keys}
+            g = {k: (-np.float32(scale) * np.tensordot(cot.astype(np.float32), F[k], axes=1)).astype(np.float32)
+                 if k in G.lin(keys) else np.zeros_like(P[k]) for k in keys}
             acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in keys}
         g = {k: (acc[k] / np.float32(len(chunk))).astype(np.float32) for k in keys}
         tot = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in keys))

@@ -98,10 +98,17 @@ def load_groups(path, idx, row_cap, summary=None, val=False):
             if span is None or not (0 <= span[0] < span[1] <= n):
                 raise SystemExit(f"{path} row {i}: negative code_span {span} not inside [0, {n})")
         key = T.tokens_hex(r["input_ids"][:-1])
+        if span is not None and not (0 <= span[0] < span[1] <= n):
+            raise SystemExit(f"{path} row {i}: code_span {span} not inside [0, {n})")
+        mspans = m.get("neg_mask_spans")
+        if mspans is not None and not val and role == "neg":
+            if span is None or not mspans or any(not (span[0] <= x[0] < x[1] <= span[1]) for x in mspans):
+                raise SystemExit(f"{path} row {i}: neg_mask_spans {mspans} not inside code_span {span}")
         row = {"i": i, "input_ids": r["input_ids"], "loss_start": int(r["loss_start"]), "weight": w, "role": role,
-               "task": m.get("task"),
+               "task": m.get("task"), "neg_class": m.get("neg_class"), "format_clean": m.get("format_clean"),
                "group": (i // 2) if legacy else (m.get("task") if val else int(m["group"])),
-               "code_span": tuple(span) if span is not None else None, "entry": idx.get(key)}
+               "code_span": tuple(span) if span is not None else None,
+               "mask_spans": [tuple(x) for x in mspans] if mspans else None, "entry": idx.get(key)}
         if row["entry"] is None:
             missing.append(i)
         out.append(row)
@@ -172,25 +179,61 @@ def val_eval(model, val_groups, lora, scale):
             by_task.setdefault(r["task"], {"pos": [], "neg": []})[r["role"]].append(lbar[row_id(r)])
     pairs = [(p, q) for t in by_task.values() for p in t["pos"] for q in t["neg"]]
     pos = [x for t in by_task.values() for x in t["pos"]]
-    return {"val_acc": float(np.mean([p > q for p, q in pairs])) if pairs else float("nan"),
-            "val_margin": float(np.mean([p - q for p, q in pairs])) if pairs else float("nan"),
-            "val_pos_lbar": float(np.mean(pos)) if pos else float("nan"), "val_pairs": len(pairs)}
+    res = {"val_acc": float(np.mean([p > q for p, q in pairs])) if pairs else float("nan"),
+           "val_margin": float(np.mean([p - q for p, q in pairs])) if pairs else float("nan"),
+           "val_pos_lbar": float(np.mean(pos)) if pos else float("nan"), "val_pairs": len(pairs)}
+    for tag, want in (("clean", True), ("dirty", False)):  # split by the negative's format_clean (REVIEW F6)
+        sp = [(lbar[row_id(p)], lbar[row_id(q)]) for g in val_groups for p in g if p["role"] == "pos"
+              for q in g if q["role"] == "neg" and bool(q.get("format_clean")) == want]
+        res[f"val_acc_{tag}"] = float(np.mean([a > b for a, b in sp])) if sp else None
+        res[f"val_margin_{tag}"] = float(np.mean([a - b for a, b in sp])) if sp else None
+        res[f"val_pairs_{tag}"] = len(sp)
+    return res
 
 
-def delivery_margin(groups, dbar_pos, dbar_neg):
-    """Training advantage-weighted margin over each pos with its negs: sum (w_pos dbar_pos - |w_neg| dbar_neg) /
-    sum (|w_pos| + |w_neg|) per (pos, neg) pair; a negative's dbar is over its code span when --neg-code-span."""
-    num = den = 0.0
-    for g in groups:
-        p = g[0]
-        if row_id(p) not in dbar_pos:
-            continue
-        for q in g[1:]:
-            if row_id(q) not in dbar_neg:
-                continue
-            num += p["weight"] * dbar_pos[row_id(p)] - abs(q["weight"]) * dbar_neg[row_id(q)]
-            den += abs(p["weight"]) + abs(q["weight"])
-    return num / den if den else None
+def val_pos_lbar(model, val_groups, lora, scale):
+    """The displacement guard alone: val positives' mean-token lbar (cheap, run every --displacement-every steps)."""
+    pos = [float(np.mean(model.logprob(r, lora, scale), dtype=np.float64)) for g in val_groups for r in g
+           if r["role"] == "pos"]
+    return float(np.mean(pos)) if pos else float("nan")
+
+
+def delivery_pass(model, groups, lora, scale, ref, *, pos_min, neg_max, undosed_max, n_groups=0):
+    """REVIEW F1: ONE forward pass at the judged weights over the training rows (the first n_groups groups when > 0,
+    pre-registered), Delta-bar = mean_t(logpi - logpi_ref) on the SAME span definition for positives and negatives
+    (code span; the full span is reported too). |w|-weighted class means. State:
+      undosed     : max(|dbar_pos|, |dbar_neg|) < undosed_max (no capacity conclusion);
+      delivered   : dbar_pos >= pos_min AND dbar_neg <= neg_max;
+      undelivered : otherwise."""
+    use = groups[:n_groups] if n_groups else groups
+    per, sums = [], {"pos": [0.0, 0.0, 0.0], "neg": [0.0, 0.0, 0.0]}  # sum |w| dbar_code, sum |w| dbar_full, sum |w|
+    for g in use:
+        for r in g:
+            lp = model.logprob(r, lora, scale).astype(np.float64)
+            d = lp - ref[row_id(r)].astype(np.float64)
+            full = float(d.mean())
+            sp = r.get("code_span")
+            code = float(d[sp[0]:sp[1]].mean()) if sp else None
+            per.append({"i": r["i"], "role": r["role"], "task": r["task"], "w": r["weight"], "dbar_code": code,
+                        "dbar_full": full})
+            w = abs(r["weight"])
+            acc = sums[r["role"]]
+            acc[0] += w * (code if code is not None else float("nan"))
+            acc[1] += w * full
+            acc[2] += w
+    mean = {k: (v[0] / v[2] if v[2] else None, v[1] / v[2] if v[2] else None) for k, v in sums.items()}
+    dp, dn = mean["pos"][0], mean["neg"][0]
+    if dp is None or dn is None or not (math.isfinite(dp) and math.isfinite(dn)):
+        state = "unmeasurable (rows without a code span)"
+    elif max(abs(dp), abs(dn)) < undosed_max:
+        state = "undosed"
+    elif dp >= pos_min and dn <= neg_max:
+        state = "delivered"
+    else:
+        state = "undelivered"
+    return {"state": state, "dbar_pos_code": dp, "dbar_neg_code": dn, "dbar_pos_full": mean["pos"][1],
+            "dbar_neg_full": mean["neg"][1], "thresholds": {"pos_min": pos_min, "neg_max": neg_max,
+            "undosed_max": undosed_max}, "groups": len(use), "rows": per}
 
 
 def save_ckpt(out, step, lora, opt, state, args, base_identity):
@@ -220,12 +263,24 @@ def main():
     ap.add_argument("--pos-anchor", type=float, default=None)
     ap.add_argument("--pos-anchor-weight", type=float, default=1.0)
     ap.add_argument("--neg-code-span", action="store_true")
+    ap.add_argument("--neg-mask-spans", action="store_true",
+                    help="negatives use only meta neg_mask_spans (inside the code span) for loss, masks and hinge")
     ap.add_argument("--sites", default=",".join(DEFAULT_SITES))
     ap.add_argument("--rank", type=int, default=64)
     ap.add_argument("--alpha", type=float, default=128.0)
     ap.add_argument("--seed", type=int, default=1031)
     ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--groups-per-step", "--pairs-per-step", dest="groups_per_step", type=int, default=8)
+    ap.add_argument("--groups-per-step", "--pairs-per-step", dest="groups_per_step", type=int, default=None,
+                    help="default 8; --round0 requires it explicitly (pre-registered; REVIEW F2 suggests 4)")
+    ap.add_argument("--round0", action="store_true",
+                    help="fail-closed round-0 preset (REVIEW F6): flags ON at the pre-registered values unless given, "
+                         "and refuses without --summary, --producer dsv41-cpu, --groups-per-step, the delivery "
+                         "thresholds, the grouped rows format and positives' code spans")
+    ap.add_argument("--displacement-every", type=int, default=4, help="val positives' lbar check every K steps")
+    ap.add_argument("--delivery-pos-min", type=float, default=None)
+    ap.add_argument("--delivery-neg-max", type=float, default=None)
+    ap.add_argument("--undosed-max", type=float, default=None)
+    ap.add_argument("--delivery-groups", type=int, default=0, help="0 = every training group")
     ap.add_argument("--max-epochs", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--eval-every", type=int, default=0,
@@ -236,7 +291,23 @@ def main():
     ap.add_argument("--producer", default=None, help="the ONE prefix producer this run accepts (round 0: dsv41-cpu)")
     ap.add_argument("--no-entry-sha", action="store_true", help="skip the state.safetensors sha check (not for runs)")
     a = ap.parse_args()
-    flags_on = a.neg_row_hinge is not None or a.pos_anchor is not None or a.neg_code_span
+    if a.round0:
+        missing = [n for n, v in (("--summary", a.summary), ("--groups-per-step", a.groups_per_step),
+                                  ("--delivery-pos-min", a.delivery_pos_min), ("--delivery-neg-max", a.delivery_neg_max),
+                                  ("--undosed-max", a.undosed_max)) if v is None]
+        if missing or a.producer != "dsv41-cpu" or a.objective != "gaw" or a.smoke_cache:
+            raise SystemExit(f"--round0 refuses: missing {missing}, producer {a.producer!r} (need dsv41-cpu), "
+                             f"objective {a.objective}, smoke {a.smoke_cache}")
+        a.neg_row_hinge = 0.025 if a.neg_row_hinge is None else a.neg_row_hinge
+        a.pos_anchor = 0.01 if a.pos_anchor is None else a.pos_anchor
+        a.neg_code_span = True
+        a.neg_mask_spans = True
+    if a.groups_per_step is None:
+        a.groups_per_step = 8
+    for k, v in (("delivery_pos_min", 0.02), ("delivery_neg_max", -0.015), ("undosed_max", 0.005)):
+        if getattr(a, k) is None:
+            setattr(a, k, v)  # REVIEW F1's suggested values; --round0 requires them stated explicitly
+    flags_on = a.neg_row_hinge is not None or a.pos_anchor is not None or a.neg_code_span or a.neg_mask_spans
     if flags_on and a.objective != "gaw":
         raise SystemExit("--neg-row-hinge / --pos-anchor / --neg-code-span apply to --objective gaw only")
     tier = require_tier_a()
@@ -253,8 +324,15 @@ def main():
         val_groups = groups
     else:
         idx = T.index_entries(*roots)
+        if a.round0 and Path(a.data).name.endswith(".pairs.jsonl"):
+            raise SystemExit("--round0 refuses the legacy pairs format")
         groups = load_groups(a.data, idx, a.row_cap, a.summary)
         val_groups = load_groups(a.val, idx, a.row_cap, a.summary, val=True)
+        if a.round0:
+            nospan = [r["i"] for g in groups for r in g if not r.get("code_span")]
+            if nospan:
+                raise SystemExit(f"--round0: {len(nospan)} training rows lack a code_span (delivery needs the same span "
+                                 f"for positives and negatives; first {nospan[:8]})")
     rows = [r for g in groups for r in g]
     used = sorted({str(r["entry"]) for g in groups + val_groups for r in g})
     if a.producer is None and not a.smoke_cache:
@@ -278,15 +356,16 @@ def main():
     (out / "run.json").write_text(json.dumps(meta, indent=1, default=str))
     log(out, {"event": "start", "groups": len(groups), "rows": len(rows), "val_groups": len(val_groups), "entries": receipt,
               "init_sha256": init_sha, "sites": sites, "flags": {"neg_row_hinge": a.neg_row_hinge,
-              "pos_anchor": a.pos_anchor, "pos_anchor_weight": a.pos_anchor_weight, "neg_code_span": a.neg_code_span},
+              "pos_anchor": a.pos_anchor, "pos_anchor_weight": a.pos_anchor_weight, "neg_code_span": a.neg_code_span,
+              "neg_mask_spans": a.neg_mask_spans, "groups_per_step": a.groups_per_step, "round0": a.round0,
+              "delivery": {"pos_min": a.delivery_pos_min, "neg_max": a.delivery_neg_max, "undosed_max": a.undosed_max}},
               "os_build": env.get("os_build"), "arch": env.get("MLX_METAL_GPU_ARCH")})
     ref = reference_cache(model, rows, lora, out) if a.objective == "gaw" else {}
     log(out, {"event": "reference_cached", "rows": len(ref)})
     v0 = val_eval(model, val_groups, lora, scale)
     log(out, {"event": "eval", "step": 0, **v0})
     pos0 = v0["val_pos_lbar"]
-    step, stop, judged = 0, None, None
-    dbar_pos, dbar_neg = {}, {}
+    step, stop, judged, delivery = 0, None, None, None
     steps_per_epoch = math.ceil(len(groups) / a.groups_per_step)
     for epoch in range(a.max_epochs):
         for s0 in range(0, len(groups), a.groups_per_step):
@@ -297,13 +376,19 @@ def main():
             terms = {"pos": 0.0, "neg": 0.0, "anchor": 0.0}
             sat = {"pos": [0, 0], "neg": [0, 0]}
             hinge_off = anchor_on = 0
+            per_class = {}  # neg_class -> [rows hinged off, rows, masked tokens, span tokens]
+            pos_dbar = []
             for r in [x for g in chunk for x in g]:
                 n = len(r["input_ids"]) - r["loss_start"]
                 if a.objective == "sft":
                     fn = T.sft_token_scale(n)
                 elif flags_on:
+                    neg = r["role"] == "neg"
+                    if a.neg_mask_spans and neg and not r.get("mask_spans"):
+                        raise SystemExit(f"--neg-mask-spans: training negative row {r['i']} has no neg_mask_spans")
                     fn = T.R0TokenScale(r["weight"], ref[row_id(r)],
-                                        code_span=r["code_span"] if (a.neg_code_span and r["role"] == "neg") else None,
+                                        code_span=r["code_span"] if (a.neg_code_span and neg) else None,
+                                        spans=r["mask_spans"] if (a.neg_mask_spans and neg) else None,
                                         neg_row_hinge=a.neg_row_hinge, pos_anchor=a.pos_anchor,
                                         anchor_w=a.pos_anchor_weight)
                 else:
@@ -324,6 +409,12 @@ def main():
                     cot = info["cot"]
                     if getattr(fn, "info", None):
                         fi = fn.info
+                        if r["role"] == "neg":
+                            c = per_class.setdefault(str(r.get("neg_class")), [0, 0, 0, 0])
+                            c[0] += int(fi["hinge_off"])
+                            c[1] += 1
+                            c[2] += fi["masked"]
+                            c[3] += fi["size"]
                         hinge_off += int(fi["hinge_off"])
                         anchor_on += int(fi["anchor_active"])
                         terms["anchor"] += fi["anchor_loss"]
@@ -337,8 +428,8 @@ def main():
                         sat[r["role"]][0] += int((~m).sum())
                         sat[r["role"]][1] += int(m.size)
                     terms[r["role"]] += float(-(r["weight"] / T.C_GAW) * np.sum(logp[m], dtype=np.float64))
-                    d = float(np.mean(logp[span[0]:span[1]].astype(np.float64) - ref_r[span[0]:span[1]]))
-                    (dbar_pos if r["role"] == "pos" else dbar_neg)[row_id(r)] = d
+                    if r["role"] == "pos":  # pre-update train positive displacement (REVIEW F6)
+                        pos_dbar.append(float(np.mean(logp.astype(np.float64) - ref_r)))
                 else:
                     terms[r["role"]] += float(-np.mean(logp, dtype=np.float64)) * a.sft_weight
                 toks += n
@@ -356,6 +447,7 @@ def main():
             rec = {"event": "step", "step": step, "epoch": epoch, "loss": loss,
                    **{f"term_{k}": v / len(chunk) for k, v in terms.items()}, "grad_norm": st["grad_norm"],
                    "clip_scale": st["clip_scale"], "tokens": toks, "route_flips_recompute": 0,
+                   "train_pos_dbar_preupdate": float(np.mean(pos_dbar)) if pos_dbar else None,
                    "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
                    "t_expert_read_s": block.STATS["t_read"] - st0["t_read"],
                    "t_expert_decode_s": block.STATS["t_decode"] - st0["t_decode"],
@@ -366,20 +458,35 @@ def main():
                 rec["sat_neg"] = sat["neg"][0] / max(sat["neg"][1], 1)  # negative tokens at 0.8 (masked out)
                 rec["neg_rows_hinged_off"] = hinge_off
                 rec["pos_rows_anchor_active"] = anchor_on
+                rec["neg_by_class"] = {k: {"rows_hinged_off": v[0], "rows": v[1],
+                                           "masked_frac": v[2] / max(v[3], 1)} for k, v in per_class.items()}
             log(out, rec)
             end_of_epoch = s0 + a.groups_per_step >= len(groups)
             last = bool(a.max_steps and step >= a.max_steps)
             mid_epoch = (s0 // a.groups_per_step + 1) == max(1, steps_per_epoch // 2)
-            if (a.eval_every and step % a.eval_every == 0) or mid_epoch or end_of_epoch or last:
+            full_eval = (a.eval_every and step % a.eval_every == 0) or mid_epoch or end_of_epoch or last
+            if not full_eval and a.displacement_every and step % a.displacement_every == 0:
+                vp = val_pos_lbar(model, val_groups, lora, scale)
+                log(out, {"event": "displacement_check", "step": step, "val_pos_lbar": vp, "step0": pos0})
+                if not math.isfinite(vp):
+                    stop = "divergence: non-finite val log-prob"
+                elif vp < pos0 - 0.05:
+                    stop = f"displacement: val positives' lbar {vp:.4f} < step-0 {pos0:.4f} - 0.05"
+            if full_eval and not stop:
                 v = val_eval(model, val_groups, lora, scale)
-                dm = delivery_margin(groups, dbar_pos, dbar_neg) if a.objective == "gaw" else None
                 d = save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "cursor": s0 + len(chunk),
                                                      "end_of_epoch": end_of_epoch, "init_sha256": init_sha,
                                                      "attempt": a.attempt}, a, base_identity)
                 if end_of_epoch and epoch == 0:
                     judged = d  # JUDGED = end of epoch 1, fixed in advance
-                log(out, {"event": "eval", "step": step, "epoch": epoch, **v, "delivery_margin": dm, "ckpt": str(d),
+                log(out, {"event": "eval", "step": step, "epoch": epoch, **v, "ckpt": str(d),
                           "judged": end_of_epoch and epoch == 0})
+                if judged == d and a.objective == "gaw":
+                    delivery = delivery_pass(model, groups, lora, scale, ref, pos_min=a.delivery_pos_min,
+                                             neg_max=a.delivery_neg_max, undosed_max=a.undosed_max,
+                                             n_groups=a.delivery_groups)
+                    (out / "delivery.json").write_text(json.dumps(delivery, indent=1))
+                    log(out, {"event": "delivery", "step": step, **{k: x for k, x in delivery.items() if k != "rows"}})
                 if not all(math.isfinite(x) for x in (v["val_pos_lbar"],)):
                     stop = "divergence: non-finite val log-prob"
                 elif v["val_pos_lbar"] < pos0 - 0.05:

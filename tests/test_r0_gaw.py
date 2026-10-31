@@ -38,6 +38,11 @@ class _W:
         self.wo_a = [_Lin(4, 2) for _ in range(8)]
 
 
+def lin(keys):
+    """The fake is LoRA-like: log-probs move only through the B tensors (zero at init), so B = 0 means 'base model'."""
+    return [k for k in keys if k.endswith("lora_b")]
+
+
 class FakeModel:
     calls_ref = 0
 
@@ -57,8 +62,8 @@ class FakeModel:
         P = T.lora_to_tensors(lora)
         keys = sorted(P)
         base, F = self.feats(row, keys, {k: P[k].shape for k in keys})
-        lin = sum(np.tensordot(F[k], P[k], axes=P[k].ndim) for k in keys)
-        return (base + np.float32(scale) * lin.astype(np.float32)).astype(np.float32), F
+        lin_ = sum(np.tensordot(F[k], P[k], axes=P[k].ndim) for k in lin(keys))
+        return (base + np.float32(scale) * lin_.astype(np.float32)).astype(np.float32), F
 
     def logprob(self, row, lora, scale):
         if scale == 0.0:
@@ -68,7 +73,9 @@ class FakeModel:
     def row_grads(self, row, lora, scale, token_scale_fn):
         logp, F = self._logp(row, lora, scale)
         cot = np.asarray(token_scale_fn(-logp), np.float32)  # cotangent of NLL_t = -logp_t
-        g = {k: (-np.float32(scale) * np.tensordot(cot, F[k], axes=1)).astype(np.float32) for k in F}
+        lk = lin(sorted(F))
+        g = {k: (-np.float32(scale) * np.tensordot(cot, F[k], axes=1)).astype(np.float32) if k in lk
+             else np.zeros(F[k].shape[1:], np.float32) for k in F}
         grads = T.tensors_to_lora(g, self.layers, SITES)
         return grads, {"logp": logp, "nll_sum": float(-logp.sum()), "cot": cot, "route_flips_recompute": 0}
 
@@ -117,7 +124,7 @@ def _run(tmp, monkeypatch, steps=3, pairs_per_step=2, patch=None):
     argv = ["r0_train.py", "--pack", "x", "--entries", str(tmp / "entries"), "--data", str(tmp / "train.pairs.jsonl"),
             "--val", str(tmp / "val.pairs.jsonl"), "--base-identity", str(tmp / "bi.json"), "--out", str(out),
             "--sites", ",".join(SITES), "--rank", str(RANK), "--alpha", str(2 * RANK), "--pairs-per-step",
-            str(pairs_per_step), "--max-steps", str(steps), "--max-epochs", "3", "--eval-every", "100", "--lr", "1e-2",
+            str(pairs_per_step), "--max-steps", str(steps), "--max-epochs", "3", "--eval-every", "100", "--lr", "1e-1",
             "--producer", "dsv41-cpu"]
     monkeypatch.setattr(R0.sys, "argv", argv)
     R0.main()
@@ -125,7 +132,7 @@ def _run(tmp, monkeypatch, steps=3, pairs_per_step=2, patch=None):
     return T.load_tensors(final), out
 
 
-def _reference(rows, meta, steps, pairs_per_step, lr=1e-2, scale=2.0):
+def _reference(rows, meta, steps, pairs_per_step, lr=1e-1, scale=2.0):
     """Independent numpy trajectory of the round-0 GAW step (PLAN_ROUND0 section 2 amendment)."""
     fm = FakeModel("x")
     lora = T.init_lora(fm.weights, LAYERS, SITES, RANK, 1031)
@@ -143,11 +150,12 @@ def _reference(rows, meta, steps, pairs_per_step, lr=1e-2, scale=2.0):
         acc = None
         for r in [x for p in chunk for x in p]:
             base, F = FakeModel.feats(r, keys, {k: P[k].shape for k in keys})
-            logp = base + np.float32(scale) * sum(np.tensordot(F[k], P[k], axes=P[k].ndim) for k in keys).astype(np.float32)
+            logp = base + np.float32(scale) * sum(np.tensordot(F[k], P[k], axes=P[k].ndim) for k in lin(keys)).astype(np.float32)
             delta = logp.astype(np.float64) - refs[r["i"]].astype(np.float64)
             mask = (delta < math.log(2)) if r["weight"] > 0 else (delta > math.log(0.8))
             cot = np.float32(r["weight"]) * mask.astype(np.float32) / np.float32(2048.0)
-            g = {k: (-np.float32(scale) * np.tensordot(cot.astype(np.float32), F[k], axes=1)).astype(np.float32) for k in keys}
+            g = {k: (-np.float32(scale) * np.tensordot(cot.astype(np.float32), F[k], axes=1)).astype(np.float32)
+                 if k in lin(keys) else np.zeros_like(P[k]) for k in keys}
             acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in keys}
         g = {k: (acc[k] / np.float32(len(chunk))).astype(np.float32) for k in keys}
         tot = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in keys))

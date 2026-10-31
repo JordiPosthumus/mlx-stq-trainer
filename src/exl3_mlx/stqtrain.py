@@ -290,23 +290,29 @@ class R0TokenScale:
                  cotangent of anchor_w / n on every token while active (mean-normalised, not C).
     After a call, .info holds {masked, size, hinge_off, anchor_active, anchor_loss, dbar}."""
 
-    def __init__(self, w, logp_ref, *, code_span=None, neg_row_hinge=None, pos_anchor=None, anchor_w=1.0):
+    def __init__(self, w, logp_ref, *, code_span=None, spans=None, neg_row_hinge=None, pos_anchor=None, anchor_w=1.0):
+        """code_span (a, b) or spans [(a, b), ...] (--neg-mask-spans: a union inside the code span) restrict a
+        negative's loss, masks and hinge mean; positives always use the full span."""
         self.w, self.ref = float(w), np.asarray(logp_ref, np.float32)
-        self.span, self.hinge, self.anchor, self.anchor_w = code_span, neg_row_hinge, pos_anchor, anchor_w
+        self.spans = [tuple(x) for x in spans] if spans is not None else ([tuple(code_span)] if code_span else None)
+        self.hinge, self.anchor, self.anchor_w = neg_row_hinge, pos_anchor, anchor_w
         self.info = {}
 
     def __call__(self, nll):
         n = nll.shape[0]
         logp = (-nll).astype(np.float64)
         delta = logp - self.ref.astype(np.float64)
-        a, b = (0, n) if (self.w > 0 or self.span is None) else (int(self.span[0]), int(self.span[1]))
         sel = np.zeros(n, bool)
-        sel[a:b] = True
+        if self.w > 0 or self.spans is None:
+            sel[:] = True
+        else:
+            for a, b in self.spans:
+                sel[int(a):int(b)] = True
         if self.w > 0:
             m = (delta < LOG2) & sel
         else:
             m = (delta > LOG08) & sel
-        dbar = float(delta[a:b].mean()) if b > a else 0.0
+        dbar = float(delta[sel].mean()) if sel.any() else 0.0
         hinge_off = bool(self.w < 0 and self.hinge is not None and not dbar > -float(self.hinge))
         if hinge_off:
             m[:] = False
