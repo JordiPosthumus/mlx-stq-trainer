@@ -13,12 +13,16 @@ message the owner. Every change is announced, and this file is bumped along with
 - **Environment, set before `import mlx`:**
   - `MLX_METAL_GPU_ARCH=applegpu_g16s` on M5. This means non-NAX. fp32 STQ GEMMs must not run on NAX (plan D14).
   - Call `precision.require_tier_a()` at startup.
-- **GPU lock:** wrap the job as `tools/with_gpu_lock.sh <job-id> -- cmd...`.
-  - That acquires the host gpu-lock under owner `kforge-mlxtrainer-<job>-pid<PID>`.
-  - The job runs in its own process group, and the trap releases the lock.
-  - Only dead holders that are ours get broken.
+- **GPU lock:** wrap the job as `tools/with_gpu_lock.sh <job-id> [--attempt N] -- cmd...`.
+  - Holders use the fleet grammar, `train:mlxtrainer-<job>:<attempt>:<pid>` (kforge fleet/gpulock.py `make_owner`).
+  - `<pid>` is the wrapper. It makes itself a process-group leader and runs the job inside that group.
+  - Dead-holder rule (shared with fleet `release_if_dead`): a holder is dead iff its pid is gone AND the process group
+    that pid leads is empty.
+  - The wrapper breaks only dead holders that are ours (`train:mlxtrainer-*`). It kills its own group on
+    EXIT/INT/TERM and releases the lock only when it is the recorded holder.
+  - Scenario test: `tools/test_with_gpu_lock.sh` (private lock dir).
 
-API version: 1 (2026-10-31)
+API version: 1.1 (2026-10-31; orchestrator interface v0.1)
 
 ## STABLE
 
@@ -101,30 +105,36 @@ API version: 1 (2026-10-31)
 - Checkpoint layout for the LoRA weights plus Adam state: to be defined in P1.5 / R5, together with the run contract,
   which records the regime (arch, NAX off, dtype policy).
 
-## Orchestrator interface (agreed v0, 2026-10-31; implemented in P2, toy trainer by the orchestration agent)
+## Orchestrator interface (v0.1, 2026-10-31; implemented in P2; the toy trainer belongs to the orchestration agent)
 ```python
 class Trainer:
     @classmethod
     def from_spec(cls, spec: dict, release: str, *, deterministic: bool = True) -> "Trainer": ...
-        # refuses a release / spec-pin / regime (arch, NAX, dtype policy) mismatch
-    def row_grads(self, row_ids: list[int]) -> tuple[dict[str, mx.array], list[dict]]: ...
-        # fwd+bwd per row; per row: g_r = grad(token-mean NLL_r * sft_weight_r), fp32, NOT divided by R.
-        # Returns the CANONICAL-TREE partial sum over row_ids (see below) + per-row stats
-        # {row_id, n_tokens, nll_mean, logprob_sum, nonfinite, flips, t_s, peak_gb}.
+        # Refuses a mismatch in release, spec-pin or regime (arch, NAX, dtype policy, mlx version), and in the LoRA init
+        # file's sha256. The init is a shipped, content-addressed safetensors file, never an RNG draw.
+    def row_grads(self, row_ids: list[int], acc=None) -> tuple[dict[str, mx.array], list[dict]]: ...
+        # Forward + backward per row. Per row: g_r = sft_weight_r * grad(token-mean NLL_r), fp32, NOT divided by R.
+        # SPEC ORDER: a LEFT FOLD over the rows in sample_indices order, acc = acc + g_r (fp32 adds, one per row).
+        # `acc` carries the fold across sub-steps (pass the previous return value).
+        # Returns (acc, per-row stats {row_id, n_tokens, nll_mean, logprob_sum, nonfinite, route_flips_recompute,
+        # t_s, peak_gb}).
     def preflight(self, s_max: int, r: int, host: dict) -> int: ...   # R_max per step for this host; caller sub-steps
     def probe(self, probe_set, step: int) -> dict: ...                 # analyze_sweep-compatible JSON
 def apply_step(params, grads_sum, R: int, opt_state, cfg) -> tuple[params, opt_state, dict]:
-    # g = grads_sum / R; global L2 norm in fp32 over tensors in sorted-name order; clip 1.0;
-    # bias-corrected Adam (MLXAdam port, plan D6). Adapter tensors only; runs on the parameter server.
+    # Always on the CPU stream (every mode). The arithmetic is exactly the spec's (dsv41 train_dpo sft_step + optim):
+    #   g = grads_sum / R                                  (fp32)
+    #   total = sqrt(sum over tensors of float(sum(g*g) in fp32))    (Python float64 across tensors, SORTED adapter-key order)
+    #   scale = min(1.0 / (total + 1e-6), 1.0); g = g * scale        (clip 1.0)
+    #   MLXAdam(bias_correction=True): m = b1 m + (1-b1) g; v = b2 v + (1-b2) g^2;
+    #     c1 = lr / (1 - b1**t), c2 = rsqrt(1 - b2**t), both computed IN FP32 (the spec casts to p.dtype; NOT float64);
+    #     p -= (c1 * m) / (sqrt(v) * c2 + eps), with betas (0.9, 0.999), eps 1e-8, no weight decay, fixed lr.
+    # Adapter tensors only.
 def save_checkpoint(path, params, opt_state, step, data_pos, rng, meta) / load_checkpoint(path) -> ...
-    # meta: release sha, SPEC_PIN sha, numerics regime (arch, NAX off, dtype policy, mlx version), tree version.
-    # Same-host resume is bit-identical; resume refuses a regime change (R5).
+    # meta: release sha, SPEC_PIN sha, LoRA-init sha, numerics regime (arch, NAX off, dtype policy, mlx version),
+    # token/attempt (attempt-scoped dirs). Same-host resume is bit-identical; resume refuses a regime change (R5).
 ```
-**Canonical reduction tree.**
-- The rows of a step have positions 0..R-1, in sample_indices order. The tree is a fixed pairwise (left-to-right) tree
-  over these positions.
-- A host must be given an ALIGNED subtree: a contiguous span [k·2^j, (k+1)·2^j) clipped to R. It returns that
-  subtree's sum, tagged with (lo, hi).
-- The parameter server combines the subtrees in the same tree.
-- Single-host runs use the same function. So data-parallel == single-host bit-for-bit, once the per-row grads are
-  deterministic (P1.6).
+**Reduction order.**
+- Single-host: the left fold above, which is the spec's (`accumulated = a + b` in pair order). The fold is carried
+  across sub-steps.
+- Data parallel is deferred (orchestration review O1). The aligned-subtree pairwise tree returns only with DP, as a
+  separate, versioned order.
