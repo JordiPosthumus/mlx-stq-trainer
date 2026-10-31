@@ -2,6 +2,7 @@
 # Round-0 relay: every producer host's out dirs -> Vejas:~/kforge-prefix-cache/round0/<producer-class-slug>/ (one
 # binding per class dir, sha-verified by sync_entries.sh), then regenerate round0/train_bindings.json (the trainer's
 # --train-bindings recorded list) from every class dir's binding.json. Never deletes anything.
+# (jason-m2-MacBook skipped by the coordinator 2026-10-31: no 116 GB pack on the 95%-full laptop.)
 #   sync_round0.sh            (run on the Studio)
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -19,7 +20,6 @@ done <<'EOF'
 opentestimony-mini.local ~/kforge-prefix/round0/out_val apple-m4-pro
 Vejas-MacBook.local ~/kforge-prefix/round0/out_train apple-m5-pro
 local ~/experiments/mlx-stq-trainer-cache/prefix-work/round0/out_train apple-m1-ultra
-jason-m2-MacBook.local ~/kforge-prefix-m2/round0/out_train apple-m2-max
 EOF
 ssh "$DST" "~/kforge-prefix/venv/bin/python - $ROOT" <<'PY'
 import hashlib, json, os, sys
