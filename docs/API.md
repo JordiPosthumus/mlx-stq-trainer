@@ -66,33 +66,59 @@ API version: 1.1 (2026-10-31; orchestrator interface v0.1)
 - `require_tier_a() -> dict`
   - Raises if fp32 matmul is not tier-A. That happens under NAX and on wrong-arch hosts.
 
-## PROVISIONAL (P1.3, not yet validated against the refs)
+## STABLE since 2026-10-31 13:1x (passed the pinned-spec fixtures; see K/P1_3_P1_6_RESULTS_2026-10-31.md §2)
 
 ### `exl3_mlx.act_quant`
 - `quantize_activation(x, kind)`
   - `kind` is `"fp8"` | `"fp4"` | `"fp4_e8m0"`.
-  - Forward is the exact format round trip. Backward is the identity.
+  - Forward is the exact round trip; backward is the identity.
+  - Bitwise vs the spec on the CPU stream. On the GPU it is bitwise for normal and zero inputs. Metal flushes
+    subnormal inputs to zero, so for 0 < |v| < 2^-126 only the sign of a zero, or a value <= 2^-126, can differ.
 - `fake_quant(x, kind)`
 
 ### `exl3_mlx.rope`
 - `rope(x, config, *, start, compressed, inverse=False)`
-  - Uses the f64 table with YaRN, interleaved over the last `qk_rope_head_dim` dims, along axis 0 = position.
+  - Position runs along axis 0.
+  - `compressed=True` is the compress_rope_theta + YaRN regime, for ratio >= 1 layers. `compressed=False` is
+    rope_theta, for ratio-0 layers.
+  - Bitwise vs the spec.
 - `rope_cos_sin(config, start, length, compressed=...)`
 
 ### `exl3_mlx.sparse`
-- `core_forward(q, window, compressed, selected, sink, window_size, query_chunk=16)`
-  - Shapes are per row, with no batch axis.
-- `core_backward(...)`
-- `indexer_query_weights`
-- `indexer_select(query, weights, keys, candidates, config, layer_id)`
-  - Returns `selected` for a consumer layer, sorted ascending with -1 padding.
+Shapes are per row, with no batch axis.
+- `core_forward(q, window, compressed, selected, sink, window_size, query_chunk=16)`: within 1 bf16 ulp of the spec.
+- `select_index_scores(scores, visible, *, topk, block_size=8, candidates=None)`: the consumer path, integer-equal to
+  the spec.
+- `candidate_mask(packed, entries, block_size)`
+- `indexer_query_weights(x, qr, iq_b_linear, weights_proj, config, start=0)`
+- `indexer_select(query, weights, keys, candidates, config, layer_id, query_chunk=16, return_scores=False)`: the
+  consumer path, integer-equal at the real top-512.
 - `sort_selected(sel)`
+- Trainer-internal (not STABLE): `core_backward`, `_window_local`, `_overlap_add`.
+- Not ported, prefix-builder scope: the candidate SOURCE path (layer 20's top-2048 blocks), index-key production, and
+  the compressors.
 
-### `exl3_mlx.block`: one decoder layer of the trainable suffix (layer-major, low-mem manual backward)
-- `LayerWeights(pack_dir, layer, config)` and `Layer(W, config).forward / .backward`.
-- The `state` and `store` dict keys are not frozen yet.
-- The prefix builder should not depend on `block`. Use `stq_linear` / `hc` / `gate` / `sparse` directly, and ask the
-  owner before reusing a segment.
+## PROVISIONAL, pinned by file sha: `exl3_mlx.block` no-grad layer forward (consumer layers 21-39)
+
+```python
+W = LayerWeights(pack_dir, L, cfg_text, trunk_dec, expert_dec)
+outs, ffn_pres, store = Layer(W, scale=0.0).forward([h], [pre], lora_zeros, state)
+```
+
+**Arguments and state.**
+- `state` is a dict of per-row lists:
+  - `shared_kv`: layer 20's kv0, [S,512] bf16;
+  - `index_keys`: kv1, [S,128];
+  - `candidates`: kv3, [S,P] u8;
+  - `selected`: start with [S,0] int32.
+- Index-source layers (24/28/32/36) overwrite `selected`, and later layers reuse it, as in the spec.
+- `lora_zeros` is a zero (aq, bq, ao, bo) tuple.
+- Returns `h_out`, and `ffn_pre` (the next layer's pre).
+
+**Properties.**
+- Forward deterministic: there are no colliding scatters, and runs are byte-identical on a real 3000-token entry.
+- The kwargs `select` and `taped_idx` are stable.
+- The `store` keys and `backward` are trainer-internal.
 
 ## Not yet available
 - `suffix.py`: the exact bf16 head and chunked NLL. Landing in P1.3.
