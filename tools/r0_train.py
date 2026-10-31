@@ -39,6 +39,11 @@ from exl3_mlx import stqtrain as T  # noqa: E402
 from exl3_mlx.precision import require_tier_a  # noqa: E402
 
 DEFAULT_SITES = ("wq_a", "wq_b", "wkv", "wo_a", "wo_b", "w1", "w2", "w3")
+ROUND0_DATA = __import__("re").compile(r"^round0(-val)?\.rows\.jsonl$")
+# PLAN_ROUND0 section 2 + LOG (round-0 agent, 2026-10-31 14:5x): --round0 fills these and refuses any other value
+ROUND0_PREREG = {"groups_per_step": 4, "neg_row_hinge": 0.025, "pos_anchor": 0.01, "pos_anchor_weight": 1.0,
+                 "neg_code_span": True, "neg_mask_spans": True, "delivery_pos_min": 0.02, "delivery_neg_max": -0.015,
+                 "undosed_max": 0.005, "displacement_every": 4}
 EOS = 1
 
 
@@ -198,7 +203,19 @@ def val_pos_lbar(model, val_groups, lora, scale):
     return float(np.mean(pos)) if pos else float("nan")
 
 
-def delivery_pass(model, groups, lora, scale, ref, *, pos_min, neg_max, undosed_max, n_groups=0):
+def trained_span(r, neg_code_span, neg_mask_spans):
+    """The tokens the loss actually trained for this row: positives the full span; negatives the error-line mask spans
+    (--neg-mask-spans), else the code span (--neg-code-span), else the full span."""
+    n = len(r["input_ids"]) - r["loss_start"]
+    if r["role"] == "neg" and neg_mask_spans and r.get("mask_spans"):
+        return list(r["mask_spans"])
+    if r["role"] == "neg" and neg_code_span and r.get("code_span"):
+        return [tuple(r["code_span"])]
+    return [(0, n)]
+
+
+def delivery_pass(model, groups, lora, scale, ref, *, pos_min, neg_max, undosed_max, n_groups=0, decide="code",
+                  neg_code_span=False, neg_mask_spans=False):
     """REVIEW F1: ONE forward pass at the judged weights over the training rows (the first n_groups groups when > 0,
     pre-registered), Delta-bar = mean_t(logpi - logpi_ref) on the SAME span definition for positives and negatives
     (code span; the full span is reported too). |w|-weighted class means. State:
@@ -206,7 +223,7 @@ def delivery_pass(model, groups, lora, scale, ref, *, pos_min, neg_max, undosed_
       delivered   : dbar_pos >= pos_min AND dbar_neg <= neg_max;
       undelivered : otherwise."""
     use = groups[:n_groups] if n_groups else groups
-    per, sums = [], {"pos": [0.0, 0.0, 0.0], "neg": [0.0, 0.0, 0.0]}  # sum |w| dbar_code, sum |w| dbar_full, sum |w|
+    per, sums = [], {"pos": [0.0, 0.0, 0.0, 0.0], "neg": [0.0, 0.0, 0.0, 0.0]}  # |w|-sums: code, full, w, trained
     for g in use:
         for r in g:
             lp = model.logprob(r, lora, scale).astype(np.float64)
@@ -214,15 +231,24 @@ def delivery_pass(model, groups, lora, scale, ref, *, pos_min, neg_max, undosed_
             full = float(d.mean())
             sp = r.get("code_span")
             code = float(d[sp[0]:sp[1]].mean()) if sp else None
-            per.append({"i": r["i"], "role": r["role"], "task": r["task"], "w": r["weight"], "dbar_code": code,
-                        "dbar_full": full})
+            sel = np.zeros(d.size, bool)
+            for a_, b_ in trained_span(r, neg_code_span, neg_mask_spans):
+                sel[a_:b_] = True
+            trained = float(d[sel].mean())
+            per.append({"i": r["i"], "role": r["role"], "task": r["task"], "w": r["weight"], "neg_class": r.get("neg_class"),
+                        "dbar_code": code, "dbar_trained": trained, "dbar_full": full})
             w = abs(r["weight"])
             acc = sums[r["role"]]
             acc[0] += w * (code if code is not None else float("nan"))
             acc[1] += w * full
             acc[2] += w
-    mean = {k: (v[0] / v[2] if v[2] else None, v[1] / v[2] if v[2] else None) for k, v in sums.items()}
-    dp, dn = mean["pos"][0], mean["neg"][0]
+            acc[3] += w * trained
+    mean = {k: (v[0] / v[2] if v[2] else None, v[1] / v[2] if v[2] else None, v[3] / v[2] if v[2] else None)
+            for k, v in sums.items()}
+    if decide not in ("code", "trained"):
+        raise ValueError("delivery span must be 'code' or 'trained'")
+    col = 0 if decide == "code" else 2
+    dp, dn = mean["pos"][col], mean["neg"][col]
     if dp is None or dn is None or not (math.isfinite(dp) and math.isfinite(dn)):
         state = "unmeasurable (rows without a code span)"
     elif max(abs(dp), abs(dn)) < undosed_max:
@@ -231,7 +257,8 @@ def delivery_pass(model, groups, lora, scale, ref, *, pos_min, neg_max, undosed_
         state = "delivered"
     else:
         state = "undelivered"
-    return {"state": state, "dbar_pos_code": dp, "dbar_neg_code": dn, "dbar_pos_full": mean["pos"][1],
+    return {"state": state, "decided_on": decide, "dbar_pos_code": mean["pos"][0], "dbar_neg_code": mean["neg"][0],
+            "dbar_pos_trained": mean["pos"][2], "dbar_neg_trained": mean["neg"][2], "dbar_pos_full": mean["pos"][1],
             "dbar_neg_full": mean["neg"][1], "thresholds": {"pos_min": pos_min, "neg_max": neg_max,
             "undosed_max": undosed_max}, "groups": len(use), "rows": per}
 
@@ -281,6 +308,8 @@ def main():
     ap.add_argument("--delivery-neg-max", type=float, default=None)
     ap.add_argument("--undosed-max", type=float, default=None)
     ap.add_argument("--delivery-groups", type=int, default=0, help="0 = every training group")
+    ap.add_argument("--delivery-span", choices=("code", "trained"), default=None,
+                    help="which span decides delivery (both are reported); pre-registered under --round0")
     ap.add_argument("--max-epochs", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--eval-every", type=int, default=0,
@@ -298,22 +327,27 @@ def main():
                          "default: training rows must match the val producer and binding")
     ap.add_argument("--no-entry-sha", action="store_true", help="skip the state.safetensors sha check (not for runs)")
     a = ap.parse_args()
+    if not a.round0 and a.data and ROUND0_DATA.search(Path(a.data).name):
+        raise SystemExit(f"{a.data} is round-0 data: it trains only under --round0 (REVIEW_ROUND0_DELTA N3)")
     if a.round0:
-        missing = [n for n, v in (("--summary", a.summary), ("--groups-per-step", a.groups_per_step),
-                                  ("--delivery-pos-min", a.delivery_pos_min), ("--delivery-neg-max", a.delivery_neg_max),
-                                  ("--undosed-max", a.undosed_max)) if v is None]
+        missing = [n for n, v in (("--summary", a.summary), ("--val-binding", a.val_binding),
+                                  ("--delivery-span", a.delivery_span)) if v is None]
         if missing or a.producer != "dsv41-cpu" or a.objective != "gaw" or a.smoke_cache:
             raise SystemExit(f"--round0 refuses: missing {missing}, producer {a.producer!r} (need dsv41-cpu), "
                              f"objective {a.objective}, smoke {a.smoke_cache}")
-        a.neg_row_hinge = 0.025 if a.neg_row_hinge is None else a.neg_row_hinge
-        a.pos_anchor = 0.01 if a.pos_anchor is None else a.pos_anchor
-        a.neg_code_span = True
-        a.neg_mask_spans = True
+        for k, want in ROUND0_PREREG.items():  # pre-registered (PLAN_ROUND0 section 2 + LOG): fill, never override
+            have = getattr(a, k)
+            if have is None or (k in ("neg_code_span", "neg_mask_spans") and have is False):
+                setattr(a, k, want)
+            elif have != want:
+                raise SystemExit(f"--round0 refuses {k}={have!r}: pre-registered value is {want!r}")
     if a.groups_per_step is None:
         a.groups_per_step = 8
     for k, v in (("delivery_pos_min", 0.02), ("delivery_neg_max", -0.015), ("undosed_max", 0.005)):
         if getattr(a, k) is None:
             setattr(a, k, v)  # REVIEW F1's suggested values; --round0 requires them stated explicitly
+    if a.delivery_span is None:
+        a.delivery_span = "code"
     flags_on = a.neg_row_hinge is not None or a.pos_anchor is not None or a.neg_code_span or a.neg_mask_spans
     if flags_on and a.objective != "gaw":
         raise SystemExit("--neg-row-hinge / --pos-anchor / --neg-code-span apply to --objective gaw only")
@@ -507,23 +541,25 @@ def main():
                     stop = f"displacement: val positives' lbar {vp:.4f} < step-0 {pos0:.4f} - 0.05"
             if full_eval and not stop:
                 v = val_eval(model, val_groups, lora, scale)
-                d = save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "cursor": s0 + len(chunk),
-                                                     "end_of_epoch": end_of_epoch, "init_sha256": init_sha,
-                                                     "attempt": a.attempt}, a, base_identity)
-                if end_of_epoch and epoch == 0:
-                    judged = d  # JUDGED = end of epoch 1, fixed in advance
-                log(out, {"event": "eval", "step": step, "epoch": epoch, **v, "ckpt": str(d),
-                          "judged": end_of_epoch and epoch == 0})
-                if judged == d and a.objective == "gaw":
-                    delivery = delivery_pass(model, groups, lora, scale, ref, pos_min=a.delivery_pos_min,
-                                             neg_max=a.delivery_neg_max, undosed_max=a.undosed_max,
-                                             n_groups=a.delivery_groups)
-                    (out / "delivery.json").write_text(json.dumps(delivery, indent=1))
-                    log(out, {"event": "delivery", "step": step, **{k: x for k, x in delivery.items() if k != "rows"}})
-                if not all(math.isfinite(x) for x in (v["val_pos_lbar"],)):
+                if not math.isfinite(v["val_pos_lbar"]):  # guards FIRST: a tripped checkpoint is never judged (N2)
                     stop = "divergence: non-finite val log-prob"
                 elif v["val_pos_lbar"] < pos0 - 0.05:
                     stop = f"displacement: val positives' lbar {v['val_pos_lbar']:.4f} < step-0 {pos0:.4f} - 0.05"
+                d = save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "cursor": s0 + len(chunk),
+                                                     "end_of_epoch": end_of_epoch, "init_sha256": init_sha,
+                                                     "attempt": a.attempt, "guard_tripped": stop}, a, base_identity)
+                is_judged = bool(end_of_epoch and epoch == 0 and not stop)
+                if is_judged:
+                    judged = d  # JUDGED = end of epoch 1, fixed in advance
+                log(out, {"event": "eval", "step": step, "epoch": epoch, **v, "ckpt": str(d), "judged": is_judged,
+                          "guard_tripped": stop})
+                if is_judged and a.objective == "gaw":
+                    delivery = delivery_pass(model, groups, lora, scale, ref, pos_min=a.delivery_pos_min,
+                                             neg_max=a.delivery_neg_max, undosed_max=a.undosed_max,
+                                             n_groups=a.delivery_groups, decide=a.delivery_span,
+                                             neg_code_span=a.neg_code_span, neg_mask_spans=a.neg_mask_spans)
+                    (out / "delivery.json").write_text(json.dumps(delivery, indent=1))
+                    log(out, {"event": "delivery", "step": step, **{k: x for k, x in delivery.items() if k != "rows"}})
             if stop or last:
                 break
         if stop or (a.max_steps and step >= a.max_steps):
@@ -532,8 +568,10 @@ def main():
     if step > 0 and not final.exists():
         final = save_ckpt(out, step, lora, opt, {"step": step, "final": True, "init_sha256": init_sha,
                                                  "attempt": a.attempt}, a, base_identity)
-    if judged is None and step > 0 and not stop:
-        judged = final  # a run shorter than one epoch (smoke): its last checkpoint
+    if judged is None and step > 0 and not stop and a.smoke_cache:
+        judged = final  # smoke runs shorter than one epoch: their last checkpoint
+    if stop and judged is None:  # N2: an aborted run judges nothing and exports nothing
+        (out / "ABORTED").write_text(json.dumps({"stop": stop, "step": step}) + "\n")
     if judged is not None:
         (out / "JUDGED").write_text(str(judged) + "\n")
         exp = out / "export"

@@ -52,8 +52,8 @@ def _run(tmp, mp, extra=()):
                                 str(tmp / "round0.rows.jsonl"), "--val", str(tmp / "round0-val.rows.jsonl"),
                                 "--summary", str(tmp / "summary.json"), "--base-identity", str(tmp / "bi.json"),
                                 "--out", str(out), "--sites", ",".join(G.SITES), "--rank", str(G.RANK),
-                                "--groups-per-step", "2", "--max-epochs", "1", "--producer", "dsv41-cpu",
-                                "--displacement-every", "0", *extra])
+                                "--max-epochs", "1", "--producer", "dsv41-cpu", "--round0", "--delivery-span", "code",
+                                *(["--val-binding", A] if "--val-binding" not in extra else []), *extra])
     R0.main()
     return out
 

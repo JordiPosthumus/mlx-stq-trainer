@@ -61,24 +61,95 @@ def test_delivery_uses_same_span_for_pos_and_neg(tmp_path, monkeypatch):
     assert all(r["dbar_code"] is not None for r in d["rows"]), "positives need a code-span delta too"
 
 
-@pytest.mark.parametrize("drop", ["--summary", "--groups-per-step", "--delivery-pos-min", "--producer"])
-def test_round0_preset_refuses(tmp_path, monkeypatch, drop):
-    F._write_rows(tmp_path, pos_spans=True)
-    extra = ["--round0", "--delivery-pos-min", "0.02", "--delivery-neg-max", "-0.015", "--undosed-max", "0.005"]
-    mp = monkeypatch
+def _round0_argv(tmp, extra=()):
+    vb = json.loads(next((tmp / "entries").iterdir()).joinpath("entry.json").read_text())["binding_sha256"]
+    return ["r0_train.py", "--pack", "x", "--entries", str(tmp / "entries"), "--data", str(tmp / "train.rows.jsonl"),
+            "--val", str(tmp / "val.rows.jsonl"), "--summary", str(tmp / "summary.json"), "--base-identity",
+            str(tmp / "bi.json"), "--out", str(tmp / "r"), "--sites", ",".join(G.SITES), "--rank", str(G.RANK),
+            "--producer", "dsv41-cpu", "--val-binding", vb, "--delivery-span", "trained", "--round0", "--max-epochs",
+            "1", *extra]
+
+
+def _main(mp, argv):
     mp.setattr(T, "Model", G.FakeModel)
     mp.setattr(R0, "require_tier_a", lambda: {"fake": True})
     mp.setattr(R0.benchlib, "environment", lambda tree: {})
-    argv = ["r0_train.py", "--pack", "x", "--entries", str(tmp_path / "entries"), "--data",
-            str(tmp_path / "train.rows.jsonl"), "--val", str(tmp_path / "val.rows.jsonl"), "--summary",
-            str(tmp_path / "summary.json"), "--base-identity", str(tmp_path / "bi.json"), "--out", str(tmp_path / "r"),
-            "--sites", ",".join(G.SITES), "--rank", str(G.RANK), "--groups-per-step", "2", "--producer", "dsv41-cpu",
-            *extra]
-    i = argv.index(drop)
-    argv = argv[:i] + argv[i + 2:]
     mp.setattr(R0.sys, "argv", argv)
+    R0.main()
+
+
+def test_round0_preset_valid_run(tmp_path, monkeypatch):
+    F._write_rows(tmp_path, n_groups=4, pos_spans=True)
+    _main(monkeypatch, _round0_argv(tmp_path))
+    start = json.loads((tmp_path / "r" / "log.jsonl").read_text().splitlines()[0])
+    assert start["flags"]["groups_per_step"] == 4 and start["flags"]["neg_mask_spans"] and start["flags"]["round0"]
+    assert (tmp_path / "r" / "JUDGED").exists() and (tmp_path / "r" / "delivery.json").exists()
+    assert json.loads((tmp_path / "r" / "delivery.json").read_text())["decided_on"] == "trained"
+
+
+MUTATIONS = {
+    "no_summary": ("drop", "--summary"), "no_val_binding": ("drop", "--val-binding"),
+    "no_delivery_span": ("drop", "--delivery-span"), "no_producer": ("drop", "--producer"),
+    "gps_8": ("add", ["--groups-per-step", "8"]), "hinge_0.05": ("add", ["--neg-row-hinge", "0.05"]),
+    "anchor_0.02": ("add", ["--pos-anchor", "0.02"]), "anchor_w_2": ("add", ["--pos-anchor-weight", "2.0"]),
+    "pos_min": ("add", ["--delivery-pos-min", "0.03"]), "neg_max": ("add", ["--delivery-neg-max", "-0.01"]),
+    "undosed": ("add", ["--undosed-max", "0.01"]), "displacement_2": ("add", ["--displacement-every", "2"]),
+    "wrong_val_binding": ("val", "f" * 64),
+}
+
+
+@pytest.mark.parametrize("mut", sorted(MUTATIONS))
+def test_round0_preset_refuses(tmp_path, monkeypatch, mut):
+    F._write_rows(tmp_path, n_groups=4, pos_spans=True)
+    kind, x = MUTATIONS[mut]
+    argv = _round0_argv(tmp_path)
+    if kind == "drop":
+        i = argv.index(x)
+        argv = argv[:i] + argv[i + 2:]
+    elif kind == "add":
+        argv += x
+    else:
+        argv[argv.index("--val-binding") + 1] = x
+    with pytest.raises((SystemExit, ValueError)):
+        _main(monkeypatch, argv)
+
+
+def test_round0_named_data_refused_without_preset(tmp_path, monkeypatch):
+    F._write_rows(tmp_path, pos_spans=True)
+    (tmp_path / "train.rows.jsonl").rename(tmp_path / "round0.rows.jsonl")
     with pytest.raises(SystemExit):
-        R0.main()
+        _run(tmp_path, monkeypatch, MASK_FLAGS) if False else _main(monkeypatch, [
+            "r0_train.py", "--pack", "x", "--entries", str(tmp_path / "entries"), "--data",
+            str(tmp_path / "round0.rows.jsonl"), "--val", str(tmp_path / "val.rows.jsonl"), "--base-identity",
+            str(tmp_path / "bi.json"), "--out", str(tmp_path / "r"), "--producer", "dsv41-cpu"])
+
+
+def test_aborted_run_judges_and_exports_nothing(tmp_path, monkeypatch):
+    """N2: a displacement abort (anchor sign flipped pushes positives down) at the end-of-epoch eval must not write
+    JUDGED, export/ or a judged delivery.json; it writes ABORTED."""
+    F._write_rows(tmp_path, n_groups=8, pos_spans=True)
+    monkeypatch.setattr(T.R0TokenScale, "__init__", (lambda orig: lambda self, w, r, **k: orig(
+        self, w, r, **{**k, "anchor_w": -50.0, "pos_anchor": -10.0}))(T.R0TokenScale.__init__))
+    with pytest.raises(SystemExit) as e:
+        _main(monkeypatch, _round0_argv(tmp_path, ["--lr", "1.0"]))
+    assert "displacement" in str(e.value)
+    r = tmp_path / "r"
+    assert (r / "ABORTED").exists() and not (r / "JUDGED").exists() and not (r / "export").exists()
+    assert not (r / "delivery.json").exists()
+
+
+def test_delivery_reports_trained_span(tmp_path, monkeypatch):
+    """N1: every row reports dbar on its trained span (compile negatives: the error-line mask spans) next to the code
+    and full spans; the pre-registered --delivery-span decides."""
+    F._write_rows(tmp_path, n_groups=4, pos_spans=True)
+    _main(monkeypatch, _round0_argv(tmp_path, ["--lr", "1e-1"]))
+    d = json.loads((tmp_path / "r" / "delivery.json").read_text())
+    rows = d["rows"]
+    assert all({"dbar_code", "dbar_trained", "dbar_full"} <= set(x) for x in rows)
+    negs = [x for x in rows if x["role"] == "neg"]
+    assert any(abs(x["dbar_trained"] - x["dbar_code"]) > 1e-9 for x in negs), "mask spans != code span here"
+    pos = [x for x in rows if x["role"] == "pos"]
+    assert all(abs(x["dbar_trained"] - x["dbar_full"]) < 1e-12 for x in pos)  # positives train the full span
 
 
 def test_round0_preset_refuses_positives_without_code_span(tmp_path, monkeypatch):
