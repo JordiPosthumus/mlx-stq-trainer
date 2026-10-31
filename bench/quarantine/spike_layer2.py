@@ -25,9 +25,9 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-TREE = Path(__file__).resolve().parent.parent
+TREE = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(TREE / "src"))
-sys.path.insert(0, str(TREE / "bench"))
+sys.path.insert(0, str(TREE / "bench")); sys.path.insert(0, str(TREE / "bench" / "quarantine"))
 import benchlib  # noqa: E402
 import spike_layer as S1  # noqa: E402  (helpers: Trunk, lin, lora, rms_norm, hc_split, hc_post, rope, ...)
 from exl3_mlx import stq  # noqa: E402

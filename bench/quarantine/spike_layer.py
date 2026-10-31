@@ -28,9 +28,9 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-TREE = Path(__file__).resolve().parent.parent
+TREE = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(TREE / "src"))
-sys.path.insert(0, str(TREE / "bench"))
+sys.path.insert(0, str(TREE / "bench")); sys.path.insert(0, str(TREE / "bench" / "quarantine"))
 import benchlib  # noqa: E402
 from exl3_mlx import stq  # noqa: E402
 from exl3_mlx.stq_linear import stq_base  # noqa: E402

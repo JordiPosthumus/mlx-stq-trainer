@@ -5,3 +5,4 @@ runs/
 bench/out/
 *.safetensors
 fixtures/big/
+BUILD_STAMP.json

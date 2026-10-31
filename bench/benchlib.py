@@ -37,15 +37,40 @@ def gpu_users() -> list[str]:
     return out
 
 
+def _sha256(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+
+
+def provenance(tree: Path) -> dict:
+    """git sha (Studio) or the BUILD_STAMP written by tools/sync_to_host.sh (remote Macs), plus sha256 of the running
+    script and of every src module. Refuses to run without either (results must be tied to code)."""
+    import sys
+    git = _sh(["git", "-C", str(tree), "rev-parse", "--short", "HEAD"])
+    stamp = None
+    if not git or git.startswith("ERR") or "fatal" in git:
+        sp = Path(tree) / "BUILD_STAMP.json"
+        if not sp.exists():
+            raise RuntimeError("no git checkout and no BUILD_STAMP.json: sync with tools/sync_to_host.sh")
+        stamp = json.loads(sp.read_text())
+        git = stamp["git"]
+        dirty = stamp.get("dirty_files", -1)
+    else:
+        dirty = len([ln for ln in _sh(["git", "-C", str(tree), "status", "--porcelain", "--untracked-files=no"]).splitlines() if ln.strip()])
+    script = Path(sys.argv[0]).resolve()
+    return {"git": git, "dirty_files": dirty, "build_stamp": stamp,
+            "script": str(script.name), "script_sha256": _sha256(script) if script.exists() else None,
+            "src_sha256": {p.name: _sha256(p) for p in sorted((Path(tree) / "src" / "exl3_mlx").glob("*.py"))
+                           if p.name in ("stq.py", "stq_linear.py", "precision.py", "chain.py", "runenv.py")}}
+
+
 def environment(tree: Path) -> dict:
     info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
-    return {
+    return {**provenance(tree),
         "host": socket.gethostname(), "chip": _sh(["sysctl", "-n", "machdep.cpu.brand_string"]),
         "device": {k: info.get(k) for k in ("device_name", "architecture", "max_recommended_working_set_size",
                                              "memory_size")},
         "mlx": mx.__version__, "python": platform.python_version(),
-        "git": _sh(["git", "-C", str(tree), "rev-parse", "--short", "HEAD"]),
-        "git_dirty": bool(_sh(["git", "-C", str(tree), "status", "--porcelain"])),
         "thermal": _sh(["pmset", "-g", "therm"]), "power": _sh(["pmset", "-g", "batt"]).splitlines()[:1],
         "started": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
     }
