@@ -204,3 +204,54 @@ def test_rows_per_pass_same_trajectory(tmp_path, monkeypatch):
     out2 = _run(tmp_path, monkeypatch, MASK_FLAGS + ["--rows-per-pass", "3"], steps=3, epochs="3")
     b = T.load_tensors(out2 / "ckpt" / "step-000003" / "adapter" / "adapter.safetensors")
     assert all((a[k] == b[k]).all() for k in a)
+
+
+def _start(out):
+    return json.loads((out / "log.jsonl").read_text().splitlines()[0])
+
+
+def _order(out):
+    """task order of the rows as trained (the step log records groups in order via the delivery rows)."""
+    return [r["task"] for r in json.loads((out / "delivery.json").read_text())["rows"]]
+
+
+def test_data_seed_absent_is_file_order(tmp_path, monkeypatch):
+    F._write_rows(tmp_path, n_groups=8, pos_spans=True)
+    _main(monkeypatch, _round0_argv(tmp_path))
+    st = _start(tmp_path / "r")
+    assert st["data_order"] == {"data_seed": None, "order": "file"}
+    tasks = _order(tmp_path / "r")
+    assert [t for i, t in enumerate(tasks) if i == 0 or t != tasks[i - 1]] == [f"t{i}" for i in range(8)]
+
+
+def test_data_seed_permutes_groups_deterministically(tmp_path, monkeypatch):
+    import numpy as np
+    F._write_rows(tmp_path, n_groups=8, pos_spans=True)
+    _main(monkeypatch, _round0_argv(tmp_path, ["--data-seed", "1032", "--seed", "1032", "--init",
+                                               str(tmp_path / "init1032.safetensors")]))
+    st = _start(tmp_path / "r")
+    perm = np.random.default_rng(1032).permutation(8)
+    assert st["data_order"]["first_tasks"] == [f"t{k}" for k in perm[:5]] and st["seed"] == 1032
+    rows = json.loads((tmp_path / "r" / "delivery.json").read_text())["rows"]
+    groups = []
+    for r in rows:
+        if not groups or groups[-1][0]["task"] != r["task"]:
+            groups.append([r])
+        else:
+            groups[-1].append(r)
+    assert [g[0]["task"] for g in groups] == [f"t{k}" for k in perm]  # permuted, same multiset
+    assert all(g[0]["role"] == "pos" and all(x["role"] == "neg" for x in g[1:]) for g in groups)  # intra-group order
+    steps = [json.loads(l) for l in (tmp_path / "r" / "log.jsonl").read_text().splitlines() if '"event": "step"' in l]
+    judged = [json.loads(l) for l in (tmp_path / "r" / "log.jsonl").read_text().splitlines()
+              if '"event": "eval"' in l and '"judged": true' in l]
+    assert len(steps) == 2 and judged and judged[0]["step"] == 2  # ceil(8 groups / 4): unchanged by the permutation
+
+
+def test_init_seed_mismatch_refused(tmp_path, monkeypatch):
+    F._write_rows(tmp_path, n_groups=4, pos_spans=True)
+    init = str(tmp_path / "init.safetensors")
+    _main(monkeypatch, _round0_argv(tmp_path, ["--init", init]))
+    import shutil
+    shutil.rmtree(tmp_path / "r")
+    with pytest.raises(SystemExit):
+        _main(monkeypatch, _round0_argv(tmp_path, ["--init", init, "--seed", "1032"]))

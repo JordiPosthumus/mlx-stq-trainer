@@ -295,7 +295,10 @@ def main():
     ap.add_argument("--sites", default=",".join(DEFAULT_SITES))
     ap.add_argument("--rank", type=int, default=64)
     ap.add_argument("--alpha", type=float, default=128.0)
-    ap.add_argument("--seed", type=int, default=1031)
+    ap.add_argument("--seed", type=int, default=1031, help="LoRA init draw only (init_lora); recorded next to the init")
+    ap.add_argument("--data-seed", type=int, default=None,
+                    help="permute the TASK GROUPS once before epoch 1 (np.random.default_rng(N).permutation); row "
+                         "order inside a group is kept; absent = file order (byte-identical)")
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--groups-per-step", "--pairs-per-step", dest="groups_per_step", type=int, default=None,
                     help="default 8; --round0 requires it explicitly (pre-registered; REVIEW F2 suggests 4)")
@@ -374,6 +377,12 @@ def main():
             if nospan:
                 raise SystemExit(f"--round0: {len(nospan)} training rows lack a code_span (delivery needs the same span "
                                  f"for positives and negatives; first {nospan[:8]})")
+    perm_info = None
+    if a.data_seed is not None:
+        perm = np.random.default_rng(a.data_seed).permutation(len(groups))
+        groups = [groups[int(k)] for k in perm]
+        perm_info = {"data_seed": a.data_seed, "perm_sha256": hashlib.sha256(perm.astype("<i8").tobytes()).hexdigest(),
+                     "first_tasks": [g[0]["task"] for g in groups[:5]]}
     rows = [r for g in groups for r in g]
     train_used = sorted({str(r["entry"]) for g in groups for r in g})
     val_used = sorted({str(r["entry"]) for g in val_groups for r in g})
@@ -392,12 +401,20 @@ def main():
         receipt = {"producers": sorted({json.loads((Path(u) / "entry.json").read_text()).get("producer")
                                         for u in train_used + val_used})}
     if a.init and Path(a.init).exists():
+        side = Path(str(a.init) + ".json")
+        if side.exists():
+            rec = json.loads(side.read_text())
+            if rec.get("seed") != a.seed or rec.get("rank") != a.rank:
+                raise SystemExit(f"--init {a.init} was drawn with seed {rec.get('seed')} rank {rec.get('rank')}; this run "
+                                 f"says --seed {a.seed} --rank {a.rank} (use a new --init path for a new seed)")
         lora = T.tensors_to_lora(T.load_tensors(a.init), model.layers, sites)
         init_sha = T.file_sha256(a.init)
     else:
         lora = T.init_lora(model.weights, model.layers, sites, a.rank, a.seed)
         init_path = Path(a.init) if a.init else out / "init.safetensors"
         init_sha = T.save_tensors(T.lora_to_tensors(lora), init_path)
+        Path(str(init_path) + ".json").write_text(json.dumps({"seed": a.seed, "rank": a.rank, "sites": list(sites),
+                                                              "sha256": init_sha, "drawn_by": "stqtrain.init_lora"}))
     scale = a.alpha / a.rank
     opt = T.new_opt(T.lora_to_tensors(lora))
     meta = {"env": env, "tier": tier, "args": vars(a), "init_sha256": init_sha, "entries": receipt,
@@ -405,6 +422,7 @@ def main():
             "val_groups": len(val_groups), "attempt": a.attempt, "t_load_s": time.perf_counter() - t0}
     (out / "run.json").write_text(json.dumps(meta, indent=1, default=str))
     log(out, {"event": "start", "groups": len(groups), "rows": len(rows), "val_groups": len(val_groups), "entries": receipt,
+              "data_order": perm_info or {"data_seed": None, "order": "file"}, "seed": a.seed,
               "init_sha256": init_sha, "sites": sites, "flags": {"neg_row_hinge": a.neg_row_hinge,
               "pos_anchor": a.pos_anchor, "pos_anchor_weight": a.pos_anchor_weight, "neg_code_span": a.neg_code_span,
               "neg_mask_spans": a.neg_mask_spans, "groups_per_step": a.groups_per_step, "round0": a.round0,
