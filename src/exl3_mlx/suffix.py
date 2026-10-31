@@ -118,7 +118,7 @@ def row_head(h, pre, norm_weight, eps, input_ids, loss_start, head, *, chunk: in
     return nll, n, dh, dpre
 
 
-def row_head_tokens(h, pre, norm_weight, eps, input_ids, loss_start, head, token_scale_fn, *, chunk: int = 32):
+def row_head_tokens(h, pre, norm_weight, eps, input_ids, loss_start, head, token_scale_fn, *, chunk: int = 128):
     """Token-weighted head pass: forward the per-token NLL over the supervised span, ask token_scale_fn(nll fp32 numpy
     [n]) for the per-token cotangent of each NLL_t (fp32 [n], no gradient through it), then backward. Returns
     (nll per token numpy fp32, nll_sum float64, d h, d pre, scale)."""

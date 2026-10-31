@@ -231,9 +231,12 @@ def expert_slots(idx_np, n_exp):
 # ---------- the layer ----------
 class Layer:
     def __init__(self, W: LayerWeights, scale: float, query_chunk=16, token_chunk=1024, expert_chunk=8,
-                 deterministic=True):
+                 deterministic=True, keep_ffn_side=True):
         self.W, self.scale, self.qc, self.tc, self.ec = W, scale, query_chunk, token_chunk, expert_chunk
         self.deterministic = deterministic  # P1.6: atomics-free sparse-core window grads
+        # keep the forward's (attn_pre, h_mid, xf, post2, comb2) for the backward instead of recomputing A1/core/A2/F1
+        # (~160 MB per layer per 3k-token row; values identical: the kernels are deterministic). False = low-mem.
+        self.keep_ffn_side = keep_ffn_side
         self.n_exp = W.config["n_routed_experts"]
 
     def _attention_core(self, q, window, state, r):
@@ -267,7 +270,7 @@ class Layer:
             w = gate_weights(W, xf, idx)
             ev(h_mid, xf, ffn_pre, post2, comb2, idx, w)
             t0 = _tick("fwd_A2_F1_gate", t0)
-            xfs.append(xf); mids.append((h_mid, post2, comb2, ffn_pre)); idxs.append(idx); wts.append(w)
+            xfs.append(xf); mids.append((h_mid, post2, comb2, ffn_pre, attn_pre)); idxs.append(idx); wts.append(w)
         slots = [expert_slots(np.array(i), self.n_exp) for i in idxs]
         t0 = time.perf_counter()
         routed = self._moe_forward(slots, xfs, wts)
@@ -280,7 +283,10 @@ class Layer:
             ev(outs[-1], moe_out)
             moe_outs.append(moe_out)
             t0 = _tick("fwd_shared_F2", t0)
-        return outs, [m[3] for m in mids], {"moe_out": moe_outs, "idx": idxs, "w": wts, "slots": slots}
+        store = {"moe_out": moe_outs, "idx": idxs, "w": wts, "slots": slots}
+        if self.keep_ffn_side:
+            store["ffn_side"] = [(m[4], m[0], xfs[r], m[1], m[2]) for r, m in enumerate(mids)]
+        return outs, [m[3] for m in mids], store
 
     def _moe_forward(self, slots, xs, ws):
         outs = [mx.zeros((x.shape[0], x.shape[1]), dtype=mx.float32) for x in xs]
@@ -322,8 +328,16 @@ class Layer:
         lora, legacy = as_lora(lora)
         p1, p2, p3 = flat(lora, A1_SITES), flat(lora, A2_SITES), flat(lora, SH_SITES)
         ffn, part = [], []
-        for r in range(n):  # recompute the FFN side; q/window/core are recomputed per row later
+        for r in range(n):  # the FFN side (kept from the forward, or recomputed); q/window/core recomputed later
             t0 = time.perf_counter()
+            if "ffn_side" in store:
+                attn_pre, h_mid, xf, post2, comb2 = store["ffn_side"][r]
+                ffn.append((attn_pre, h_mid, xf, post2, comb2))
+                dmo, dhm_a, dp2, dc2 = self._chunked_vjp(lambda c0, a, b, c, d: F2(a, b, c, d),
+                                                         [store["moe_out"][r], h_mid, post2, comb2], [d_out[r]])
+                part.append((dmo, dhm_a, dp2, dc2))
+                t0 = _tick("bwd_ffn_side_kept", t0)
+                continue
             q, window, attn_pre, post, comb, _, _ = A1(W, hs[r], pres[r], lora, sc)
             ev(q, window)
             core_out = self._attention_core(q, window, state, r)

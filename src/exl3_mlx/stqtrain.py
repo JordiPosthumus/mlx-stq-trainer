@@ -268,7 +268,7 @@ class Model:
         block._tick("load_entry", t0)
         hs, pres, saved = [h], [pre], {}
         for L in self.layers:
-            layer = Layer(self.weights[L], scale)
+            layer = Layer(self.weights[L], scale, keep_ffn_side=keep)
             outs, nxt, store = layer.forward(hs, pres, lora[L], state)
             if keep:
                 saved[L] = (hs, pres, store, layer)
