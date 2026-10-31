@@ -160,7 +160,7 @@ def tokens_hex(ids):
 
 
 ENTRY_FORMAT = "exl3-frozen-prefix-disk-v1"
-PRODUCERS = ("dsv41-cpu", "dsv41-cuda", "mlx-stq")
+PRODUCERS = ("dsv41-cpu", "dsv41-cuda", "mlx-stq", "mlx-gpu")  # mlx-*: training rows only, via a recorded list
 
 
 def index_entries(*roots):
