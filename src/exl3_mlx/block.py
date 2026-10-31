@@ -59,6 +59,50 @@ def lora_apply(base: STQ, x, a, b, scale):
     return (base.f32(x) + scale * z).astype(x.dtype)
 
 
+# ---------- LoRA sites (spec dsv41.wide / adapter.py targets) ----------
+# Per-layer LoRA is a dict {site: (a, b)}: wq_a, wq_b, wkv, wo_b (a [in, r], b [r, out]); wo_a stacked over the 8 groups
+# (a [8, 4096, r], b [8, r, 1024]); w1 / w3 / w2 = the shared expert (adapter targets shexp_w1/w3/w2). wq_a and wo_b are
+# always present (sushi wide1 contract). Every site is the spec LoRALinear: fp32 base + scale * z, rounded once.
+A1_SITES, A2_SITES, SH_SITES = ("wq_a", "wq_b", "wkv"), ("wo_a", "wo_b"), ("w1", "w3", "w2")
+SITES = A1_SITES + A2_SITES + SH_SITES
+LEGACY = ("wq_a", "wo_b")
+
+
+def as_lora(lora):
+    """Accept the legacy (aq, bq, ao, bo) tuple or a site dict; return (dict, legacy?)."""
+    if isinstance(lora, dict):
+        if not {"wq_a", "wo_b"} <= set(lora) or set(lora) - set(SITES):
+            raise ValueError(f"LoRA sites must include wq_a, wo_b and be within {SITES}: {sorted(lora)}")
+        return lora, False
+    aq, bq, ao, bo = lora
+    return {"wq_a": (aq, bq), "wo_b": (ao, bo)}, True
+
+
+def flat(lora, sites):
+    out = []
+    for k in sites:
+        if k in lora:
+            out.extend(lora[k])
+    return out
+
+
+def unflat(vals, lora, sites):
+    d, i = {}, 0
+    for k in sites:
+        if k in lora:
+            d[k] = (vals[i], vals[i + 1])
+            i += 2
+    return d
+
+
+def site(base, x, lora, name, scale):
+    """base(x) rounded to x.dtype, or the LoRA site when `name` is adapted."""
+    if name in lora:
+        a, b = lora[name]
+        return lora_apply(base, x, a, b, scale)
+    return base(x)
+
+
 class LayerWeights:
     def __init__(self, pack_dir, layer, config, trunk_dec, expert_dec):
         tsh = f"{pack_dir}/model-trunk-{layer}.safetensors"
@@ -108,39 +152,46 @@ class LayerWeights:
         return ms  # w1 (gate), w3 (up), w2 (down)
 
 
-def swiglu_expert(x, w, ms, limit):
-    """Spec DeepSeekExpert: gate/up outputs in x.dtype then fp32; where(<) clamp; hidden*w; cast; w2."""
-    gate = ms[0](x).astype(mx.float32)
-    up = ms[1](x).astype(mx.float32)
+def swiglu_expert(x, w, ms, limit, lora=None, scale=0.0):
+    """Spec DeepSeekExpert: gate/up outputs in x.dtype then fp32; where(<) clamp; hidden*w; cast; w2. lora (shared expert
+    only, spec dsv41.wide): {w1, w3, w2: (a, b)} LoRALinear on each projection (w1/w3 before the clamp)."""
+    lora = lora or {}
+    gate = site(ms[0], x, lora, "w1", scale).astype(mx.float32)
+    up = site(ms[1], x, lora, "w3", scale).astype(mx.float32)
     if limit > 0:
         gate = mx.where(gate < limit, gate, limit)
         up = mx.clip(up, -limit, limit)
     hidden = (gate * mx.sigmoid(gate)) * up
     if w is not None:
         hidden = hidden * w
-    return ms[2](hidden.astype(x.dtype))
+    return site(ms[2], hidden.astype(x.dtype), lora, "w2", scale)
 
 
 # ---------- segments ----------
-def A1(W, h, pre_lag, aq, bq, scale, start=0):
+def A1(W, h, pre_lag, lora, scale, start=0):
     c = W.config
     s = h.shape[0]
     attn_pre, post, comb = W.hc_attn(h)
     x = rms_norm(hc_pre(h, pre_lag), W.attn_norm, c["rms_norm_eps"])
-    qr = rms_norm(lora_apply(W.wq_a, x, aq, bq, scale), W.q_norm, c["rms_norm_eps"])
-    q = rope(W.wq_b(qr).reshape(s, c["num_attention_heads"], c["head_dim"]), c, start=start, compressed=True)
-    window = quantize_activation(rope(rms_norm(W.wkv(x), W.kv_norm, c["rms_norm_eps"]), c, start=start,
-                                      compressed=True), "fp8")
+    qr = rms_norm(site(W.wq_a, x, lora, "wq_a", scale), W.q_norm, c["rms_norm_eps"])
+    q = rope(site(W.wq_b, qr, lora, "wq_b", scale).reshape(s, c["num_attention_heads"], c["head_dim"]), c,
+             start=start, compressed=True)
+    window = quantize_activation(rope(rms_norm(site(W.wkv, x, lora, "wkv", scale), W.kv_norm, c["rms_norm_eps"]), c,
+                                      start=start, compressed=True), "fp8")
     return q, window, attn_pre, post, comb, x, qr
 
 
-def A2(W, core_out, h, post, comb, ao, bo, scale, start=0):
+def A2(W, core_out, h, post, comb, lora, scale, start=0):
     c = W.config
     s = core_out.shape[0]
     o = quantize_activation(rope(core_out, c, start=start, compressed=True, inverse=True).reshape(
         s, c["o_groups"], -1), "fp8")
-    oa = mx.concatenate([W.wo_a[g](o[:, g]) for g in range(c["o_groups"])], axis=-1)
-    return hc_post(lora_apply(W.wo_b, oa, ao, bo, scale), h, post, comb)
+    if "wo_a" in lora:
+        A, B = lora["wo_a"]
+        oa = mx.concatenate([lora_apply(W.wo_a[g], o[:, g], A[g], B[g], scale) for g in range(c["o_groups"])], axis=-1)
+    else:
+        oa = mx.concatenate([W.wo_a[g](o[:, g]) for g in range(c["o_groups"])], axis=-1)
+    return hc_post(site(W.wo_b, oa, lora, "wo_b", scale), h, post, comb)
 
 
 def F1(W, h_mid, attn_pre):
@@ -153,8 +204,8 @@ def F2(moe_out, h_mid, post2, comb2):
     return hc_post(moe_out, h_mid, post2, comb2)
 
 
-def shared_expert(W, xf):
-    return swiglu_expert(xf, None, (W.w1, W.w3, W.w2), W.limit)
+def shared_expert(W, xf, lora=None, scale=0.0):
+    return swiglu_expert(xf, None, (W.w1, W.w3, W.w2), W.limit, lora, scale)
 
 
 def gate_weights(W, xf, idx):
@@ -188,10 +239,10 @@ class Layer:
         replay instead of re-selecting (the spec's TapedMoE replay; route weights are still recomputed for them).
         Returns (h_outs, ffn_pres, store)."""
         W, n = self.W, len(hs)
-        aq, bq, ao, bo = lora
+        lora, _ = as_lora(lora)
         xfs, mids, idxs, wts = [], [], [], []
         for r in range(n):
-            q, window, attn_pre, post, comb, x, qr = A1(W, hs[r], pres[r], aq, bq, self.scale)
+            q, window, attn_pre, post, comb, x, qr = A1(W, hs[r], pres[r], lora, self.scale)
             ev(q, window)
             if W.index_source and select:
                 query, iw = indexer_query_weights(x, qr, W.iq_b, W.idx_w, W.config)
@@ -199,7 +250,7 @@ class Layer:
                                                       W.config, W.layer)
             core_out = self._attention_core(q, window, state, r)
             del q, window
-            h_mid = A2(W, core_out, hs[r], post, comb, ao, bo, self.scale)
+            h_mid = A2(W, core_out, hs[r], post, comb, lora, self.scale)
             xf, ffn_pre, post2, comb2 = F1(W, h_mid, attn_pre)
             idx = W.gate.select(W.gate.scores(xf)) if taped_idx is None else taped_idx[r]
             w = gate_weights(W, xf, idx)
@@ -210,7 +261,7 @@ class Layer:
         outs, moe_outs = [], []
         for r in range(n):
             h_mid, post2, comb2, _ = mids[r]
-            moe_out = (routed[r] + shared_expert(W, xfs[r]).astype(mx.float32)).astype(xfs[r].dtype)
+            moe_out = (routed[r] + shared_expert(W, xfs[r], lora, self.scale).astype(mx.float32)).astype(xfs[r].dtype)
             outs.append(F2(moe_out, h_mid, post2, comb2))
             ev(outs[-1], moe_out)
             moe_outs.append(moe_out)
@@ -250,16 +301,18 @@ class Layer:
     def backward(self, hs, pres, lora, state, store, d_out, d_pre_out):
         """pass 2 (low-memory manual chain). d_out: per-row bf16 cotangent of h_out; d_pre_out: per-row fp32
         cotangent of ffn_pre (None for the last layer before the head... the head's collapse supplies it).
-        Returns (d h_in, d pre_lag, LoRA grads [daq, dbq, dao, dbo])."""
+        Returns (d h_in, d pre_lag, LoRA grads): grads is a {site: (da, db)} dict (fp32) for a dict lora, or the legacy
+        [daq, dbq, dao, dbo] list for a legacy tuple."""
         W, n, sc = self.W, len(hs), self.scale
-        aq, bq, ao, bo = lora
+        lora, legacy = as_lora(lora)
+        p1, p2, p3 = flat(lora, A1_SITES), flat(lora, A2_SITES), flat(lora, SH_SITES)
         ffn, part = [], []
         for r in range(n):  # recompute the FFN side; q/window/core are recomputed per row later
-            q, window, attn_pre, post, comb, _, _ = A1(W, hs[r], pres[r], aq, bq, sc)
+            q, window, attn_pre, post, comb, _, _ = A1(W, hs[r], pres[r], lora, sc)
             ev(q, window)
             core_out = self._attention_core(q, window, state, r)
             del q, window
-            h_mid = A2(W, core_out, hs[r], post, comb, ao, bo, sc)
+            h_mid = A2(W, core_out, hs[r], post, comb, lora, sc)
             xf, _, post2, comb2 = F1(W, h_mid, attn_pre)
             idx2 = W.gate.select(W.gate.scores(xf))  # recompute must reproduce the taped routing (flip counter)
             ev(h_mid, xf, post2, comb2, attn_pre, idx2)
@@ -271,12 +324,17 @@ class Layer:
             part.append((dmo, dhm_a, dp2, dc2))
         # MoE backward (spec _backward): dx_f32 = routed + shared + gate path, rounded once
         dx_routed, dws = self._moe_backward(store["slots"], [f[2] for f in ffn], store["w"], [p[0] for p in part])
-        grads = [mx.zeros(a.shape, dtype=mx.float32) for a in lora]
+        g1 = [mx.zeros(a.shape, dtype=mx.float32) for a in p1]
+        g2 = [mx.zeros(a.shape, dtype=mx.float32) for a in p2]
+        g3 = [mx.zeros(a.shape, dtype=mx.float32) for a in p3]
         dh_in, dpre_in = [], []
+        n1, n2, n3 = len(p1), len(p2), len(p3)
         for r in range(n):
             attn_pre, h_mid, xf, post2, comb2 = ffn[r]
             dmo, dhm_a, dp2, dc2 = part[r]
-            (dxs,) = self._chunked_vjp(lambda c0, a: shared_expert(W, a), [xf], [dmo])
+            outs = self._chunked_vjp(lambda c0, a, *ps: shared_expert(W, a, unflat(ps, lora, SH_SITES), sc),
+                                     [xf, *p3], [dmo], param_idx=tuple(range(1, 1 + n3)))
+            dxs, dsh = outs[0], outs[1:]
             idx = store["idx"][r]
             (dxg,) = self._chunked_vjp(lambda c0, a: gate_weights(W, a, idx[c0:c0 + a.shape[0]]), [xf], [dws[r]])
             dxf = (dx_routed[r] + dxs.astype(mx.float32) + dxg.astype(mx.float32)).astype(xf.dtype)
@@ -285,23 +343,31 @@ class Layer:
                                                  [dxf, dpo, dp2, dc2])
             dhm = dhm_a + dhm_b  # bf16 + bf16 (torch autograd sums bf16 grads in bf16)
             ev(dhm, dattn_pre)
-            q, window, _, post, comb, _, _ = A1(W, hs[r], pres[r], aq, bq, sc)  # recompute the attention side
+            q, window, _, post, comb, _, _ = A1(W, hs[r], pres[r], lora, sc)  # recompute the attention side
             ev(q, window, post, comb)
             core_out = self._attention_core(q, window, state, r)
-            dcore, dh_a, dpost, dcomb, dao, dbo = self._chunked_vjp(
-                lambda c0, oo, hh, pp, cc, a_, b_: A2(W, oo, hh, pp, cc, a_, b_, sc, start=c0),
-                [core_out, hs[r], post, comb, ao, bo], [dhm], param_idx=(4, 5))
+            outs = self._chunked_vjp(
+                lambda c0, oo, hh, pp, cc, *ps: A2(W, oo, hh, pp, cc, {**lora, **unflat(ps, lora, A2_SITES)}, sc,
+                                                   start=c0),
+                [core_out, hs[r], post, comb, *p2], [dhm], param_idx=tuple(range(4, 4 + n2)))
+            dcore, dh_a, dpost, dcomb, d2 = outs[0], outs[1], outs[2], outs[3], outs[4:]
             del core_out
             dq, dwin = core_backward(dcore, q, window, state["shared_kv"][r], state["selected"][r], W.sink,
                                      W.config["sliding_window"], self.qc, deterministic=self.deterministic)
             del q, window
-            dh_b, dpre_lag, daq, dbq = self._chunked_vjp(
-                lambda c0, hh, pl, a_, b_: A1(W, hh, pl, a_, b_, sc, start=c0)[:5],
-                [hs[r], pres[r], aq, bq], [dq, dwin, dattn_pre, dpost, dcomb], param_idx=(2, 3))
+            outs = self._chunked_vjp(
+                lambda c0, hh, pl, *ps: A1(W, hh, pl, {**lora, **unflat(ps, lora, A1_SITES)}, sc, start=c0)[:5],
+                [hs[r], pres[r], *p1], [dq, dwin, dattn_pre, dpost, dcomb], param_idx=tuple(range(2, 2 + n1)))
+            dh_b, dpre_lag, d1 = outs[0], outs[1], outs[2:]
             dh_in.append(dh_a + dh_b)
             dpre_in.append(dpre_lag)
-            grads = [grads[0] + daq, grads[1] + dbq, grads[2] + dao, grads[3] + dbo]
-            ev(*grads, dh_in[-1], dpre_in[-1])
+            g1 = [a + b for a, b in zip(g1, d1)]
+            g2 = [a + b for a, b in zip(g2, d2)]
+            g3 = [a + b for a, b in zip(g3, dsh)]
+            ev(*g1, *g2, *g3, dh_in[-1], dpre_in[-1])
+        grads = {**unflat(g1, lora, A1_SITES), **unflat(g2, lora, A2_SITES), **unflat(g3, lora, SH_SITES)}
+        if legacy:
+            return dh_in, dpre_in, [*grads["wq_a"], *grads["wo_b"]]
         return dh_in, dpre_in, grads
 
     def _moe_backward(self, slots, xs, ws, cots):

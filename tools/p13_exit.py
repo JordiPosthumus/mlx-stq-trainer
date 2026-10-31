@@ -52,7 +52,8 @@ def taps(layer: Layer, h, pre, lora, state, scale):
     wq_a = lora_apply(W.wq_a, x, aq, bq, scale)
     t.update(attn_hc_pre=attn_pre, attn_hc_post=post, attn_hc_comb=comb, attn_in=x, wq_a=wq_a,
              qr=rms_norm(wq_a, W.q_norm, eps), wkv=W.wkv(x))
-    q, window, _, _, _, x2, qr = A1(W, h, pre, aq, bq, scale)
+    ld = {"wq_a": (aq, bq), "wo_b": (ao, bo)}
+    q, window, _, _, _, x2, qr = A1(W, h, pre, ld, scale)
     t.update(q=q, window=window)
     sel = state["selected"][0]
     if W.index_source:
@@ -64,7 +65,7 @@ def taps(layer: Layer, h, pre, lora, state, scale):
     core = core_forward(q, window, state["shared_kv"][0], sel, W.sink, c["sliding_window"], layer.qc)
     o = quantize_activation(rope(core, c, start=0, compressed=True, inverse=True).reshape(s, c["o_groups"], -1), "fp8")
     wo_a = mx.concatenate([W.wo_a[g](o[:, g]) for g in range(c["o_groups"])], axis=-1)
-    h_mid = A2(W, core, h, post, comb, ao, bo, scale)
+    h_mid = A2(W, core, h, post, comb, ld, scale)
     t.update(core=core, o_quant=o, wo_a=wo_a, attn_value=lora_apply(W.wo_b, wo_a, ao, bo, scale), h_mid=h_mid)
     xf, ffn_pre, post2, comb2 = F1(W, h_mid, attn_pre)
     gs = W.gate.scores(xf)
