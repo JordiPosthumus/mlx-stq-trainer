@@ -74,11 +74,29 @@ def _vm():
             "pageouts": d.get("Pageouts", 0), "compressed": d.get("Pages occupied by compressor", 0)}
 
 
+def _footprint_gb():
+    """phys_footprint of this process (`footprint -p`), the number macOS uses for memory pressure (N4)."""
+    out = subprocess.run(["footprint", "-p", str(os.getpid())], capture_output=True, text=True).stdout
+    for ln in out.splitlines():
+        if "Footprint:" in ln:
+            v = ln.split("Footprint:")[1].split()
+            n, unit = float(v[0]), v[1]
+            return n * {"KB": 1e3, "MB": 1e6, "GB": 1e9}.get(unit, 1) / 1e9
+    return None
+
+
+def _sysctl(name):
+    r = subprocess.run(["sysctl", "-n", name], capture_output=True, text=True).stdout.strip()
+    return int(r) if r.isdigit() else r
+
+
 def mark(phase):
     v = _vm()
     MEM.append({"phase": phase, "t": time.time(), "active_gb": mx.get_active_memory() / 1e9,
                 "peak_gb": mx.get_peak_memory() / 1e9, "cache_gb": mx.get_cache_memory() / 1e9, **v,
-                "load1": benchlib.load1()})
+                "compressor_gb": v["compressed"] * 16384 / 1e9, "phys_footprint_gb": _footprint_gb(),
+                "memorystatus_level": _sysctl("kern.memorystatus_level"),
+                "vm_pressure_level": _sysctl("kern.memorystatus_vm_pressure_level"), "load1": benchlib.load1()})
 
 
 def bf16_tensor(path, name):
