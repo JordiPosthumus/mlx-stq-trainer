@@ -70,6 +70,9 @@ class FakeModel:
             FakeModel.calls_ref += 1
         return self._logp(row, lora, scale)[0]
 
+    def rows_grads(self, rows, lora, scale, fns):
+        return [self.row_grads(r, lora, scale, f) for r, f in zip(rows, fns)]
+
     def row_grads(self, row, lora, scale, token_scale_fn):
         logp, F = self._logp(row, lora, scale)
         cot = np.asarray(token_scale_fn(-logp), np.float32)  # cotangent of NLL_t = -logp_t

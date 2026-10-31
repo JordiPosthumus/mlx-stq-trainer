@@ -319,11 +319,12 @@ class Layer:
                 outs[i].append(gi)
         return [sum(o[1:], o[0]) if i in param_idx else mx.concatenate(o, axis=0) for i, o in enumerate(outs)]
 
-    def backward(self, hs, pres, lora, state, store, d_out, d_pre_out):
+    def backward(self, hs, pres, lora, state, store, d_out, d_pre_out, per_row=False):
         """pass 2 (low-memory manual chain). d_out: per-row bf16 cotangent of h_out; d_pre_out: per-row fp32
         cotangent of ffn_pre (None for the last layer before the head... the head's collapse supplies it).
         Returns (d h_in, d pre_lag, LoRA grads): grads is a {site: (da, db)} dict (fp32) for a dict lora, or the legacy
-        [daq, dbq, dao, dbo] list for a legacy tuple."""
+        [daq, dbq, dao, dbo] list for a legacy tuple. per_row=True (dict lora only): a list with one grads dict per
+        row, unsummed, so the caller keeps its own row-order fold (layer-major sub-batches share expert reads)."""
         W, n, sc = self.W, len(hs), self.scale
         lora, legacy = as_lora(lora)
         p1, p2, p3 = flat(lora, A1_SITES), flat(lora, A2_SITES), flat(lora, SH_SITES)
@@ -360,7 +361,7 @@ class Layer:
         g1 = [mx.zeros(a.shape, dtype=mx.float32) for a in p1]
         g2 = [mx.zeros(a.shape, dtype=mx.float32) for a in p2]
         g3 = [mx.zeros(a.shape, dtype=mx.float32) for a in p3]
-        dh_in, dpre_in = [], []
+        dh_in, dpre_in, rows_g = [], [], []
         n1, n2, n3 = len(p1), len(p2), len(p3)
         for r in range(n):
             attn_pre, h_mid, xf, post2, comb2 = ffn[r]
@@ -397,11 +398,20 @@ class Layer:
             dh_b, dpre_lag, d1 = outs[0], outs[1], outs[2:]
             dh_in.append(dh_a + dh_b)
             dpre_in.append(dpre_lag)
-            g1 = [a + b for a, b in zip(g1, d1)]
-            g2 = [a + b for a, b in zip(g2, d2)]
-            g3 = [a + b for a, b in zip(g3, dsh)]
-            ev(*g1, *g2, *g3, dh_in[-1], dpre_in[-1])
+            if per_row:
+                rows_g.append({**unflat(list(d1), lora, A1_SITES), **unflat(list(d2), lora, A2_SITES),
+                               **unflat(list(dsh), lora, SH_SITES)})
+                ev(*d1, *d2, *dsh, dh_in[-1], dpre_in[-1])
+            else:
+                g1 = [a + b for a, b in zip(g1, d1)]
+                g2 = [a + b for a, b in zip(g2, d2)]
+                g3 = [a + b for a, b in zip(g3, dsh)]
+                ev(*g1, *g2, *g3, dh_in[-1], dpre_in[-1])
             t0 = _tick("bwd_A1vjp", t0)
+        if per_row:
+            if legacy:
+                raise ValueError("per_row needs a site-dict lora")
+            return dh_in, dpre_in, rows_g
         grads = {**unflat(g1, lora, A1_SITES), **unflat(g2, lora, A2_SITES), **unflat(g3, lora, SH_SITES)}
         if legacy:
             return dh_in, dpre_in, [*grads["wq_a"], *grads["wo_b"]]

@@ -121,3 +121,15 @@ def test_real_regime_brakes_are_one_shot(tmp_path, monkeypatch):
     assert len(steps) == 3
     assert sum(s["neg_rows_hinged_off"] for s in steps) == 0 and sum(s["pos_rows_anchor_active"] for s in steps) == 0
     assert all("neg_by_class" in s and s["train_pos_dbar_preupdate"] is not None for s in steps)
+
+
+def test_rows_per_pass_same_trajectory(tmp_path, monkeypatch):
+    """--rows-per-pass N (layer-major sub-batches) folds per-row grads in row order: same result as one row at a time."""
+    rows, meta = F._write_rows(tmp_path, pos_spans=True)
+    out1 = _run(tmp_path, monkeypatch, MASK_FLAGS, steps=3, epochs="3")
+    a = T.load_tensors(out1 / "ckpt" / "step-000003" / "adapter" / "adapter.safetensors")
+    import shutil
+    shutil.rmtree(out1)
+    out2 = _run(tmp_path, monkeypatch, MASK_FLAGS + ["--rows-per-pass", "3"], steps=3, epochs="3")
+    b = T.load_tensors(out2 / "ckpt" / "step-000003" / "adapter" / "adapter.safetensors")
+    assert all((a[k] == b[k]).all() for k in a)

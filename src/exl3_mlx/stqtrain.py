@@ -275,6 +275,50 @@ class Model:
             hs, pres = outs, nxt
         return hs[0], pres[0], saved, state
 
+    def rows_grads(self, rows, lora, scale, token_scale_fns):
+        """Layer-major sub-batch: the rows go through each layer together (one expert read/decode serves them all),
+        the head runs per row, then the backward runs layer by layer with per-row (unsummed) grads. Returns
+        [(grads, info)] in row order; the caller folds them in that order (D19), so the result is the row-at-a-time
+        computation."""
+        hs, pres, states = [], [], []
+        t0 = time.perf_counter()
+        for r in rows:
+            h, pre, st = load_entry(r["entry"], len(r["input_ids"]) - 1)
+            hs.append(h)
+            pres.append(pre)
+            states.append(st)
+        state = {k: [st[k][0] for st in states] for k in ("shared_kv", "index_keys", "candidates", "selected")}
+        mx.eval(*hs, *pres)
+        block._tick("load_entry", t0)
+        saved = {}
+        for L in self.layers:
+            layer = Layer(self.weights[L], scale)
+            outs, nxt, store = layer.forward(hs, pres, lora[L], state)
+            saved[L] = (hs, pres, store, layer)
+            hs, pres = outs, nxt
+        d_out, d_pre, infos = [], [], []
+        for i, r in enumerate(rows):
+            t0 = time.perf_counter()
+            nll, nll_sum, dh, dpre, cot = row_head_tokens(hs[i], pres[i], self.norm, self.cfg["rms_norm_eps"],
+                                                          r["input_ids"], r["loss_start"], self.head, token_scale_fns[i])
+            mx.eval(dh, dpre)
+            block._tick("head_fwd_bwd", t0)
+            d_out.append(dh)
+            d_pre.append(dpre)
+            infos.append({"logp": -nll, "nll_sum": nll_sum, "cot": cot})
+        flips0 = block.STATS["route_flips_recompute"]
+        per = [dict() for _ in rows]
+        for L in reversed(self.layers):
+            lh, lp, store, layer = saved[L]
+            d_out, d_pre, rg = layer.backward(lh, lp, lora[L], state, store, d_out, d_pre, per_row=True)
+            for i, g in enumerate(rg):
+                per[i][L] = g
+            del saved[L]
+        flips = block.STATS["route_flips_recompute"] - flips0
+        for info in infos:
+            info["route_flips_recompute"] = flips
+        return list(zip(per, infos))
+
     def logprob(self, row, lora, scale):
         """Per-token log-prob over the supervised span (fp32 numpy), forward only."""
         h39, pre39, _, _ = self.forward(row, lora, scale, keep=False)

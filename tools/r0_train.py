@@ -287,6 +287,8 @@ def main():
                     help="0 (default, round-0 14:45): eval at step 0, mid-epoch and end of each epoch only")
     ap.add_argument("--row-cap", type=int, default=6144)
     ap.add_argument("--smoke-cache", type=int, default=0)
+    ap.add_argument("--rows-per-pass", type=int, default=1,
+                    help="layer-major sub-batch size inside a step (shares expert reads; per-row grads, same fold)")
     ap.add_argument("--attempt", default=os.environ.get("KFORGE_ATTEMPT", "0"))
     ap.add_argument("--producer", default=None,
                     help="the ONE producer of the measurement (val) entries (round 0: dsv41-cpu); one binding")
@@ -393,7 +395,9 @@ def main():
             per_class = {}  # neg_class -> [rows hinged off, rows, masked tokens, span tokens]
             mix = {}
             pos_dbar = []
-            for r in [x for g in chunk for x in g]:
+            step_rows = [x for g in chunk for x in g]
+            fns = []
+            for r in step_rows:
                 n = len(r["input_ids"]) - r["loss_start"]
                 if a.objective == "sft":
                     fn = T.sft_token_scale(n)
@@ -408,48 +412,59 @@ def main():
                                         anchor_w=a.pos_anchor_weight)
                 else:
                     fn = T.gaw_token_scale(r["weight"], ref[row_id(r)])  # section 2 exactly (defaults)
-                bk = bind_of.get(str(r["entry"]), "unverified")
-                mix[bk] = mix.get(bk, 0) + 1
-                grads, info = model.row_grads(r, lora, scale, fn)
-                if info["route_flips_recompute"]:
-                    stop = f"router/replay mismatch on recompute (row {r['i']}: {info['route_flips_recompute']} flips)"
-                    break
-                g = T.lora_to_tensors(grads)
-                if a.objective == "sft":
-                    g = {k: (v * np.float32(a.sft_weight)).astype(np.float32) for k, v in g.items()}
-                acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in acc}  # left fold
-                logp = info["logp"]
-                if a.objective == "gaw":
-                    ref_r = ref[row_id(r)].astype(np.float64)
-                    span = r["code_span"] if (a.neg_code_span and r["role"] == "neg" and r["code_span"]) else (0, n)
-                    m = np.zeros(n, bool)
-                    cot = info["cot"]
-                    if getattr(fn, "info", None):
-                        fi = fn.info
-                        if r["role"] == "neg":
-                            c = per_class.setdefault(str(r.get("neg_class")), [0, 0, 0, 0])
-                            c[0] += int(fi["hinge_off"])
-                            c[1] += 1
-                            c[2] += fi["masked"]
-                            c[3] += fi["size"]
-                        hinge_off += int(fi["hinge_off"])
-                        anchor_on += int(fi["anchor_active"])
-                        terms["anchor"] += fi["anchor_loss"]
-                        sat[r["role"]][0] += fi["masked"]
-                        sat[r["role"]][1] += fi["size"]
-                        m = cot != 0
-                        if fi["anchor_active"]:
-                            m = (cot - np.float32(a.pos_anchor_weight / n)) != 0
+                fns.append(fn)
+            rpp = max(1, a.rows_per_pass)
+            done_rows = []
+            for b0 in range(0, len(step_rows), rpp):
+                sub, subf = step_rows[b0:b0 + rpp], fns[b0:b0 + rpp]
+                res = ([model.row_grads(sub[0], lora, scale, subf[0])] if rpp == 1
+                       else model.rows_grads(sub, lora, scale, subf))
+                done_rows += [(r, fn, gi) for r, fn, gi in zip(sub, subf, res)]
+                for r, fn, (grads, info) in done_rows[-len(sub):]:
+                    n = len(r["input_ids"]) - r["loss_start"]
+                    bk = bind_of.get(str(r["entry"]), "unverified")
+                    mix[bk] = mix.get(bk, 0) + 1
+                    if info["route_flips_recompute"]:
+                        stop = f"router/replay mismatch on recompute (row {r['i']}: {info['route_flips_recompute']} flips)"
+                        break
+                    g = T.lora_to_tensors(grads)
+                    if a.objective == "sft":
+                        g = {k: (v * np.float32(a.sft_weight)).astype(np.float32) for k, v in g.items()}
+                    acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in acc}  # left fold
+                    logp = info["logp"]
+                    if a.objective == "gaw":
+                        ref_r = ref[row_id(r)].astype(np.float64)
+                        span = r["code_span"] if (a.neg_code_span and r["role"] == "neg" and r["code_span"]) else (0, n)
+                        m = np.zeros(n, bool)
+                        cot = info["cot"]
+                        if getattr(fn, "info", None):
+                            fi = fn.info
+                            if r["role"] == "neg":
+                                c = per_class.setdefault(str(r.get("neg_class")), [0, 0, 0, 0])
+                                c[0] += int(fi["hinge_off"])
+                                c[1] += 1
+                                c[2] += fi["masked"]
+                                c[3] += fi["size"]
+                            hinge_off += int(fi["hinge_off"])
+                            anchor_on += int(fi["anchor_active"])
+                            terms["anchor"] += fi["anchor_loss"]
+                            sat[r["role"]][0] += fi["masked"]
+                            sat[r["role"]][1] += fi["size"]
+                            m = cot != 0
+                            if fi["anchor_active"]:
+                                m = (cot - np.float32(a.pos_anchor_weight / n)) != 0
+                        else:
+                            m = cot != 0
+                            sat[r["role"]][0] += int((~m).sum())
+                            sat[r["role"]][1] += int(m.size)
+                        terms[r["role"]] += float(-(r["weight"] / T.C_GAW) * np.sum(logp[m], dtype=np.float64))
+                        if r["role"] == "pos":  # pre-update train positive displacement (REVIEW F6)
+                            pos_dbar.append(float(np.mean(logp.astype(np.float64) - ref_r)))
                     else:
-                        m = cot != 0
-                        sat[r["role"]][0] += int((~m).sum())
-                        sat[r["role"]][1] += int(m.size)
-                    terms[r["role"]] += float(-(r["weight"] / T.C_GAW) * np.sum(logp[m], dtype=np.float64))
-                    if r["role"] == "pos":  # pre-update train positive displacement (REVIEW F6)
-                        pos_dbar.append(float(np.mean(logp.astype(np.float64) - ref_r)))
-                else:
-                    terms[r["role"]] += float(-np.mean(logp, dtype=np.float64)) * a.sft_weight
-                toks += n
+                        terms[r["role"]] += float(-np.mean(logp, dtype=np.float64)) * a.sft_weight
+                    toks += n
+                if stop:
+                    break
             if stop:
                 break
             params = T.lora_to_tensors(lora)
