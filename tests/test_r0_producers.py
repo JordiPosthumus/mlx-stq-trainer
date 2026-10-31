@@ -95,3 +95,12 @@ def test_val_binding_pin(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         _run(tmp_path, monkeypatch, ["--val-binding", B])
     _run(tmp_path, monkeypatch, ["--val-binding", A])
+
+
+def test_duplicate_row_in_two_directories_refused(tmp_path, monkeypatch):
+    _write(tmp_path, train_bind=[A, A, A, A], val_bind=[A, A])
+    import shutil
+    (tmp_path / "entries" / "dup").mkdir()
+    shutil.copytree(tmp_path / "entries" / "t0", tmp_path / "entries" / "dup" / "t0")
+    with pytest.raises(ValueError):
+        _run(tmp_path, monkeypatch)

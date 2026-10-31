@@ -167,10 +167,11 @@ def index_entries(*roots):
     """tokens_hex of the entry key (= input_ids[:-1]) -> entry dir."""
     idx = {}
     for root in roots:
-        for d in sorted(Path(root).iterdir()):
-            f = d / "entry.json"
-            if f.exists():
-                idx[json.loads(f.read_text())["key"]["tokens_hex"]] = d
+        for d in sorted(Path(root).rglob("entry.json")):  # also <root>/<producer-class>/<entry>/ layouts
+            key = json.loads(d.read_text())["key"]["tokens_hex"]
+            if key in idx:
+                raise ValueError(f"row key found in two entry directories: {idx[key]} and {d.parent} (refused)")
+            idx[key] = d.parent
     return idx
 
 
@@ -192,7 +193,7 @@ def entry_receipt(d, boundary=36, check_sha=True):
         if got != e.get("sha256"):
             raise ValueError(f"{d}: state.safetensors sha256 {got} != receipt {e.get('sha256')}")
     return {"producer": e.get("producer"), "binding_sha256": e.get("binding_sha256"), "host_id": e.get("host_id"),
-            "bytes": int(e.get("file_bytes", 0))}
+            "producer_class": e.get("producer_class"), "bytes": int(e.get("file_bytes", 0))}
 
 
 def verify_entries(dirs, producer, boundary=36, check_sha=True, binding=None):
@@ -205,10 +206,13 @@ def verify_entries(dirs, producer, boundary=36, check_sha=True, binding=None):
     binds = {r["binding_sha256"] for r in recs.values()}
     if prods != {producer}:
         raise ValueError(f"measurement entries come from producers {sorted(map(str, prods))}; only {producer!r} allowed")
+    classes = {r["producer_class"] for r in recs.values()}
+    if len(classes) != 1:
+        raise ValueError(f"measurement entries come from producer classes {sorted(map(str, classes))}; one required")
     if len(binds) != 1 or (binding is not None and binds != {binding}):
         raise ValueError(f"measurement entries carry bindings {sorted(map(str, binds))}; one binding"
                          f"{' == ' + binding if binding else ''} required")
-    return {"producer": producer, "binding_sha256": binds.pop(), "entries": len(recs),
+    return {"producer": producer, "binding_sha256": binds.pop(), "producer_class": classes.pop(), "entries": len(recs),
             "bytes": sum(r["bytes"] for r in recs.values()), "per_entry": recs}
 
 
