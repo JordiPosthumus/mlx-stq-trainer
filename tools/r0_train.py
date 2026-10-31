@@ -233,6 +233,8 @@ def main():
     ap.add_argument("--row-cap", type=int, default=6144)
     ap.add_argument("--smoke-cache", type=int, default=0)
     ap.add_argument("--attempt", default=os.environ.get("KFORGE_ATTEMPT", "0"))
+    ap.add_argument("--producer", default=None, help="the ONE prefix producer this run accepts (round 0: dsv41-cpu)")
+    ap.add_argument("--no-entry-sha", action="store_true", help="skip the state.safetensors sha check (not for runs)")
     a = ap.parse_args()
     flags_on = a.neg_row_hinge is not None or a.pos_anchor is not None or a.neg_code_span
     if flags_on and a.objective != "gaw":
@@ -254,6 +256,13 @@ def main():
         groups = load_groups(a.data, idx, a.row_cap, a.summary)
         val_groups = load_groups(a.val, idx, a.row_cap, a.summary, val=True)
     rows = [r for g in groups for r in g]
+    used = sorted({str(r["entry"]) for g in groups + val_groups for r in g})
+    if a.producer is None and not a.smoke_cache:
+        raise SystemExit("--producer is required for a training run (round 0: dsv41-cpu)")
+    if a.producer is not None:
+        receipt = T.verify_entries(used, a.producer, check_sha=not a.no_entry_sha)
+    else:  # smoke on cached entries: report the producer(s), no single-producer requirement
+        receipt = {"producers": sorted({json.loads((Path(u) / "entry.json").read_text()).get("producer") for u in used})}
     if a.init and Path(a.init).exists():
         lora = T.tensors_to_lora(T.load_tensors(a.init), model.layers, sites)
         init_sha = T.file_sha256(a.init)
@@ -263,10 +272,11 @@ def main():
         init_sha = T.save_tensors(T.lora_to_tensors(lora), init_path)
     scale = a.alpha / a.rank
     opt = T.new_opt(T.lora_to_tensors(lora))
-    meta = {"env": env, "tier": tier, "args": vars(a), "init_sha256": init_sha, "groups": len(groups), "rows": len(rows),
+    meta = {"env": env, "tier": tier, "args": vars(a), "init_sha256": init_sha, "entries": receipt,
+            "groups": len(groups), "rows": len(rows),
             "val_groups": len(val_groups), "attempt": a.attempt, "t_load_s": time.perf_counter() - t0}
     (out / "run.json").write_text(json.dumps(meta, indent=1, default=str))
-    log(out, {"event": "start", "groups": len(groups), "rows": len(rows), "val_groups": len(val_groups),
+    log(out, {"event": "start", "groups": len(groups), "rows": len(rows), "val_groups": len(val_groups), "entries": receipt,
               "init_sha256": init_sha, "sites": sites, "flags": {"neg_row_hinge": a.neg_row_hinge,
               "pos_anchor": a.pos_anchor, "pos_anchor_weight": a.pos_anchor_weight, "neg_code_span": a.neg_code_span},
               "os_build": env.get("os_build"), "arch": env.get("MLX_METAL_GPU_ARCH")})

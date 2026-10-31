@@ -73,6 +73,21 @@ class FakeModel:
         return grads, {"logp": logp, "nll_sum": float(-logp.sum()), "cot": cot, "route_flips_recompute": 0}
 
 
+def write_entry(d, ids, producer="dsv41-cpu", binding="b" * 64, corrupt=False):
+    """A receipt-complete fake entry (exl3-frozen-prefix-disk-v1): a small state file and its sha256."""
+    d.mkdir()
+    st = d / "state.safetensors"
+    st.write_bytes(bytes(ids[:16]) if all(0 <= x < 256 for x in ids[:16]) else b"state")
+    sha = T.file_sha256(st)
+    if corrupt:
+        st.write_bytes(b"tampered")
+    n = len(ids) - 1
+    (d / "entry.json").write_text(json.dumps({
+        "format": "exl3-frozen-prefix-disk-v1", "boundary": 36, "producer": producer, "binding_sha256": binding,
+        "sha256": sha, "file_bytes": st.stat().st_size, "tensors": {"h": {"shape": [1, n, 4, 5120]}},
+        "key": {"tokens_hex": T.tokens_hex(ids[:-1]), "shape": [1, n]}}))
+
+
 def _write_data(tmp, n_pairs=4, seed=0):
     g = np.random.default_rng(seed)
     rows, meta, ents = [], [], tmp / "entries"
@@ -82,9 +97,7 @@ def _write_data(tmp, n_pairs=4, seed=0):
         rows.append({"input_ids": ids, "loss_start": 20})
         w = float(g.uniform(0.5, 1.5)) * (1 if i % 2 == 0 else -1)
         meta.append({"weight": w, "role": "pos" if i % 2 == 0 else "neg", "task": f"t{i // 2}"})
-        d = ents / f"e{i}"
-        d.mkdir()
-        (d / "entry.json").write_text(json.dumps({"key": {"tokens_hex": T.tokens_hex(ids[:-1]), "shape": [1, len(ids) - 1]}}))
+        write_entry(ents / f"e{i}", ids)
     for name in ("train", "val"):
         p = tmp / f"{name}.pairs.jsonl"
         p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
@@ -104,7 +117,8 @@ def _run(tmp, monkeypatch, steps=3, pairs_per_step=2, patch=None):
     argv = ["r0_train.py", "--pack", "x", "--entries", str(tmp / "entries"), "--data", str(tmp / "train.pairs.jsonl"),
             "--val", str(tmp / "val.pairs.jsonl"), "--base-identity", str(tmp / "bi.json"), "--out", str(out),
             "--sites", ",".join(SITES), "--rank", str(RANK), "--alpha", str(2 * RANK), "--pairs-per-step",
-            str(pairs_per_step), "--max-steps", str(steps), "--max-epochs", "3", "--eval-every", "100", "--lr", "1e-2"]
+            str(pairs_per_step), "--max-steps", str(steps), "--max-epochs", "3", "--eval-every", "100", "--lr", "1e-2",
+            "--producer", "dsv41-cpu"]
     monkeypatch.setattr(R0.sys, "argv", argv)
     R0.main()
     final = out / "ckpt" / f"step-{steps:06d}" / "adapter" / "adapter.safetensors"

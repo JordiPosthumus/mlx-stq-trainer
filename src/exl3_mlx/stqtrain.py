@@ -159,6 +159,10 @@ def tokens_hex(ids):
     return np.asarray(ids, dtype="<i8").tobytes().hex()
 
 
+ENTRY_FORMAT = "exl3-frozen-prefix-disk-v1"
+PRODUCERS = ("dsv41-cpu", "dsv41-cuda", "mlx-stq")
+
+
 def index_entries(*roots):
     """tokens_hex of the entry key (= input_ids[:-1]) -> entry dir."""
     idx = {}
@@ -168,6 +172,35 @@ def index_entries(*roots):
             if f.exists():
                 idx[json.loads(f.read_text())["key"]["tokens_hex"]] = d
     return idx
+
+
+def verify_entries(dirs, producer, boundary=36, check_sha=True):
+    """Receipt checks for the entries one run uses: format, boundary, ONE producer (== `producer`; a mix of producers
+    is refused), ONE binding_sha256, key length == state length, and (check_sha) sha256 of state.safetensors == the
+    receipt's sha256 (entries synced between hosts). The binding's model block is not read (dsv41-cpu bindings omit the
+    engram .bin sizes). Returns {producer, binding_sha256, entries, bytes}."""
+    if producer not in PRODUCERS:
+        raise ValueError(f"unknown producer {producer!r}; known {PRODUCERS}")
+    seen_prod, seen_bind, total = set(), set(), 0
+    for d in sorted(set(Path(x) for x in dirs)):
+        e = json.loads((d / "entry.json").read_text())
+        if e.get("format") != ENTRY_FORMAT or int(e.get("boundary", -1)) != boundary:
+            raise ValueError(f"{d}: format {e.get('format')} / boundary {e.get('boundary')} != {ENTRY_FORMAT} / {boundary}")
+        seen_prod.add(e.get("producer"))
+        seen_bind.add(e.get("binding_sha256"))
+        n = e["key"]["shape"][1]
+        if e.get("tensors", {}).get("h", {}).get("shape", [0, n])[1] != n:
+            raise ValueError(f"{d}: key length {n} != state length")
+        if check_sha:
+            got = file_sha256(d / "state.safetensors")
+            if got != e.get("sha256"):
+                raise ValueError(f"{d}: state.safetensors sha256 {got} != receipt {e.get('sha256')}")
+        total += int(e.get("file_bytes", 0))
+    if seen_prod != {producer}:
+        raise ValueError(f"entries come from producers {sorted(map(str, seen_prod))}; this run accepts only {producer!r}")
+    if len(seen_bind) != 1:
+        raise ValueError(f"entries carry {len(seen_bind)} different binding_sha256 values; one binding per run")
+    return {"producer": producer, "binding_sha256": seen_bind.pop(), "entries": len(set(dirs)), "bytes": total}
 
 
 def load_entry(d, length=None):

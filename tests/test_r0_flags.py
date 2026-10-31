@@ -16,7 +16,7 @@ from exl3_mlx import stqtrain as T
 R0 = G.R0
 
 
-def _write_rows(tmp, n_groups=3, seed=1, negs=(2, 1, 3), break_=None):
+def _write_rows(tmp, n_groups=3, seed=1, negs=(2, 1, 3), break_=None, entry_kw=None):
     g = np.random.default_rng(seed)
     rows, meta, ents = [], [], tmp / "entries"
     ents.mkdir(exist_ok=True)
@@ -31,9 +31,7 @@ def _write_rows(tmp, n_groups=3, seed=1, negs=(2, 1, 3), break_=None):
                  "code_span": None if role == "pos" else [3, n - 4]}
             rows.append({"input_ids": ids, "loss_start": 20})
             meta.append(m)
-            d = ents / f"e{i}"
-            d.mkdir()
-            (d / "entry.json").write_text(json.dumps({"key": {"tokens_hex": T.tokens_hex(ids[:-1]), "shape": [1, len(ids) - 1]}}))
+            G.write_entry(ents / f"e{i}", ids, **((entry_kw or {}).get(i, {})))
             i += 1
     if break_:
         break_(rows, meta)
@@ -58,7 +56,7 @@ def _run(tmp, mp, flags=(), steps=3, gps=2, patch=None):
             "--val", str(tmp / "val.rows.jsonl"), "--summary", str(tmp / "summary.json"), "--base-identity",
             str(tmp / "bi.json"), "--out", str(out), "--sites", ",".join(G.SITES), "--rank", str(G.RANK), "--alpha",
             str(2 * G.RANK), "--groups-per-step", str(gps), "--max-steps", str(steps), "--max-epochs", "3",
-            "--eval-every", "100", "--lr", "1e-2", *flags]
+            "--eval-every", "100", "--lr", "1e-2", "--producer", "dsv41-cpu", *flags]
     mp.setattr(R0.sys, "argv", argv)
     R0.main()
     return T.load_tensors(out / "ckpt" / f"step-{steps:06d}" / "adapter" / "adapter.safetensors")
@@ -187,3 +185,29 @@ def test_loader_rows_sha_must_match_summary(tmp_path, monkeypatch):
     (tmp_path / "summary.json").write_text(json.dumps({"sha256": "0" * 64}))
     with pytest.raises(SystemExit):
         _run(tmp_path, monkeypatch)
+
+
+ENTRY_BREAKS = {"mixed_producer": {2: {"producer": "dsv41-cuda"}}, "mixed_binding": {1: {"binding": "c" * 64}},
+                "state_sha_mismatch": {3: {"corrupt": True}}}
+
+
+@pytest.mark.parametrize("brk", sorted(ENTRY_BREAKS))
+def test_entry_receipts_refused(tmp_path, monkeypatch, brk):
+    """Round 0 reads ONE producer (dsv41-cpu) and one binding, and sha-checks every synced state file."""
+    _write_rows(tmp_path, entry_kw=ENTRY_BREAKS[brk])
+    with pytest.raises(ValueError):
+        _run(tmp_path, monkeypatch)
+
+
+def test_producer_required_for_runs(tmp_path, monkeypatch):
+    _write_rows(tmp_path)
+    mp = monkeypatch
+    mp.setattr(T, "Model", G.FakeModel)
+    mp.setattr(R0, "require_tier_a", lambda: {"fake": True})
+    mp.setattr(R0.benchlib, "environment", lambda tree: {})
+    mp.setattr(R0.sys, "argv", ["r0_train.py", "--pack", "x", "--entries", str(tmp_path / "entries"), "--data",
+                                str(tmp_path / "train.rows.jsonl"), "--val", str(tmp_path / "val.rows.jsonl"),
+                                "--base-identity", str(tmp_path / "bi.json"), "--out", str(tmp_path / "run"),
+                                "--sites", ",".join(G.SITES), "--rank", str(G.RANK)])
+    with pytest.raises(SystemExit):
+        R0.main()
