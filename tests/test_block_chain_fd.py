@@ -21,7 +21,7 @@ from exl3_mlx.block import Layer, LayerWeights
 PACK = Path(os.environ.get("KFORGE_PACK", os.path.expanduser(
     "~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw")))
 REFS = Path(os.environ.get("KFORGE_REFS", os.path.expanduser("~/kforge-parity/refs")))
-S, LAYER, DIRS, BAR = 640, 37, 3, 1e-3
+S, LAYER, DIRS, BAR, RANK = 640, 37, 2, 1e-3, 16
 
 
 def load_setup():
@@ -32,7 +32,6 @@ def load_setup():
     W = LayerWeights(str(PACK), LAYER, cfg, stq.quant_from_config(str(PACK / "config.json"), "trunk_quant"),
                      stq.quant_from_config(str(PACK / "config.json"), "expert_quant"))
     R = mx.load(str(REFS / "ref-default-C_S1024.safetensors"))
-    ad = mx.load(str(REFS / "adapter-default-init.safetensors"))
     f32 = lambda t: t.astype(mx.float32)
     h, pre = f32(R["L36.h_out"][0, :S]), f32(R["L36.pre_out"][0, :S])
     state = {"shared_kv": [f32(R["in.shared_kv"][0, :S])], "index_keys": [f32(R["in.index_keys"][0, :S])],
@@ -40,8 +39,18 @@ def load_setup():
     # lora_b x 10: the refs' init B ~ N(0, 0.02^2) makes every LoRA-A directional derivative tiny next to the fp32
     # forward's rounding noise (FD sweep 2026-10-31: wo_b.a FD still noise-bound at a 0.3 x rms step). Any B works for a
     # gradient check; a larger one lifts the A signal out of the noise.
-    lora = tuple(f32(ad[f"blocks.{LAYER}.attn.linears.{s_}.lora_{p_}"]) * (10.0 if p_ == "b" else 1.0)
-                 for s_ in ("wq_a", "wo_b") for p_ in ("a", "b"))
+    # every round-0 site (block.SITES), rank 16 (rank does not change the arithmetic being checked). A ~ U(+-1/sqrt(in))
+    # (spec init), B ~ N(0, 0.2^2): a nonzero B lifts every A gradient out of the fp32 forward noise (FD sweep).
+    g = np.random.default_rng(1031)
+    dims = {"wq_a": W.wq_a.m.shape, "wq_b": W.wq_b.m.shape, "wkv": W.wkv.m.shape, "wo_b": W.wo_b.m.shape,
+            "w1": W.w1.m.shape, "w3": W.w3.m.shape, "w2": W.w2.m.shape}
+    lora = {}
+    for k, (din, dout) in dims.items():
+        lora[k] = (mx.array(g.uniform(-1, 1, (din, RANK)).astype(np.float32) / np.sqrt(din)),
+                   mx.array(g.normal(0, 0.2, (RANK, dout)).astype(np.float32)))
+    din, dout = W.wo_a[0].m.shape
+    lora["wo_a"] = (mx.array(g.uniform(-1, 1, (8, din, RANK)).astype(np.float32) / np.sqrt(din)),
+                    mx.array(g.normal(0, 0.2, (8, RANK, dout)).astype(np.float32)))
     rng = np.random.default_rng(37)
     c_h = mx.array(rng.standard_normal(h.shape).astype(np.float32))
     c_p = mx.array(rng.standard_normal(pre.shape).astype(np.float32))
@@ -70,10 +79,22 @@ def _grads(W, h, pre, state, lora, c_h, c_p):
     layer = Layer(W, 2.0)
     outs, nxt, store = layer.forward([h], [pre], lora, state, select=False)
     dh, dpre, g = layer.backward([h], [pre], lora, state, store, [c_h], [c_p])
-    return store, [dh[0], dpre[0], *g]
+    return store, _gflat(dh[0], dpre[0], g)
 
 
-NAMES = ["h", "pre", "wq_a.a", "wq_a.b", "wo_b.a", "wo_b.b"]
+NAMES = ["h", "pre"] + [f"{k}.{p}" for k in block.SITES for p in ("a", "b")]
+
+
+def _prims(h, pre, lora):
+    return [h, pre] + [t for k in block.SITES for t in lora[k]]
+
+
+def _lora_of(prims):
+    return {k: (prims[2 + 2 * i], prims[3 + 2 * i]) for i, k in enumerate(block.SITES)}
+
+
+def _gflat(dh, dpre, grads):
+    return [dh, dpre] + [t for k in block.SITES for t in grads[k]]
 
 
 LADDER = (1e-3, 3e-3, 1e-2, 3e-2)  # per-element step x rms
@@ -91,7 +112,7 @@ def fd_table(setup):
     mp.setattr(W, "limit", 0.0)
     store, grads = _grads(W, h, pre, state, lora, c_h, c_p)
     taped = store["idx"]
-    prims = [h, pre, *lora]
+    prims = _prims(h, pre, lora)
     table = []
     for i, x in enumerate(prims):
         for _ in range(DIRS):
@@ -104,7 +125,7 @@ def fd_table(setup):
                 def at(sign):
                     p = list(prims)
                     p[i] = x + sign * eps * d
-                    return _loss(W, p[0], p[1], state, tuple(p[2:]), c_h, c_p, taped)
+                    return _loss(W, p[0], p[1], state, _lora_of(p), c_h, c_p, taped)
                 fds.append((at(+1) - at(-1)) / (2 * eps))
             table.append((i, d, fds))
     mp.undo()
@@ -145,7 +166,8 @@ DEFECTS = {
     "window_grad_zeroed": lambda mp: mp.setattr(block, "core_backward",
                                                 lambda *a, **k: (lambda r: (r[0], r[1] * 0))(block.sparse_core_backward(*a, **k))),
     "shared_dx_dropped": lambda mp: mp.setattr(block, "shared_expert",
-                                               lambda W, xf: mx.stop_gradient(block.swiglu_expert(xf, None, (W.w1, W.w3, W.w2), W.limit))),
+                                               lambda W, xf, lora=None, scale=0.0: mx.stop_gradient(
+                                                   block.swiglu_expert(xf, None, (W.w1, W.w3, W.w2), W.limit, lora, scale))),
     "attn_out_rope_frozen": lambda mp: mp.setattr(block, "rope", lambda x, c, start=0, compressed=True, inverse=False:
                                                   mx.stop_gradient(block.sparse_rope(x, c, start=start, compressed=compressed, inverse=inverse))
                                                   if inverse else block.sparse_rope(x, c, start=start, compressed=compressed)),
