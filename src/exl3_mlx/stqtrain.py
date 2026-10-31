@@ -230,7 +230,10 @@ class Model:
 
     def forward(self, row, lora, scale, *, keep=True):
         """Layers 36..39 on one row; returns (h39, pre39, saved per layer or None, state)."""
+        t0 = time.perf_counter()
         h, pre, state = load_entry(row["entry"], len(row["input_ids"]) - 1)
+        mx.eval(h, pre, *state["shared_kv"], *state["index_keys"], *state["candidates"])
+        block._tick("load_entry", t0)
         hs, pres, saved = [h], [pre], {}
         for L in self.layers:
             layer = Layer(self.weights[L], scale)
@@ -249,8 +252,11 @@ class Model:
 
     def row_grads(self, row, lora, scale, token_scale_fn):
         h39, pre39, saved, state = self.forward(row, lora, scale)
+        t0 = time.perf_counter()
         nll, nll_sum, dh, dpre, cot = row_head_tokens(h39, pre39, self.norm, self.cfg["rms_norm_eps"],
                                                       row["input_ids"], row["loss_start"], self.head, token_scale_fn)
+        mx.eval(dh, dpre)
+        block._tick("head_fwd_bwd", t0)
         d_out, d_pre, grads = [dh], [dpre], {}
         flips0 = block.STATS["route_flips_recompute"]
         for L in reversed(self.layers):

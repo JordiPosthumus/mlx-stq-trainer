@@ -292,7 +292,7 @@ def main():
         for s0 in range(0, len(groups), a.groups_per_step):
             chunk = groups[s0:s0 + a.groups_per_step]
             t_step = time.perf_counter()
-            st0 = dict(block.STATS)
+            st0, pr0 = dict(block.STATS), dict(block.PROF)
             acc, toks = None, 0
             terms = {"pos": 0.0, "neg": 0.0, "anchor": 0.0}
             sat = {"pos": [0, 0], "neg": [0, 0]}
@@ -359,7 +359,8 @@ def main():
                    "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
                    "t_expert_read_s": block.STATS["t_read"] - st0["t_read"],
                    "t_expert_decode_s": block.STATS["t_decode"] - st0["t_decode"],
-                   "expert_gb_read": (block.STATS["bytes_read"] - st0["bytes_read"]) / 1e9}
+                   "expert_gb_read": (block.STATS["bytes_read"] - st0["bytes_read"]) / 1e9,
+                   "prof_s": {k: round(v - pr0.get(k, 0.0), 2) for k, v in block.PROF.items()}}
             if a.objective == "gaw":
                 rec["sat_pos"] = sat["pos"][0] / max(sat["pos"][1], 1)  # positive tokens at ratio 2 (masked out)
                 rec["sat_neg"] = sat["neg"][0] / max(sat["neg"][1], 1)  # negative tokens at 0.8 (masked out)

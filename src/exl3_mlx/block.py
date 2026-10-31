@@ -33,6 +33,13 @@ from .sparse import core_backward, core_forward, indexer_query_weights, indexer_
 from .stq_linear import stq_base
 
 STATS = {"evals": 0, "t_decode": 0.0, "t_read": 0.0, "bytes_read": 0, "route_flips_recompute": 0}
+PROF = {}  # wall seconds per segment (each ends at an ev() sync); see _tick
+
+
+def _tick(key, t0):
+    t = time.perf_counter()
+    PROF[key] = PROF.get(key, 0.0) + (t - t0)
+    return t
 
 
 def ev(*xs):
@@ -242,22 +249,29 @@ class Layer:
         lora, _ = as_lora(lora)
         xfs, mids, idxs, wts = [], [], [], []
         for r in range(n):
+            t0 = time.perf_counter()
             q, window, attn_pre, post, comb, x, qr = A1(W, hs[r], pres[r], lora, self.scale)
             ev(q, window)
+            t0 = _tick("fwd_A1", t0)
             if W.index_source and select:
                 query, iw = indexer_query_weights(x, qr, W.iq_b, W.idx_w, W.config)
                 state["selected"][r] = indexer_select(query, iw, state["index_keys"][r], state["candidates"][r],
                                                       W.config, W.layer)
+            t0 = _tick("fwd_indexer", t0)
             core_out = self._attention_core(q, window, state, r)
+            t0 = _tick("fwd_core", t0)
             del q, window
             h_mid = A2(W, core_out, hs[r], post, comb, lora, self.scale)
             xf, ffn_pre, post2, comb2 = F1(W, h_mid, attn_pre)
             idx = W.gate.select(W.gate.scores(xf)) if taped_idx is None else taped_idx[r]
             w = gate_weights(W, xf, idx)
             ev(h_mid, xf, ffn_pre, post2, comb2, idx, w)
+            t0 = _tick("fwd_A2_F1_gate", t0)
             xfs.append(xf); mids.append((h_mid, post2, comb2, ffn_pre)); idxs.append(idx); wts.append(w)
         slots = [expert_slots(np.array(i), self.n_exp) for i in idxs]
+        t0 = time.perf_counter()
         routed = self._moe_forward(slots, xfs, wts)
+        t0 = _tick("fwd_moe_routed", t0)
         outs, moe_outs = [], []
         for r in range(n):
             h_mid, post2, comb2, _ = mids[r]
@@ -265,6 +279,7 @@ class Layer:
             outs.append(F2(moe_out, h_mid, post2, comb2))
             ev(outs[-1], moe_out)
             moe_outs.append(moe_out)
+            t0 = _tick("fwd_shared_F2", t0)
         return outs, [m[3] for m in mids], {"moe_out": moe_outs, "idx": idxs, "w": wts, "slots": slots}
 
     def _moe_forward(self, slots, xs, ws):
@@ -308,6 +323,7 @@ class Layer:
         p1, p2, p3 = flat(lora, A1_SITES), flat(lora, A2_SITES), flat(lora, SH_SITES)
         ffn, part = [], []
         for r in range(n):  # recompute the FFN side; q/window/core are recomputed per row later
+            t0 = time.perf_counter()
             q, window, attn_pre, post, comb, _, _ = A1(W, hs[r], pres[r], lora, sc)
             ev(q, window)
             core_out = self._attention_core(q, window, state, r)
@@ -322,8 +338,11 @@ class Layer:
             dmo, dhm_a, dp2, dc2 = self._chunked_vjp(lambda c0, a, b, c, d: F2(a, b, c, d),
                                                      [store["moe_out"][r], h_mid, post2, comb2], [d_out[r]])
             part.append((dmo, dhm_a, dp2, dc2))
+            t0 = _tick("bwd_recompute_ffn_side", t0)
         # MoE backward (spec _backward): dx_f32 = routed + shared + gate path, rounded once
+        t0 = time.perf_counter()
         dx_routed, dws = self._moe_backward(store["slots"], [f[2] for f in ffn], store["w"], [p[0] for p in part])
+        t0 = _tick("bwd_moe_routed", t0)
         g1 = [mx.zeros(a.shape, dtype=mx.float32) for a in p1]
         g2 = [mx.zeros(a.shape, dtype=mx.float32) for a in p2]
         g3 = [mx.zeros(a.shape, dtype=mx.float32) for a in p3]
@@ -343,6 +362,7 @@ class Layer:
                                                  [dxf, dpo, dp2, dc2])
             dhm = dhm_a + dhm_b  # bf16 + bf16 (torch autograd sums bf16 grads in bf16)
             ev(dhm, dattn_pre)
+            t0 = _tick("bwd_shared_gate_F1", t0)
             q, window, _, post, comb, _, _ = A1(W, hs[r], pres[r], lora, sc)  # recompute the attention side
             ev(q, window, post, comb)
             core_out = self._attention_core(q, window, state, r)
@@ -351,9 +371,11 @@ class Layer:
                                                    start=c0),
                 [core_out, hs[r], post, comb, *p2], [dhm], param_idx=tuple(range(4, 4 + n2)))
             dcore, dh_a, dpost, dcomb, d2 = outs[0], outs[1], outs[2], outs[3], outs[4:]
+            t0 = _tick("bwd_recompute_attn_A2vjp", t0)
             del core_out
             dq, dwin = core_backward(dcore, q, window, state["shared_kv"][r], state["selected"][r], W.sink,
                                      W.config["sliding_window"], self.qc, deterministic=self.deterministic)
+            t0 = _tick("bwd_core", t0)
             del q, window
             outs = self._chunked_vjp(
                 lambda c0, hh, pl, *ps: A1(W, hh, pl, {**lora, **unflat(ps, lora, A1_SITES)}, sc, start=c0)[:5],
@@ -365,6 +387,7 @@ class Layer:
             g2 = [a + b for a, b in zip(g2, d2)]
             g3 = [a + b for a, b in zip(g3, dsh)]
             ev(*g1, *g2, *g3, dh_in[-1], dpre_in[-1])
+            t0 = _tick("bwd_A1vjp", t0)
         grads = {**unflat(g1, lora, A1_SITES), **unflat(g2, lora, A2_SITES), **unflat(g3, lora, SH_SITES)}
         if legacy:
             return dh_in, dpre_in, [*grads["wq_a"], *grads["wo_b"]]
