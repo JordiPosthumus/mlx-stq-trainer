@@ -1,0 +1,284 @@
+"""Round-0 trainer (P2-min, per Jason 13:00): the layers 36-39 suffix on MLX prefix entries, the D19 step, the round-0
+GAW objective (PLAN_ROUND0 section 2, amendment 13:20) behind an objective flag, CPU Adam, checkpoints and the sushi wide1
+adapter export.
+
+Row pass (one row at a time, layer-major, the low-mem manual chain of block.Layer):
+  forward 36..39 -> collapse + exact bf16 head -> per-token NLL over ids[loss_start:] -> token cotangents -> backward.
+Objectives (the per-token cotangent of NLL_t; no gradient flows through it):
+  sft  (spec sft_step): d mean NLL = fp32(1/n) per token; the row grads are then multiplied by sft_weight.
+  gaw  (round 0): L = -(1/C) sum_r w_r sum_t m_rt logpi_t, C = 2048 (a constant, not the row length).
+       Delta_t = logpi_t - logpi_ref_t (logpi_ref cached once per row at lora_scale 0, never recomputed);
+       positives (w > 0): m = 1[Delta < log 2]; negatives (w < 0): m = 1[Delta > log 0.8]. dL/dNLL_t = w_r m_t / C.
+Step (D19, API.md v0.1): rows in data order, left fold acc += g_r (fp32), g = acc / pairs_per_step, global L2 norm in
+  fp32-per-tensor / float64-across (sorted key order), clip 1.0, MLXAdam(bias_correction=True) with the bias factors in
+  fp32, on the CPU (numpy). Finite checks before the update and after it.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+
+from . import block, stq
+from .block import Layer, LayerWeights
+from .suffix import head_dense, row_head_tokens
+
+LAYERS = (36, 37, 38, 39)
+C_GAW = 2048.0
+LOG2, LOG08 = math.log(2.0), math.log(0.8)
+TARGET_OF = {"wq_a": "wq_a", "wq_b": "wq_b", "wkv": "wkv", "wo_a": "wo_a", "wo_b": "wo_b",
+             "w1": "shexp_w1", "w2": "shexp_w2", "w3": "shexp_w3"}
+SITE_OF = {v: k for k, v in TARGET_OF.items()}
+FORMAT, FORMAT_WIDE = "exl3-mlx-deepseek-short-text-v1", "exl3-mlx-deepseek-short-text-v1-wide1"
+ENGINE_SEMANTICS = "deepseek-v41-sparse-prefill-v4-grouped-vjp-nested-attention"
+KNOWN_TARGETS = ("wq_a", "wq_b", "wkv", "wo_a", "wo_b", "shexp_w1", "shexp_w2", "shexp_w3")
+
+
+# ---------------------------------------------------------------------------------------------------------------- keys
+def adapter_key(layer, site, part, group=None):
+    if site in ("wq_a", "wq_b", "wkv", "wo_b"):
+        return f"blocks.{layer}.attn.linears.{site}.lora_{part}"
+    if site == "wo_a":
+        return f"blocks.{layer}.attn.linears.wo_a.g{group}.lora_{part}"
+    return f"blocks.{layer}.ffn.shared_experts.{site}.lora_{part}"
+
+
+def lora_to_tensors(lora):
+    """{layer: {site: (a, b)}} -> {sushi/spec key: fp32 numpy} (wo_a split into its 8 groups)."""
+    out = {}
+    for L, d in lora.items():
+        for s, (a, b) in d.items():
+            a, b = np.array(a, np.float32), np.array(b, np.float32)
+            if s == "wo_a":
+                for g in range(a.shape[0]):
+                    out[adapter_key(L, s, "a", g)], out[adapter_key(L, s, "b", g)] = a[g], b[g]
+            else:
+                out[adapter_key(L, s, "a")], out[adapter_key(L, s, "b")] = a, b
+    return out
+
+
+def tensors_to_lora(tensors, layers, sites):
+    lora = {}
+    for L in layers:
+        d = {}
+        for s in sites:
+            if s == "wo_a":
+                d[s] = (mx.array(np.stack([tensors[adapter_key(L, s, "a", g)] for g in range(8)])),
+                        mx.array(np.stack([tensors[adapter_key(L, s, "b", g)] for g in range(8)])))
+            else:
+                d[s] = (mx.array(tensors[adapter_key(L, s, "a")]), mx.array(tensors[adapter_key(L, s, "b")]))
+        lora[L] = d
+    return lora
+
+
+def init_lora(weights, layers, sites, rank, seed):
+    """Spec init contract: A ~ U(-1/sqrt(in), 1/sqrt(in)), B = 0 (step 0 == the base model). numpy PCG64(seed), drawn in
+    (layer, site, group) order. Ship the result as a content-addressed file (save_tensors) - never redraw it."""
+    g = np.random.default_rng(seed)
+    lora = {}
+    for L in layers:
+        W, d = weights[L], {}
+        for s in block.SITES:
+            if s not in sites:
+                continue
+            if s == "wo_a":
+                din, dout = W.wo_a[0].m.shape
+                a = np.stack([g.uniform(-1, 1, (din, rank)).astype(np.float32) / np.float32(math.sqrt(din))
+                              for _ in range(8)])
+                d[s] = (mx.array(a), mx.zeros((8, rank, dout), dtype=mx.float32))
+            else:
+                din, dout = getattr(W, s).m.shape
+                a = g.uniform(-1, 1, (din, rank)).astype(np.float32) / np.float32(math.sqrt(din))
+                d[s] = (mx.array(a), mx.zeros((rank, dout), dtype=mx.float32))
+        lora[L] = d
+    return lora
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for blk in iter(lambda: f.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def save_tensors(tensors, path):
+    mx.save_safetensors(str(path), {k: mx.array(tensors[k]) for k in sorted(tensors)})
+    return file_sha256(path)
+
+
+def load_tensors(path):
+    return {k: np.array(v, np.float32) for k, v in mx.load(str(path)).items()}
+
+
+# ---------------------------------------------------------------------------------------------------------------- export
+def export_adapter(lora, directory, *, rank, alpha, base_identity, training=None, activation_mode="checkpoint"):
+    """dsv41.adapter.save_adapter (spec) in numpy: adapter.safetensors (F32, sorted keys) + adapter_config.json; wide1
+    format whenever the target set is not exactly {wq_a, wo_b}."""
+    directory = Path(directory)
+    layers = sorted(lora)
+    sites = sorted({s for d in lora.values() for s in d})
+    targets = tuple(t for t in KNOWN_TARGETS if t in {TARGET_OF[s] for s in sites})
+    if not {"wq_a", "wo_b"} <= set(targets):
+        raise ValueError("wide1 adapters always hold wq_a and wo_b")
+    default = set(targets) == {"wq_a", "wo_b"}
+    tensors = lora_to_tensors(lora)
+    for k, t in tensors.items():
+        if t.dtype != np.float32 or not np.isfinite(t).all():
+            raise ValueError(f"{k}: adapter tensors must be finite float32")
+        r = t.shape[1] if k.endswith("lora_a") else t.shape[0]
+        if r != rank:
+            raise ValueError(f"{k}: rank {r} != {rank}")
+    directory.mkdir(parents=True, exist_ok=False)
+    path = directory / "adapter.safetensors"
+    sha = save_tensors(tensors, path)
+    config = {"format": FORMAT if default else FORMAT_WIDE, "adapter_sha256": sha, "rank": int(rank),
+              "alpha": float(alpha), "adapter_layers": layers, "expert_adapter_layers": [],
+              "activation_mode": activation_mode, "base_identity": base_identity, "max_seq_length": 32768,
+              "engine_semantics": ENGINE_SEMANTICS,
+              "activation_quantization": "fp8/fp4 activation roundtrips with identity STE",
+              "training": training or {}}
+    if not default:
+        config["targets"] = sorted(targets)
+        if "wo_a" in targets:
+            config["wo_a_groups"] = 8
+    (directory / "adapter_config.json").write_text(json.dumps(config, indent=2) + "\n")
+    back = load_tensors(path)
+    if set(back) != set(tensors) or any(not np.array_equal(back[k], tensors[k]) for k in tensors):
+        raise AssertionError("adapter serialization mismatch")
+    return config
+
+
+# ---------------------------------------------------------------------------------------------------------------- data
+def tokens_hex(ids):
+    return np.asarray(ids, dtype="<i8").tobytes().hex()
+
+
+def index_entries(*roots):
+    """tokens_hex of the entry key (= input_ids[:-1]) -> entry dir."""
+    idx = {}
+    for root in roots:
+        for d in sorted(Path(root).iterdir()):
+            f = d / "entry.json"
+            if f.exists():
+                idx[json.loads(f.read_text())["key"]["tokens_hex"]] = d
+    return idx
+
+
+def load_entry(d, length=None):
+    """state.safetensors -> (h [S,4,D] bf16, pre [S,4] fp32, state dict) for the first `length` positions (a causal
+    prefix of an entry is the entry of that prefix)."""
+    st = mx.load(str(Path(d) / "state.safetensors"))
+    n = st["h"].shape[1] if length is None else length
+    if n > st["h"].shape[1]:
+        raise ValueError(f"{d}: entry has {st['h'].shape[1]} positions, need {n}")
+    state = {"shared_kv": [st["kv0"][0, :n]], "index_keys": [st["kv1"][0, :n]], "candidates": [st["kv3"][0, :n]],
+             "selected": [mx.zeros((n, 0), dtype=mx.int32)]}
+    return st["h"][0, :n], st["pre"][0, :n].astype(mx.float32), state
+
+
+# ---------------------------------------------------------------------------------------------------------------- model
+class Model:
+    def __init__(self, pack, layers=LAYERS):
+        pack = Path(pack)
+        self.cfg = json.loads((pack / "config.json").read_text())["text_config"]
+        trunk = stq.quant_from_config(str(pack / "config.json"), "trunk_quant")
+        expert = stq.quant_from_config(str(pack / "config.json"), "expert_quant")
+        self.layers = tuple(layers)
+        self.weights = {L: LayerWeights(str(pack), L, self.cfg, trunk, expert) for L in self.layers}
+        self.head = head_dense(str(pack / "model-globals.safetensors"), trunk)
+        self.norm = stq.read_tensor(str(pack / "model-globals.safetensors"), "norm.weight")
+        mx.eval(self.head, self.norm)
+
+    def forward(self, row, lora, scale, *, keep=True):
+        """Layers 36..39 on one row; returns (h39, pre39, saved per layer or None, state)."""
+        h, pre, state = load_entry(row["entry"], len(row["input_ids"]) - 1)
+        hs, pres, saved = [h], [pre], {}
+        for L in self.layers:
+            layer = Layer(self.weights[L], scale)
+            outs, nxt, store = layer.forward(hs, pres, lora[L], state)
+            if keep:
+                saved[L] = (hs, pres, store, layer)
+            hs, pres = outs, nxt
+        return hs[0], pres[0], saved, state
+
+    def logprob(self, row, lora, scale):
+        """Per-token log-prob over the supervised span (fp32 numpy), forward only."""
+        h39, pre39, _, _ = self.forward(row, lora, scale, keep=False)
+        nll, _, _, _, _ = row_head_tokens(h39, pre39, self.norm, self.cfg["rms_norm_eps"], row["input_ids"],
+                                          row["loss_start"], self.head, lambda x: np.zeros_like(x))
+        return -nll
+
+    def row_grads(self, row, lora, scale, token_scale_fn):
+        h39, pre39, saved, state = self.forward(row, lora, scale)
+        nll, nll_sum, dh, dpre, cot = row_head_tokens(h39, pre39, self.norm, self.cfg["rms_norm_eps"],
+                                                      row["input_ids"], row["loss_start"], self.head, token_scale_fn)
+        d_out, d_pre, grads = [dh], [dpre], {}
+        flips0 = block.STATS["route_flips_recompute"]
+        for L in reversed(self.layers):
+            hs, pres, store, layer = saved[L]
+            d_out, d_pre, g = layer.backward(hs, pres, lora[L], state, store, d_out, d_pre)
+            grads[L] = g
+        return grads, {"logp": -nll, "nll_sum": nll_sum, "cot": cot,
+                       "route_flips_recompute": block.STATS["route_flips_recompute"] - flips0}
+
+
+# ---------------------------------------------------------------------------------------------------------------- objective
+def gaw_token_scale(w, logp_ref):
+    """Round-0 GAW: d L / d NLL_t = w * m_t / C, m from Delta_t = logpi_t - logpi_ref_t (no gradient)."""
+    ref = np.asarray(logp_ref, np.float32)
+
+    def fn(nll):
+        delta = (-nll).astype(np.float64) - ref.astype(np.float64)
+        m = (delta < LOG2) if w > 0 else (delta > LOG08)
+        return (np.float32(w) * m.astype(np.float32) / np.float32(C_GAW)).astype(np.float32)
+    return fn
+
+
+def sft_token_scale(n):
+    return lambda nll: np.full(nll.shape, np.float32(1.0 / n), np.float32)
+
+
+# ---------------------------------------------------------------------------------------------------------------- optimizer
+def tree_keys(lora):
+    return sorted(lora_to_tensors(lora))
+
+
+def grads_to_np(grads):
+    return lora_to_tensors(grads)
+
+
+def clip_and_adam(params, grads_sum, n_div, opt, *, lr, clip=1.0, b1=0.9, b2=0.999, eps=1e-8):
+    """CPU (numpy) D19 step on {key: fp32}: g = acc / n_div; spec clip_grad_norm; spec MLXAdam(bias_correction=True)
+    with fp32 bias factors. Returns (params, opt, stats). Raises on non-finite (no update)."""
+    keys = sorted(params)
+    g = {k: (grads_sum[k] / np.float32(n_div)).astype(np.float32) for k in keys}
+    if not all(np.isfinite(g[k]).all() for k in keys):
+        raise FloatingPointError("non-finite gradient; optimizer not updated")
+    total = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in keys))
+    scale = min(clip / (total + 1e-6), 1.0)
+    if scale < 1.0:
+        g = {k: (g[k] * np.float32(scale)).astype(np.float32) for k in keys}
+    t = opt["t"] + 1
+    c1 = np.float32(lr) / (np.float32(1) - np.float32(b1) ** np.float32(t))
+    c2 = np.float32(1) / np.sqrt(np.float32(1) - np.float32(b2) ** np.float32(t))
+    new = {}
+    for k in keys:
+        m = opt["m"][k] * np.float32(b1) + np.float32(1 - b1) * g[k]
+        v = opt["v"][k] * np.float32(b2) + np.float32(1 - b2) * (g[k] * g[k])
+        opt["m"][k], opt["v"][k] = m.astype(np.float32), v.astype(np.float32)
+        new[k] = (params[k] - (c1 * m) / (np.sqrt(v) * c2 + np.float32(eps))).astype(np.float32)
+        if not np.isfinite(new[k]).all():
+            raise FloatingPointError(f"non-finite updated adapter {k}")
+    opt["t"] = t
+    return new, opt, {"grad_norm": total, "clip_scale": scale}
+
+
+def new_opt(params):
+    return {"t": 0, "m": {k: np.zeros_like(v) for k, v in params.items()},
+            "v": {k: np.zeros_like(v) for k, v in params.items()}}

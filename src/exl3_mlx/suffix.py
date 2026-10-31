@@ -65,16 +65,33 @@ def chunked_nll(hidden, head, targets, *, chunk: int = 32) -> float:
     return total
 
 
-def chunked_nll_backward(hidden, head, targets, scale, *, chunk: int = 32):
-    """d(scale * nll_sum)/d hidden in hidden.dtype (recomputes each chunk's logits)."""
+def chunked_nll_tokens(hidden, head, targets, *, chunk: int = 32):
+    """Per-token NLL (fp32 [n]) and their sum (float64 of fp32 chunk sums, as chunked_nll)."""
     t_all = mx.array(np.asarray(targets, np.int32))
-    s = mx.array(scale, dtype=mx.float32)
+    parts, total = [], 0.0
+    for r0 in range(0, hidden.shape[0], chunk):
+        logits = _chunk_logits(hidden[r0:r0 + chunk], head)
+        t = t_all[r0:r0 + chunk]
+        nll = mx.logsumexp(logits, axis=-1) - mx.take_along_axis(logits, t[:, None], axis=-1)[:, 0]
+        mx.eval(nll)
+        parts.append(nll)
+        total += float(nll.sum().item())
+    return mx.concatenate(parts), total
+
+
+def chunked_nll_backward(hidden, head, targets, scale, *, chunk: int = 32):
+    """d(sum_t scale_t * nll_t)/d hidden in hidden.dtype (recomputes each chunk's logits). scale: a scalar (the spec's
+    d(mean)/d(sum) = fp32(1/n)) or a per-token fp32 vector [n] (token-weighted objectives, e.g. round-0 GAW)."""
+    t_all = mx.array(np.asarray(targets, np.int32))
+    vec = np.ndim(scale) > 0
+    s_all = mx.array(np.asarray(scale, np.float32)) if vec else mx.array(scale, dtype=mx.float32)
     parts = []
     for r0 in range(0, hidden.shape[0], chunk):
         logits = _chunk_logits(hidden[r0:r0 + chunk], head)
         t = t_all[r0:r0 + chunk]
         p = mx.softmax(logits, axis=-1, precise=True)
         p = p - (mx.arange(logits.shape[-1])[None, :] == t[:, None]).astype(mx.float32)
+        s = s_all[r0:r0 + chunk, None] if vec else s_all
         dlogits = (p * s).astype(hidden.dtype)
         parts.append((dlogits @ head).astype(hidden.dtype))
         mx.eval(parts[-1])
@@ -99,3 +116,25 @@ def row_head(h, pre, norm_weight, eps, input_ids, loss_start, head, *, chunk: in
     dhidden = mx.concatenate([mx.zeros((loss_start - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
     _, (dh, dpre) = mx.vjp(lambda a, b: final_collapse(a, b, norm_weight, eps), [h, pre], [dhidden])
     return nll, n, dh, dpre
+
+
+def row_head_tokens(h, pre, norm_weight, eps, input_ids, loss_start, head, token_scale_fn, *, chunk: int = 32):
+    """Token-weighted head pass: forward the per-token NLL over the supervised span, ask token_scale_fn(nll fp32 numpy
+    [n]) for the per-token cotangent of each NLL_t (fp32 [n], no gradient through it), then backward. Returns
+    (nll per token numpy fp32, nll_sum float64, d h, d pre, scale)."""
+    ids = [int(t) for t in input_ids]
+    s_len = len(ids) - 1
+    if not 1 <= loss_start <= s_len or h.shape[0] != s_len:
+        raise ValueError("invalid supervised span or stream length")
+    targets = ids[loss_start:]
+    hidden = final_collapse(h, pre, norm_weight, eps)
+    rows = hidden[loss_start - 1:s_len]
+    nll, total = chunked_nll_tokens(rows, head, targets, chunk=chunk)
+    nll_np = np.array(nll, np.float32)
+    scale = np.asarray(token_scale_fn(nll_np), np.float32)
+    if scale.shape != nll_np.shape:
+        raise ValueError("token scale must be one fp32 value per supervised token")
+    drows = chunked_nll_backward(rows, head, targets, scale, chunk=chunk)
+    dhidden = mx.concatenate([mx.zeros((loss_start - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
+    _, (dh, dpre) = mx.vjp(lambda a, b: final_collapse(a, b, norm_weight, eps), [h, pre], [dhidden])
+    return nll_np, total, dh, dpre, scale

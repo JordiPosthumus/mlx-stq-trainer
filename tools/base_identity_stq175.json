@@ -1,0 +1,14 @@
+{
+ "pack": "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw (3090 copy, release identity files)",
+ "source": "/Users/jasontitus/experiments/dpo10-mirror/rft1/rft1-s081/step-000081/adapter_config.json",
+ "source_sha256": "c69a27098b138bd3af2a3718ce81ae5a71529e73a6ddbb640148fdbf6af22fe7",
+ "note": "copied from a real 3090-trained adapter sushi accepted; the Studio's serving pack lacks engram/engram-manifest.json, so dsv41.adapter.checkpoint_identity cannot be recomputed here",
+ "base_identity": {
+  "config.json": "b70281033ce020330195a8fa93955e53a1e3fd55ed04a43efa96be56f1f3a60e",
+  "model.safetensors.index.json": "4f0fd1546d3592d44ba90898dc013776af20dabe38279e3d83bce3f10a85ea0b",
+  "tokenizer.json": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+  "tokenizer_config.json": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547",
+  "engram/engram-manifest.json": "1359813b462e217438dd11e848a3b42fb06571dede21356e2be5d6a2f9c362e7",
+  "engram-token-map.u32.json": "e676024db23d98e96854e07e788c387fdecc1c70d14be6af0cee0ee489ef50af"
+ }
+}
