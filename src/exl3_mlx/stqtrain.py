@@ -174,33 +174,61 @@ def index_entries(*roots):
     return idx
 
 
-def verify_entries(dirs, producer, boundary=36, check_sha=True):
-    """Receipt checks for the entries one run uses: format, boundary, ONE producer (== `producer`; a mix of producers
-    is refused), ONE binding_sha256, key length == state length, and (check_sha) sha256 of state.safetensors == the
-    receipt's sha256 (entries synced between hosts). The binding's model block is not read (dsv41-cpu bindings omit the
-    engram .bin sizes). Returns {producer, binding_sha256, entries, bytes}."""
+def entry_receipt(d, boundary=36, check_sha=True):
+    """One entry's receipt, checked: format, boundary, key length == state length, and (check_sha) the sha256 of
+    state.safetensors against the receipt. Returns {producer, binding_sha256, host_id, bytes}. The binding's model block
+    is not read (dsv41-cpu bindings omit the engram .bin sizes)."""
+    d = Path(d)
+    e = json.loads((d / "entry.json").read_text())
+    if e.get("format") != ENTRY_FORMAT or int(e.get("boundary", -1)) != boundary:
+        raise ValueError(f"{d}: format {e.get('format')} / boundary {e.get('boundary')} != {ENTRY_FORMAT} / {boundary}")
+    if e.get("producer") not in PRODUCERS:
+        raise ValueError(f"{d}: unknown producer {e.get('producer')!r}")
+    n = e["key"]["shape"][1]
+    if e.get("tensors", {}).get("h", {}).get("shape", [0, n])[1] != n:
+        raise ValueError(f"{d}: key length {n} != state length")
+    if check_sha:
+        got = file_sha256(d / "state.safetensors")
+        if got != e.get("sha256"):
+            raise ValueError(f"{d}: state.safetensors sha256 {got} != receipt {e.get('sha256')}")
+    return {"producer": e.get("producer"), "binding_sha256": e.get("binding_sha256"), "host_id": e.get("host_id"),
+            "bytes": int(e.get("file_bytes", 0))}
+
+
+def verify_entries(dirs, producer, boundary=36, check_sha=True, binding=None):
+    """A MEASUREMENT set (val / probe / gate rows): every entry from ONE producer and ONE binding (== `binding` when
+    given); mixing is refused (coordinator 2026-10-31: the CPU spec is not byte-identical across chip generations)."""
     if producer not in PRODUCERS:
         raise ValueError(f"unknown producer {producer!r}; known {PRODUCERS}")
-    seen_prod, seen_bind, total = set(), set(), 0
-    for d in sorted(set(Path(x) for x in dirs)):
-        e = json.loads((d / "entry.json").read_text())
-        if e.get("format") != ENTRY_FORMAT or int(e.get("boundary", -1)) != boundary:
-            raise ValueError(f"{d}: format {e.get('format')} / boundary {e.get('boundary')} != {ENTRY_FORMAT} / {boundary}")
-        seen_prod.add(e.get("producer"))
-        seen_bind.add(e.get("binding_sha256"))
-        n = e["key"]["shape"][1]
-        if e.get("tensors", {}).get("h", {}).get("shape", [0, n])[1] != n:
-            raise ValueError(f"{d}: key length {n} != state length")
-        if check_sha:
-            got = file_sha256(d / "state.safetensors")
-            if got != e.get("sha256"):
-                raise ValueError(f"{d}: state.safetensors sha256 {got} != receipt {e.get('sha256')}")
-        total += int(e.get("file_bytes", 0))
-    if seen_prod != {producer}:
-        raise ValueError(f"entries come from producers {sorted(map(str, seen_prod))}; this run accepts only {producer!r}")
-    if len(seen_bind) != 1:
-        raise ValueError(f"entries carry {len(seen_bind)} different binding_sha256 values; one binding per run")
-    return {"producer": producer, "binding_sha256": seen_bind.pop(), "entries": len(set(dirs)), "bytes": total}
+    recs = {str(d): entry_receipt(d, boundary, check_sha) for d in sorted(set(map(str, dirs)))}
+    prods = {r["producer"] for r in recs.values()}
+    binds = {r["binding_sha256"] for r in recs.values()}
+    if prods != {producer}:
+        raise ValueError(f"measurement entries come from producers {sorted(map(str, prods))}; only {producer!r} allowed")
+    if len(binds) != 1 or (binding is not None and binds != {binding}):
+        raise ValueError(f"measurement entries carry bindings {sorted(map(str, binds))}; one binding"
+                         f"{' == ' + binding if binding else ''} required")
+    return {"producer": producer, "binding_sha256": binds.pop(), "entries": len(recs),
+            "bytes": sum(r["bytes"] for r in recs.values()), "per_entry": recs}
+
+
+def verify_training_entries(dirs, allowed, boundary=36, check_sha=True):
+    """TRAINING rows: each entry's (producer, binding_sha256) must be in the recorded `allowed` list
+    ([{"producer", "binding_sha256", ...}, ...]); several producers/hosts are allowed (grouping exception O12).
+    Returns {per_entry, mix (binding -> count)}."""
+    ok = {(a["producer"], a["binding_sha256"]) for a in allowed}
+    if not ok:
+        raise ValueError("empty training binding list")
+    recs, mix = {}, {}
+    for d in sorted(set(map(str, dirs))):
+        r = entry_receipt(d, boundary, check_sha)
+        if (r["producer"], r["binding_sha256"]) not in ok:
+            raise ValueError(f"{d}: training entry binding ({r['producer']}, {r['binding_sha256']}) is not in the "
+                             f"recorded list")
+        recs[d] = r
+        k = f"{r['producer']}@{(r['binding_sha256'] or '')[:12]}"
+        mix[k] = mix.get(k, 0) + 1
+    return {"per_entry": recs, "mix": mix, "allowed": sorted(f"{p}@{b[:12]}" for p, b in ok)}
 
 
 def load_entry(d, length=None):

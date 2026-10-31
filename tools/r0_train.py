@@ -288,7 +288,12 @@ def main():
     ap.add_argument("--row-cap", type=int, default=6144)
     ap.add_argument("--smoke-cache", type=int, default=0)
     ap.add_argument("--attempt", default=os.environ.get("KFORGE_ATTEMPT", "0"))
-    ap.add_argument("--producer", default=None, help="the ONE prefix producer this run accepts (round 0: dsv41-cpu)")
+    ap.add_argument("--producer", default=None,
+                    help="the ONE producer of the measurement (val) entries (round 0: dsv41-cpu); one binding")
+    ap.add_argument("--val-binding", default=None, help="pin the val entries' binding_sha256")
+    ap.add_argument("--train-bindings", default=None,
+                    help="JSON list of {producer, binding_sha256, ...} allowed for TRAINING rows (several hosts); "
+                         "default: training rows must match the val producer and binding")
     ap.add_argument("--no-entry-sha", action="store_true", help="skip the state.safetensors sha check (not for runs)")
     a = ap.parse_args()
     if a.round0:
@@ -334,13 +339,22 @@ def main():
                 raise SystemExit(f"--round0: {len(nospan)} training rows lack a code_span (delivery needs the same span "
                                  f"for positives and negatives; first {nospan[:8]})")
     rows = [r for g in groups for r in g]
-    used = sorted({str(r["entry"]) for g in groups + val_groups for r in g})
+    train_used = sorted({str(r["entry"]) for g in groups for r in g})
+    val_used = sorted({str(r["entry"]) for g in val_groups for r in g})
     if a.producer is None and not a.smoke_cache:
         raise SystemExit("--producer is required for a training run (round 0: dsv41-cpu)")
+    bind_of = {}
     if a.producer is not None:
-        receipt = T.verify_entries(used, a.producer, check_sha=not a.no_entry_sha)
+        vrec = T.verify_entries(val_used, a.producer, check_sha=not a.no_entry_sha, binding=a.val_binding)
+        allowed = (json.loads(Path(a.train_bindings).read_text()) if a.train_bindings
+                   else [{"producer": a.producer, "binding_sha256": vrec["binding_sha256"]}])
+        trec = T.verify_training_entries(train_used, allowed, check_sha=not a.no_entry_sha)
+        receipt = {"val": {k: v for k, v in vrec.items() if k != "per_entry"},
+                   "train": {"mix": trec["mix"], "allowed": trec["allowed"]}}
+        bind_of = {d: f"{r['producer']}@{(r['binding_sha256'] or '')[:12]}" for d, r in trec["per_entry"].items()}
     else:  # smoke on cached entries: report the producer(s), no single-producer requirement
-        receipt = {"producers": sorted({json.loads((Path(u) / "entry.json").read_text()).get("producer") for u in used})}
+        receipt = {"producers": sorted({json.loads((Path(u) / "entry.json").read_text()).get("producer")
+                                        for u in train_used + val_used})}
     if a.init and Path(a.init).exists():
         lora = T.tensors_to_lora(T.load_tensors(a.init), model.layers, sites)
         init_sha = T.file_sha256(a.init)
@@ -377,6 +391,7 @@ def main():
             sat = {"pos": [0, 0], "neg": [0, 0]}
             hinge_off = anchor_on = 0
             per_class = {}  # neg_class -> [rows hinged off, rows, masked tokens, span tokens]
+            mix = {}
             pos_dbar = []
             for r in [x for g in chunk for x in g]:
                 n = len(r["input_ids"]) - r["loss_start"]
@@ -393,6 +408,8 @@ def main():
                                         anchor_w=a.pos_anchor_weight)
                 else:
                     fn = T.gaw_token_scale(r["weight"], ref[row_id(r)])  # section 2 exactly (defaults)
+                bk = bind_of.get(str(r["entry"]), "unverified")
+                mix[bk] = mix.get(bk, 0) + 1
                 grads, info = model.row_grads(r, lora, scale, fn)
                 if info["route_flips_recompute"]:
                     stop = f"router/replay mismatch on recompute (row {r['i']}: {info['route_flips_recompute']} flips)"
@@ -448,6 +465,7 @@ def main():
                    **{f"term_{k}": v / len(chunk) for k, v in terms.items()}, "grad_norm": st["grad_norm"],
                    "clip_scale": st["clip_scale"], "tokens": toks, "route_flips_recompute": 0,
                    "train_pos_dbar_preupdate": float(np.mean(pos_dbar)) if pos_dbar else None,
+                   "producer_mix": mix,
                    "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
                    "t_expert_read_s": block.STATS["t_read"] - st0["t_read"],
                    "t_expert_decode_s": block.STATS["t_decode"] - st0["t_decode"],
