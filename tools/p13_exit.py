@@ -20,6 +20,8 @@ import numpy as np
 
 TREE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TREE / "src"))
+sys.path.insert(0, str(TREE / "bench"))
+import benchlib  # noqa: E402
 from exl3_mlx import stq  # noqa: E402
 from exl3_mlx.act_quant import quantize_activation  # noqa: E402
 from exl3_mlx.block import A1, A2, F1, F2, Layer, LayerWeights, expert_slots, lora_apply, shared_expert  # noqa: E402
@@ -110,6 +112,10 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", default="A_S256,B_S512,C_S1024")
     ap.add_argument("--config", default="default")
+    ap.add_argument("--forced", action="store_true",
+                    help="teacher forcing: every layer (and the head) starts from the REFERENCE's own input h/pre, so "
+                         "rounding differences do not compound across layers (the synthetic states are chaotic); "
+                         "the manual backward then runs on those activations. lora_scale0 stays chained.")
     ap.add_argument("--device", choices=("gpu", "cpu"), default="gpu",
                     help="cpu: MLX's CPU stream (Accelerate, the refs' BLAS summation order) - isolates order noise")
     a = ap.parse_args()
@@ -130,7 +136,7 @@ def main():
     print(f"weights resident in {time.perf_counter() - t0:.1f}s; peak {mx.get_peak_memory() / 1e9:.1f} GB", flush=True)
     adapter = mx.load(str(refs / f"adapter-{a.config}-init.safetensors"))
     scale = 2.0  # alpha 32 / rank 16 (README)
-    summary = {"tier": tier, "device": a.device, "rows": {}}
+    summary = {"env": benchlib.environment(TREE), "tier": tier, "device": a.device, "forced": a.forced, "rows": {}}
     for row in a.rows.split(","):
         name = f"ref-{a.config}-{row}"
         fmeta = manifest["files"][f"{name}.safetensors"] if "files" in manifest else manifest[f"{name}.safetensors"]
@@ -147,6 +153,9 @@ def main():
                      "candidates": [ref["in.candidates"][0]], "selected": [ref["in.selected"][0]]}
             hs, pres, saved = [ref["in.h"][0]], [ref["in.pre"][0]], {}
             for L in LAYERS:
+                if a.forced and tag == "on":
+                    hs = [ref["in.h"][0] if L == LAYERS[0] else ref[f"L{L - 1}.h_out"][0]]
+                    pres = [ref["in.pre"][0] if L == LAYERS[0] else ref[f"L{L - 1}.pre_out"][0]]
                 layer = Layer(weights[L], lscale)
                 lora = lora_for(adapter, L)
                 if tag == "on":
@@ -160,6 +169,8 @@ def main():
                     if L == 36:
                         cand["L36.selected"] = state["selected"][0][None]
                 hs, pres = outs, nxt
+            if a.forced and tag == "on":
+                hs, pres = [ref[f"L{LAYERS[-1]}.h_out"][0]], [ref[f"L{LAYERS[-1]}.pre_out"][0]]
             hidden = final_collapse(hs[0], pres[0], norm_w, cfg["rms_norm_eps"])
             fin, total = supervised_nll(hidden, head, ids, ls, want_logits=(tag == "on" and row.startswith("A_")))
             if tag == "ref":

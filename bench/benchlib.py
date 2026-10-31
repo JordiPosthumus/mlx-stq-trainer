@@ -70,6 +70,8 @@ def environment(tree: Path) -> dict:
         "device": {k: info.get(k) for k in ("device_name", "architecture", "max_recommended_working_set_size",
                                              "memory_size")},
         "mlx": mx.__version__, "python": platform.python_version(),
+        "os_build": _sh(["sw_vers", "-buildVersion"]), "os_version": _sh(["sw_vers", "-productVersion"]),
+        "MLX_METAL_GPU_ARCH": os.environ.get("MLX_METAL_GPU_ARCH"), "load1": load1(),
         "thermal": _sh(["pmset", "-g", "therm"]), "power": _sh(["pmset", "-g", "batt"]).splitlines()[:1],
         "started": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
     }

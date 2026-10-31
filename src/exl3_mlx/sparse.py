@@ -66,14 +66,54 @@ def core_forward(q, window, compressed, selected, sink, window_size, query_chunk
 
 
 def _scatter_add(acc, idx, values):
-    """acc [L, D] fp32 += values [Q, K, D] at idx [Q, K]; negative idx contribute nothing."""
+    """acc [L, D] fp32 += values [Q, K, D] at idx [Q, K]; negative idx contribute nothing. Colliding indices make the
+    GPU's float atomics order-dependent (run-to-run nondeterministic): kept only as the reference for the tests."""
     v = mx.where((idx >= 0)[..., None], values, 0.0)
     return acc.at[mx.maximum(idx, 0).reshape(-1)].add(v.reshape(-1, v.shape[-1]))
 
 
-def core_backward(cot, q, window, compressed, selected, sink, window_size, query_chunk=16, need_window=True):
-    """Manual VJP (the spec's sparse_attention_backward). Returns (dq [q.dtype], dwindow [window.dtype] or None)."""
-    raw_grad = mx.zeros(window.shape, dtype=mx.float32) if need_window else None
+def _window_local(dk_w, start, width, span):
+    """One query tile's window-key gradient as a dense band (P1.6: no atomics). dk_w [count, width, D] fp32 for queries
+    start..start+count-1. Query q reads positions max(q-width+1, 0)..q; in 'virtual' coordinates (column j' <-> position
+    q-width+1+j', columns of negative positions zero) every query's band starts at q-width+1, so local row r <-> position
+    start-width+1+r is sum_i virt[i, r-i]. Returns [span, D] (span >= count+width-1, zero-padded), summed over the
+    tile's queries in a fixed order."""
+    count = dk_w.shape[0]
+    q = mx.arange(start, start + count)
+    shift = mx.maximum(width - 1 - q, 0)[:, None]  # leading virtual columns (positions < 0)
+    jv = mx.arange(width)[None, :] - shift
+    virt = mx.where((jv >= 0)[..., None], mx.take_along_axis(dk_w, mx.maximum(jv, 0)[..., None], axis=1), 0.0)
+    jj = mx.arange(span)[None, :] - mx.arange(count)[:, None]  # [count, span]: column of query i landing on row r
+    ok = (jj >= 0) & (jj < width)
+    band = mx.take_along_axis(virt, mx.clip(jj, 0, width - 1)[..., None], axis=1)
+    return mx.where(ok[..., None], band, 0.0).sum(axis=0)
+
+
+def _overlap_add(locals_, query_chunk, width, length):
+    """Tile t's band covers padded rows g = t*Qc .. t*Qc+span-1 (g = position + width - 1). Sum the overlapping bands
+    block by block in a fixed order (gather + reduction over a fixed axis) and return rows for positions 0..length-1."""
+    t_n, span, dim = len(locals_), locals_[0].shape[0], locals_[0].shape[1]
+    m_n = span // query_chunk
+    stack = mx.stack(locals_).reshape(t_n, m_n, query_chunk, dim)
+    zeros = mx.zeros((m_n - 1, m_n, query_chunk, dim), dtype=stack.dtype)
+    padded = mx.concatenate([zeros, stack, zeros], axis=0).reshape(-1, query_chunk, dim)
+    nb = t_n + m_n - 1
+    b, m = mx.arange(nb)[:, None], mx.arange(m_n)[None, :]
+    flat = ((b - m + m_n - 1) * m_n + m).reshape(-1)
+    blocks = mx.take(padded, flat, axis=0).reshape(nb, m_n, query_chunk, dim).sum(axis=1)
+    return blocks.reshape(nb * query_chunk, dim)[width - 1:width - 1 + length]
+
+
+def core_backward(cot, q, window, compressed, selected, sink, window_size, query_chunk=16, need_window=True,
+                  deterministic=True):
+    """Manual VJP (the spec's sparse_attention_backward). Returns (dq [q.dtype], dwindow [window.dtype] or None).
+    deterministic (P1.6): window-key gradients as per-tile dense bands + a fixed-order overlap-add (no float atomics);
+    False keeps the spec-shaped scatter-add (GPU atomics, order-dependent) for comparison."""
+    length = window.shape[0]
+    width = min(window_size, length)
+    span = -(-(query_chunk + width - 1) // query_chunk) * query_chunk
+    raw_grad = mx.zeros(window.shape, dtype=mx.float32) if need_window and not deterministic else None
+    bands = []
     dq_parts = []
     scale = 1.0 / math.sqrt(q.shape[-1])
     for start in range(0, q.shape[0], query_chunk):
@@ -85,12 +125,22 @@ def core_backward(cot, q, window, compressed, selected, sink, window_size, query
         expectation = (p * dp).sum(axis=-1, keepdims=True)
         ds = p * (dp - expectation)
         dq_parts.append(((ds @ keys) * scale).astype(q.dtype))
+        live = [dq_parts[-1]]
         if need_window:
             dk = (ds.transpose(0, 2, 1) @ qt) * scale + p.transpose(0, 2, 1) @ dy  # [Qc, K, D]
-            raw_grad = _scatter_add(raw_grad, wi, dk[:, :wi.shape[-1]])
-        mx.eval(dq_parts[-1], *([raw_grad] if need_window else []))
+            if deterministic:
+                bands.append(_window_local(dk[:, :width], start, width, span))
+                live.append(bands[-1])
+            else:
+                raw_grad = _scatter_add(raw_grad, wi, dk[:, :wi.shape[-1]])
+                live.append(raw_grad)
+        mx.eval(*live)
     dq = mx.concatenate(dq_parts, axis=0)
-    return dq, (raw_grad.astype(window.dtype) if need_window else None)
+    if not need_window:
+        return dq, None
+    if deterministic:
+        raw_grad = _overlap_add(bands, query_chunk, width, length)
+    return dq, raw_grad.astype(window.dtype)
 
 
 # ---------- indexer selection (consumer layers: candidates restrict the scores) ----------
