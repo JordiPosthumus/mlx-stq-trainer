@@ -26,7 +26,7 @@ PRODUCER = "mlx-stq"
 NAMES = ("h", "pre", "kv0", "kv1", "kv2", "kv3")
 _DTYPES = {"h": "BF16", "pre": "F32", "kv0": "BF16", "kv1": "BF16", "kv2": "I32", "kv3": "U8"}
 _SPEC_DTYPE = {"BF16": "bfloat16", "F32": "float32", "I32": "int32", "U8": "uint8"}
-_NP = {"BF16": np.uint16, "F32": np.float32, "I32": np.int32, "U8": np.uint8}
+_NP = {"BF16": np.uint16, "F32": np.float32, "I32": np.int32, "U8": np.uint8, "I64": np.int64, "F16": np.float16}
 
 
 def canonical(value) -> bytes:  # spec dsv41/prefix.py canonical
