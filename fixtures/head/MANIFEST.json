@@ -1,0 +1,26 @@
+{
+ "spec_sha256": {
+  "stq_pack.py": "625e4c98ac4e412f5dc10ab12625a0b2ed93aa2fb7c54e65bc7dcc946790705f",
+  "stq.py": "d6f770a58d33ccc3c56bdf9406d3dd8a9e6bb80b725737b553b6461a6e3272ad",
+  "exl3.py": "ba12d8b05d5f83cd6b6c6108f92049ab630b23af1fcafa5c7dd4273dac0da2be",
+  "suffix.py": "067eb6683df48813ab33f121394a3864fc9120cab9ce166c45127022fbc9c635"
+ },
+ "ranges": [
+  [
+   0,
+   256
+  ],
+  [
+   64000,
+   64384
+  ],
+  [
+   129024,
+   129280
+  ]
+ ],
+ "files": {
+  "head_rows.npz": "8b40570a124a641932aec569976daa26c6ce9d3e5f8018c67a24ca1746ad829d",
+  "nll.npz": "609e4267b38b95f6db36b907aec39dff86bb09e4b63ba5cb8eb37c5e894425c2"
+ }
+}
