@@ -1,0 +1,287 @@
+"""STQ trellis decode for sushi's DeepSeek-V4.1 STQ packs, in MLX (Metal), bit-exact with the PyTorch spec
+(`dsv41/stq.py` at the dsv41-wide SOURCE_SHA256, itself bit-exact with sushi's host decode).
+
+STQ is EXL3's trellis with new codebooks and a general rate n (halfwords per 256-weight tile, even, 16..128). Weight t's
+16-bit codeword is the ring window ending at bit ((t+1)*n) >> 4 of the tile's n-halfword ring; a window w<16 masks it
+to its low w bits; the codebook maps the codeword to fp16 ("halfSumScaled": the two f16 halves of a masked u32 are added
+in f32, rounded to f16, times 4096 in f32, rounded to f16):
+- spec1 / std1 (tabled hash-mask): v = hss((cw * mult) & mask), (mult, mask) = the table row of the bank's rate;
+- pair1: ring slots 2j and 2j+1 both decode from the codeword of slot 2j+1: p = cw * mult, w[2j] = hss(p & mask0),
+  w[2j+1] = hss(rotl32(p, rot) & mask1).
+The decode is a 65536 (hash-mask) or 2x65536 (pair1) fp16 LUT indexed by the raw codeword (the window mask is folded
+into the LUT) plus a per-weight ring-window extraction in a Metal kernel (one thread per weight).
+
+The tables are copied from dsv41/stq.py (our own code); no sushi source is copied.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import struct
+from dataclasses import dataclass
+from functools import lru_cache
+
+import mlx.core as mx
+import numpy as np
+
+_M32 = 0xFFFFFFFF
+HSS_SCALE = 4096
+
+PAIR1_W16_V1 = {  # n: (mult, rot, mask0, mask1)
+    24: (0x58F41BF3, 3, 0x8ED78C13, 0x8EEE8C03), 26: (0x58F41BF3, 3, 0x8ED78C13, 0x8EEE8C03),
+    28: (0x7AA2BE15, 3, 0x8ED78C13, 0x8ECE8C03), 30: (0x7B229E11, 3, 0x8ED78C13, 0x8ECE8C03),
+    32: (0x3B22BE15, 3, 0x8ED78C13, 0x8ECE8C03), 34: (0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE),
+    36: (0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE), 38: (0x46C63E17, 19, 0x8E6E8F9A, 0x8E258FFE),
+    40: (0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE), 42: (0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE),
+    44: (0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE), 46: (0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE),
+    48: (0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE), 50: (0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE),
+    52: (0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE), 54: (0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE),
+    56: (0x82439F67, 19, 0x8E6E8F9A, 0x8E258FAE), 58: (0xE2C7FC0D, 19, 0x8F408FB0, 0x8F918F89),
+    60: (0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9), 62: (0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9),
+    64: (0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9),
+}
+_W15 = [
+    (0x84d1cf89, 0x8fe08947), (0x84c1cf49, 0x8fe48a47), (0x84d1cfe9, 0x8fe08a47), (0x84d1cfc9, 0x8ff08b67),
+    (0x84c1cf49, 0x8fe08b47), (0x84c1cf99, 0x8fa08b66), (0x862c1d37, 0x8ff28c50), (0x84641fb7, 0x8fa08c40),
+    (0x846c1fa7, 0x8fe08c80), (0x844c1fd7, 0x8ffe8c98), (0x846c1fa7, 0x8ffe8d10), (0x845c1f77, 0x8ffa8e10),
+    (0x843c1fa7, 0x8ffe8e40), (0x843c1fa7, 0x8ffe8e40), (0x842c1fc7, 0x8fff8f00), (0x843c1fb7, 0x8ffe8f10),
+    (0x84181fb5, 0x8fe08f80), (0x84081f75, 0x8ffa8f72), (0x84081f75, 0x8fd68fd0), (0x84241f27, 0x8ffc8fc0),
+    (0x84081f73, 0x8fe08f80), (0x84081f75, 0x8fbe8ff0), (0x3fed4cef, 0x8fe08fe0), (0x3fed4cef, 0x8fc18ff2),
+    (0x3fed4cef, 0x8ff08ff0), (0x3fed4cef, 0x8fe28ff0), (0x3fed4cef, 0x8fe08fe0), (0x80081b7b, 0x8ff08fc8),
+    (0x80081b7b, 0x8ff48fc0), (0x400036cb, 0x8f448fff), (0x400036cb, 0x8fe48fff), (0x400036cb, 0x8f448ff9),
+    (0x8000387b, 0x8fe08ff7), (0x8000387b, 0x8fc08fee), (0x80003779, 0x8fe88ffe), (0x80003779, 0x8fc88ffc),
+    (0x80003779, 0x8fca8ffc), (0x80003779, 0x8fcc8ffe), (0x80003879, 0x8ffc8fef), (0x50003851, 0x8ff98fff),
+    (0xd0003751, 0x8ff98fff), (0x50003851, 0x8ff98ff6), (0xd0003931, 0x8ff98fff), (0xd0003931, 0x8ff98ffa),
+    (0xd0003931, 0x8ff48ffa), (0x300031b1, 0x8ffb8ffc), (0x300031b1, 0x8ffa8ffe), (0x300031b1, 0x8ffb8ffc),
+    (0xc00031f1, 0x8ffe8ffa), (0x400031f1, 0x8ffe8ffe), (0x400031f1, 0x8ffe8ffe), (0x40003931, 0x8ffc8ffc),
+    (0x40003931, 0x8ffc8ffc), (0x40003931, 0x8ff88ffe), (0x40003931, 0x8ff88ffc), (0x80003811, 0x8ffc8ffc),
+    (0x80003811, 0x8ffc8ffc),
+]
+_W16 = [
+    (0x862d1c19, 0x8fee8c30), (0x862d1d37, 0x8fee8c30), (0x862d1d37, 0x8ffe8c10), (0x842f1f37, 0x8ffc8d10),
+    (0x840f1f67, 0x8ffc8d10), (0x844f1f77, 0x8ffe8d40), (0x840d1f37, 0x8ffe8e10), (0x84091f33, 0x8fe88e00),
+    (0x844d1f77, 0x8fe08e00), (0x843c1fa7, 0x8ffe8e40), (0x844c1f7f, 0x8ffc8f02), (0x841c1fb9, 0x8fe88f04),
+    (0x842c1fc7, 0x8ffe8fd0), (0x83fc1fa3, 0x8ffe8fd0), (0x83fc1fa3, 0x8ffe8fc1), (0x83fc1fa3, 0x8ffe8fd0),
+    (0x83fc1fa3, 0x8fee8fc0), (0x84061f77, 0x8fd08f80), (0x84081f6f, 0x8ffe8fc0), (0x84081f25, 0x8ffe8fe0),
+    (0x83f81f6f, 0x8ff48fc0),
+]
+SPEC1_W15 = {16 + 2 * i: r for i, r in enumerate(_W15)}
+SPEC1_W16 = {24 + 2 * i: r for i, r in enumerate(_W16)}
+STD1 = {n: (0x840C1F37, 0x8FFE8FD0) for n in range(24, 65, 2)}
+
+
+@dataclass(frozen=True)
+class Table:
+    name: str
+    codebook: str
+    window: int | None  # pair1 decodes only at its window; hash-mask tables at any window 8..16
+    digest: str
+    rows: dict
+
+
+TABLES = {t.name: t for t in (
+    Table("pair1-w16-v1", "pair1", 16, "c089b4eb", PAIR1_W16_V1),
+    Table("spec1-w15", "spec1", None, "37f72431", SPEC1_W15),
+    Table("spec1-w16", "spec1", None, "753ffa03", SPEC1_W16),
+    Table("std1", "std1", None, "c5dba171", STD1),
+)}
+
+
+def table_digest(t: Table) -> str:
+    """sha256 over `<n>,<8-hex field>...\\n` per row in ascending n; first 8 hex digits (sushi digestOf)."""
+    h = hashlib.sha256()
+    for n in sorted(t.rows):
+        h.update((str(n) + "".join(f",{v:08x}" for v in t.rows[n]) + "\n").encode())
+    return h.hexdigest()[:8]
+
+
+@dataclass(frozen=True)
+class StqDecode:
+    codebook: str
+    window: int
+    table: str
+
+    @classmethod
+    def from_block(cls, block: dict) -> "StqDecode":
+        if block.get("format") != "stq":
+            raise ValueError(f"not an STQ quant block: {block!r}")
+        cb, win = block["codebook"], int(block.get("window", 16))
+        t = TABLES.get(block.get("codebook_table"))
+        if t is None:
+            raise ValueError(f"unknown codebook table {block.get('codebook_table')!r}")
+        if block.get("codebook_digest") != t.digest or table_digest(t) != t.digest:
+            raise ValueError(f"codebook digest {block.get('codebook_digest')!r} != {t.digest} for {t.name}")
+        if t.codebook != cb:
+            raise ValueError(f"table {t.name} is for {t.codebook}, block names {cb}")
+        if not 8 <= win <= 16 or (t.window is not None and t.window != win):
+            raise ValueError(f"table {t.name} cannot decode at window {win}")
+        return cls(cb, win, t.name)
+
+    def row(self, n: int):
+        r = TABLES[self.table].rows.get(n)
+        if r is None:
+            raise ValueError(f"table {self.table} has no row for n={n}")
+        return r
+
+    @property
+    def is_pair(self) -> bool:
+        return self.codebook == "pair1"
+
+
+def quant_from_config(config_path: str, which: str) -> StqDecode:
+    with open(config_path) as f:
+        return StqDecode.from_block(json.load(f)[which])
+
+
+def check_rate(n: int):
+    if n % 2 or not 16 <= n <= 128:
+        raise ValueError(f"STQ rate needs an even n in 16..128 halfwords per tile, got {n}")
+
+
+# ---- LUT (numpy, exact integer + IEEE float steps of the spec) ----
+def _hss(u32: np.ndarray) -> np.ndarray:
+    lo = (u32 & 0xFFFF).astype(np.uint16).view(np.float16).astype(np.float32)
+    hi = ((u32 >> 16) & 0xFFFF).astype(np.uint16).view(np.float16).astype(np.float32)
+    s = (lo + hi).astype(np.float16)
+    return (s.astype(np.float32) * np.float32(HSS_SCALE)).astype(np.float16)
+
+
+@lru_cache(maxsize=None)
+def lut_numpy(dec: StqDecode, n: int) -> np.ndarray:
+    """fp16 [65536] (hash-mask) or [131072] (pair1: the w[2j] table, then the w[2j+1] table), by raw codeword."""
+    check_rate(n)
+    cw = np.arange(65536, dtype=np.uint64) & np.uint64((1 << dec.window) - 1)
+    if dec.is_pair:
+        mult, rot, m0, m1 = dec.row(n)
+        p = (cw * np.uint64(mult)) & np.uint64(_M32)
+        w0 = _hss(p & np.uint64(m0))
+        rotl = ((p << np.uint64(rot)) | (p >> np.uint64(32 - rot))) & np.uint64(_M32)
+        w1 = _hss(rotl & np.uint64(m1))
+        return np.concatenate([w0, w1])
+    mult, mask = dec.row(n)
+    return _hss(((cw * np.uint64(mult)) & np.uint64(_M32)) & np.uint64(mask))
+
+
+@lru_cache(maxsize=None)
+def lut(dec: StqDecode, n: int) -> mx.array:
+    return mx.array(lut_numpy(dec, n))
+
+
+# ---- decode kernel ----
+_DECODE_SRC = r"""
+    uint idx = thread_position_in_grid.x;
+    uint K = TK * 16, NO = TN * 16;
+    if (idx >= K * NO) return;
+    uint row = idx / NO, col = idx % NO;
+    uint r = row % 16, c = col % 16;
+    uint i = ((c % 8) * 4 + (r % 8) / 2) * 8 + (r % 2) + (r / 8) * 2 + (c / 8) * 4;
+    uint src = PAIR ? (i | 1u) : i;
+    uint end = ((src + 1) * N) >> 4;
+    uint ring_bits = 16 * N;
+    uint start = (end + ring_bits - 16) % ring_bits;
+    uint q = start / 16, rsh = 16 - (start % 16);
+    uint base = ((row / 16) * TN + (col / 16)) * N;
+    uint a = (uint)(ushort)packed[base + (q ^ 1u)];
+    uint b = (uint)(ushort)packed[base + (((q + 1) % N) ^ 1u)];
+    uint code = (((a << 16) | b) >> rsh) & 0xFFFFu;
+    uint sel = PAIR ? ((i & 1u) * 65536u) : 0u;
+    out[idx] = lut[code + sel];
+"""
+_KERNEL = None
+
+
+def _kernel():
+    global _KERNEL
+    if _KERNEL is None:
+        _KERNEL = mx.fast.metal_kernel(name="stq_decode_dense", input_names=["packed", "lut"],
+                                       output_names=["out"], source=_DECODE_SRC)
+    return _KERNEL
+
+
+def decode(packed: mx.array, dec: StqDecode) -> mx.array:
+    """M [in, out] fp16 (the decoded trellis in the rotated basis) from packed int16/uint16 [in/16, out/16, n]."""
+    if packed.ndim != 3 or packed.dtype not in (mx.int16, mx.uint16):
+        raise ValueError("STQ trellis must be int16/uint16 [in/16, out/16, n]")
+    tk, tn, n = packed.shape
+    check_rate(n)
+    total = tk * 16 * tn * 16
+    (m,) = _kernel()(inputs=[packed, lut(dec, n)],
+                     template=[("TK", tk), ("TN", tn), ("N", n), ("PAIR", bool(dec.is_pair))],
+                     grid=(total, 1, 1), threadgroup=(256, 1, 1), output_shapes=[(tk * 16, tn * 16)],
+                     output_dtypes=[mx.float16])
+    return m
+
+
+# ---- Hadamard (normalized Sylvester H128 on 128-blocks of the last axis), fp32 ----
+@lru_cache(maxsize=None)
+def _h128(dtype=mx.float32) -> mx.array:
+    h = np.ones((1, 1), dtype=np.float64)
+    for _ in range(7):
+        h = np.block([[h, h], [h, -h]])
+    return mx.array((h / math.sqrt(128)).astype(np.float32)).astype(dtype)
+
+
+def hadamard128(x: mx.array) -> mx.array:
+    s = x.shape
+    if s[-1] % 128:
+        raise ValueError("hadamard128 needs a last axis that is a multiple of 128")
+    return (x.reshape(*s[:-1], s[-1] // 128, 128) @ _h128(x.dtype)).reshape(s)
+
+
+# ---- pack reading (header + slice reads; never loads a whole shard) ----
+_ST_DTYPES = {"U16": np.uint16, "F16": np.float16, "F32": np.float32, "BF16": np.uint16, "U32": np.uint32,
+              "U8": np.uint8, "I32": np.int32, "F8_E4M3": np.uint8, "I64": np.int64}
+
+
+@lru_cache(maxsize=None)
+def st_header(path: str):
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        h = json.loads(f.read(n))
+    return 8 + n, h
+
+
+def st_read(path: str, name: str, start_elem: int = 0, count: int | None = None) -> np.ndarray:
+    base, h = st_header(path)
+    t = h[name]
+    dt = np.dtype(_ST_DTYPES[t["dtype"]])
+    total = (t["data_offsets"][1] - t["data_offsets"][0]) // dt.itemsize
+    count = total - start_elem if count is None else count
+    if start_elem < 0 or start_elem + count > total:
+        raise ValueError(f"{name}: slice {start_elem}+{count} outside {total}")
+    return np.fromfile(path, dtype=dt, count=count, offset=base + t["data_offsets"][0] + start_elem * dt.itemsize)
+
+
+def stq_banks(path: str, base: str) -> tuple[int, int, int, int]:
+    _, h = st_header(path)
+    s = h[base + ".trellis"]["shape"]
+    g = 1 if len(s) == 3 else s[0]
+    return g, s[-3] * 16, s[-2] * 16, s[-1]
+
+
+def read_stq_linear(path: str, base: str, bank: int = 0):
+    """(packed int16 [in/16, out/16, n], suh f16 [in], svh f16 [out]) of bank `bank` of `<base>` (numpy)."""
+    g, k, nout, n = stq_banks(path, base)
+    if not 0 <= bank < g:
+        raise IndexError(f"{base}: bank {bank} of {g}")
+    per = (k // 16) * (nout // 16) * n
+    tr = st_read(path, base + ".trellis", bank * per, per).view(np.int16).reshape(k // 16, nout // 16, n)
+    return tr, st_read(path, base + ".suh", bank * k, k), st_read(path, base + ".svh", bank * nout, nout)
+
+
+def expert_bank(group_sizes: list[int], expert: int) -> tuple[int, int]:
+    for g, size in enumerate(group_sizes):
+        if expert < size:
+            return g, expert
+        expert -= size
+    raise IndexError("expert id beyond the layer's groups")
+
+
+def layer_group_sizes(path: str, layer: int, prefix: str = "model.layers", proj: str = "gate_proj") -> list[int]:
+    _, h = st_header(path)
+    sizes, g = [], 0
+    while f"{prefix}.{layer}.mlp.switch_mlp.{proj}.g{g}.trellis" in h:
+        sizes.append(h[f"{prefix}.{layer}.mlp.switch_mlp.{proj}.g{g}.trellis"]["shape"][0])
+        g += 1
+    return sizes

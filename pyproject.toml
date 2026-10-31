@@ -27,6 +27,10 @@ dev = ["pytest>=8", "ruff>=0.9"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "gpu: needs a Metal GPU (run under the host gpu-lock)",
+    "legacy: inherited EXL3/MXFP8/ktune tests kept for reference",
+]
 
 [tool.ruff]
 line-length = 100
