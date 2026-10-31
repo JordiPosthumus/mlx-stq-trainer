@@ -1,0 +1,308 @@
+{
+ "env": {
+  "git": "ee99153",
+  "dirty_files": 0,
+  "build_stamp": {
+   "git": "ee99153",
+   "dirty_files": 0,
+   "synced_at": "2026-10-31 10:43:45 PDT",
+   "from": "MacStudio-2.localdomain"
+  },
+  "script": "step_skeleton.py",
+  "script_sha256": "5fa09864e3d6eb26",
+  "src_sha256": {
+   "precision.py": "231409710310ae8a",
+   "stq.py": "e4c11406cb835544",
+   "stq_linear.py": "46d12a28119fdb50"
+  },
+  "host": "vakarismb",
+  "chip": "Apple M5 Pro",
+  "device": {
+   "device_name": "Apple M5 Pro",
+   "architecture": "applegpu_g16s",
+   "max_recommended_working_set_size": 19069665280,
+   "memory_size": 25769803776
+  },
+  "mlx": "0.32.4",
+  "python": "3.14.6",
+  "thermal": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded",
+  "power": [
+   "Now drawing from 'AC Power'"
+  ],
+  "started": "2026-10-31 10:48:53 PDT",
+  "gpu_users_start": [
+   "1376 /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
+   "1388 /usr/bin/caffeinate -is /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
+  ],
+  "load1_start": 3.095703125,
+  "policy": "bf16",
+  "MLX_METAL_GPU_ARCH": "applegpu_g16s",
+  "arch_effective": "applegpu_g16s",
+  "rec_working_set_gb": 19.06966528,
+  "memsize_gb": 25.769803776,
+  "wired_limit_mb": "0",
+  "finished": "2026-10-31 10:52:05 PDT",
+  "load1_end": 2.87548828125,
+  "gpu_users_end": [
+   "1376 /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
+   "1388 /usr/bin/caffeinate -is /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
+  ]
+ },
+ "results": {
+  "steps": [
+   {
+    "step": 0,
+    "rows": [
+     [
+      3388,
+      "d0b5176c4177"
+     ],
+     [
+      3388,
+      "6a02e328c032"
+     ],
+     [
+      3388,
+      "deace5ac1d00"
+     ],
+     [
+      3388,
+      "f9d1335c99f7"
+     ],
+     [
+      3388,
+      "fd754340d04f"
+     ],
+     [
+      3388,
+      "bc9c3ec87e10"
+     ],
+     [
+      3388,
+      "274f5d82ce9a"
+     ],
+     [
+      3388,
+      "151251714d29"
+     ]
+    ],
+    "tokens": 27104,
+    "supervised_tokens": 14912,
+    "t_indexer_s": 0.7314243328291923,
+    "t_fwd_s": 48.690226666862145,
+    "t_head_s": 7.5002406251151115,
+    "t_bwd_s": 134.4079588749446,
+    "t_step_s": 191.33708791714162,
+    "s_per_sequence": 23.917135989642702,
+    "s_per_1k_processed": 7.059367175219215,
+    "s_per_1k_supervised": 12.831081539507887,
+    "nll_per_tok": 29.209578878378153,
+    "nonfinite_grads": 0,
+    "peak_gb": 24.920052232,
+    "stats": {
+     "evals": 6314,
+     "bytes_read": 21865003008,
+     "t_decode": 7.936609328025952,
+     "t_routed": 71.9794244330842,
+     "t_read": 4.8514379183761775
+    },
+    "grad_norms": {
+     "36": [
+      2433.75390625,
+      2368.74462890625,
+      3949.3359375,
+      5269.76416015625
+     ],
+     "37": [
+      2563.31494140625,
+      2632.011474609375,
+      6619.97802734375,
+      5790.421875
+     ],
+     "38": [
+      3966.461669921875,
+      3561.934326171875,
+      5130.166015625,
+      6408.46923828125
+     ],
+     "39": [
+      6770.32763671875,
+      8222.998046875,
+      9428.8828125,
+      10769.5380859375
+     ]
+    }
+   }
+  ],
+  "memory": [
+   {
+    "phase": "start",
+    "t": 1793468933.654621,
+    "active_gb": 0.0,
+    "peak_gb": 0.0,
+    "cache_gb": 0.0,
+    "swapins": 2629814,
+    "swapouts": 4936493,
+    "pageouts": 5291729,
+    "compressed": 39191,
+    "load1": 3.095703125
+   },
+   {
+    "phase": "entries_loaded",
+    "t": 1793468933.766032,
+    "active_gb": 1.181843456,
+    "peak_gb": 1.181843456,
+    "cache_gb": 0.0,
+    "swapins": 2629814,
+    "swapouts": 4936493,
+    "pageouts": 5291729,
+    "compressed": 39193,
+    "load1": 3.095703125
+   },
+   {
+    "phase": "trunks_decoded",
+    "t": 1793468933.8802218,
+    "active_gb": 2.531054432,
+    "peak_gb": 2.612056928,
+    "cache_gb": 0.081002496,
+    "swapins": 2629838,
+    "swapouts": 4936493,
+    "pageouts": 5291729,
+    "compressed": 39211,
+    "load1": 3.095703125
+   },
+   {
+    "phase": "head_resident",
+    "t": 1793468934.285219,
+    "active_gb": 3.855111008,
+    "peak_gb": 6.120559456,
+    "cache_gb": 1.13770496,
+    "swapins": 2629838,
+    "swapouts": 4936493,
+    "pageouts": 5291729,
+    "compressed": 39207,
+    "load1": 3.095703125
+   },
+   {
+    "phase": "s0_indexer",
+    "t": 1793468935.0387971,
+    "active_gb": 3.93159152,
+    "peak_gb": 5.367284308,
+    "cache_gb": 1.04295782,
+    "swapins": 2629846,
+    "swapouts": 4936493,
+    "pageouts": 5291729,
+    "compressed": 39203,
+    "load1": 3.095703125
+   },
+   {
+    "phase": "s0_fwd_L36",
+    "t": 1793468946.894597,
+    "active_gb": 5.66977008,
+    "peak_gb": 9.37003096,
+    "cache_gb": 1.113554996,
+    "swapins": 2631810,
+    "swapouts": 4936493,
+    "pageouts": 5291729,
+    "compressed": 38956,
+    "load1": 4.720703125
+   },
+   {
+    "phase": "s0_fwd_L37",
+    "t": 1793468958.844846,
+    "active_gb": 7.377245024,
+    "peak_gb": 11.077505904,
+    "cache_gb": 1.11993298,
+    "swapins": 2632906,
+    "swapouts": 4936493,
+    "pageouts": 5291827,
+    "compressed": 41743,
+    "load1": 4.1787109375
+   },
+   {
+    "phase": "s0_fwd_L38",
+    "t": 1793468971.368412,
+    "active_gb": 9.084719968,
+    "peak_gb": 12.784980848,
+    "cache_gb": 1.143046692,
+    "swapins": 2633558,
+    "swapouts": 4936493,
+    "pageouts": 5291861,
+    "compressed": 271596,
+    "load1": 3.76318359375
+   },
+   {
+    "phase": "s0_fwd_L39",
+    "t": 1793468983.729055,
+    "active_gb": 10.792194912,
+    "peak_gb": 14.492455792,
+    "cache_gb": 1.13731926,
+    "swapins": 2647085,
+    "swapouts": 4952440,
+    "pageouts": 5292069,
+    "compressed": 593198,
+    "load1": 3.4521484375
+   },
+   {
+    "phase": "s0_head",
+    "t": 1793468991.2335758,
+    "active_gb": 12.076386384,
+    "peak_gb": 14.492455792,
+    "cache_gb": 1.08341032,
+    "swapins": 2660396,
+    "swapouts": 4952440,
+    "pageouts": 5292069,
+    "compressed": 513029,
+    "load1": 3.33544921875
+   },
+   {
+    "phase": "s0_bwd_L39",
+    "t": 1793469020.991221,
+    "active_gb": 11.619715152,
+    "peak_gb": 24.920052232,
+    "cache_gb": 1.141702656,
+    "swapins": 2673804,
+    "swapouts": 5373100,
+    "pageouts": 5292188,
+    "compressed": 244641,
+    "load1": 3.2265625
+   },
+   {
+    "phase": "s0_bwd_L38",
+    "t": 1793469056.521787,
+    "active_gb": 11.024205904,
+    "peak_gb": 24.920052232,
+    "cache_gb": 1.141702656,
+    "swapins": 2854275,
+    "swapouts": 5523392,
+    "pageouts": 5292416,
+    "compressed": 258176,
+    "load1": 3.0703125
+   },
+   {
+    "phase": "s0_bwd_L37",
+    "t": 1793469091.098745,
+    "active_gb": 10.428696656,
+    "peak_gb": 24.920052232,
+    "cache_gb": 1.141702656,
+    "swapins": 3024585,
+    "swapouts": 5650332,
+    "pageouts": 5292532,
+    "compressed": 248645,
+    "load1": 2.9384765625
+   },
+   {
+    "phase": "s0_bwd_L36",
+    "t": 1793469125.641633,
+    "active_gb": 9.833187408,
+    "peak_gb": 24.920052232,
+    "cache_gb": 1.280475136,
+    "swapins": 3223860,
+    "swapouts": 5830749,
+    "pageouts": 5292561,
+    "compressed": 236401,
+    "load1": 2.87548828125
+   }
+  ]
+ }
+}

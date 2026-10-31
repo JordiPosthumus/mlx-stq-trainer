@@ -1,0 +1,311 @@
+{
+ "env": {
+  "git": "fded48b",
+  "dirty_files": 0,
+  "build_stamp": {
+   "git": "fded48b",
+   "dirty_files": 0,
+   "synced_at": "2026-10-31 10:53:04 PDT",
+   "from": "MacStudio-2.localdomain"
+  },
+  "script": "step_skeleton.py",
+  "script_sha256": "44af0cb5c7c73881",
+  "src_sha256": {
+   "precision.py": "231409710310ae8a",
+   "stq.py": "e4c11406cb835544",
+   "stq_linear.py": "46d12a28119fdb50"
+  },
+  "host": "vakarismb",
+  "chip": "Apple M5 Pro",
+  "device": {
+   "device_name": "Apple M5 Pro",
+   "architecture": "applegpu_g16s",
+   "max_recommended_working_set_size": 19069665280,
+   "memory_size": 25769803776
+  },
+  "mlx": "0.32.4",
+  "python": "3.14.6",
+  "thermal": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded",
+  "power": [
+   "Now drawing from 'AC Power'"
+  ],
+  "started": "2026-10-31 10:55:40 PDT",
+  "gpu_users_start": [
+   "1376 /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
+   "1388 /usr/bin/caffeinate -is /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
+  ],
+  "load1_start": 3.6416015625,
+  "policy": "bf16",
+  "lowmem": 1,
+  "vjp_chunk": 1024,
+  "swap_start": "total = 14336.00M  used = 13300.81M  free = 1035.19M  (encrypted)",
+  "MLX_METAL_GPU_ARCH": "applegpu_g16s",
+  "arch_effective": "applegpu_g16s",
+  "rec_working_set_gb": 19.06966528,
+  "memsize_gb": 25.769803776,
+  "wired_limit_mb": "0",
+  "finished": "2026-10-31 10:58:47 PDT",
+  "load1_end": 3.296875,
+  "gpu_users_end": [
+   "1376 /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
+   "1388 /usr/bin/caffeinate -is /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
+  ]
+ },
+ "results": {
+  "steps": [
+   {
+    "step": 0,
+    "rows": [
+     [
+      3388,
+      "d0b5176c4177"
+     ],
+     [
+      3388,
+      "6a02e328c032"
+     ],
+     [
+      3388,
+      "deace5ac1d00"
+     ],
+     [
+      3388,
+      "f9d1335c99f7"
+     ],
+     [
+      3388,
+      "fd754340d04f"
+     ],
+     [
+      3388,
+      "bc9c3ec87e10"
+     ],
+     [
+      3388,
+      "274f5d82ce9a"
+     ],
+     [
+      3388,
+      "151251714d29"
+     ]
+    ],
+    "tokens": 27104,
+    "supervised_tokens": 14912,
+    "t_indexer_s": 0.7266189171932638,
+    "t_fwd_s": 48.91399570903741,
+    "t_head_s": 7.409495834028348,
+    "t_bwd_s": 128.42028937512077,
+    "t_step_s": 185.47694004210643,
+    "s_per_sequence": 23.184617505263304,
+    "s_per_1k_processed": 6.84315746908598,
+    "s_per_1k_supervised": 12.438099519991043,
+    "nll_per_tok": 29.209578878378153,
+    "nonfinite_grads": 0,
+    "peak_gb": 20.602527072,
+    "stats": {
+     "evals": 7626,
+     "bytes_read": 21865003008,
+     "t_decode": 6.973894820548594,
+     "t_routed": 63.603408022085205,
+     "t_read": 4.9322853772901
+    },
+    "grad_norms": {
+     "36": [
+      2433.956787109375,
+      2368.995849609375,
+      3949.197509765625,
+      5269.986328125
+     ],
+     "37": [
+      2563.669189453125,
+      2632.253173828125,
+      6619.99072265625,
+      5790.4482421875
+     ],
+     "38": [
+      3966.45166015625,
+      3561.97021484375,
+      5129.849609375,
+      6408.51123046875
+     ],
+     "39": [
+      6770.33642578125,
+      8222.998046875,
+      9428.8837890625,
+      10769.537109375
+     ]
+    }
+   }
+  ],
+  "memory": [
+   {
+    "phase": "start",
+    "t": 1793469340.9005818,
+    "active_gb": 0.0,
+    "peak_gb": 0.0,
+    "cache_gb": 0.0,
+    "swapins": 3323213,
+    "swapouts": 5870061,
+    "pageouts": 5293405,
+    "compressed": 61123,
+    "load1": 3.6416015625
+   },
+   {
+    "phase": "entries_loaded",
+    "t": 1793469341.008178,
+    "active_gb": 1.181843456,
+    "peak_gb": 1.181843456,
+    "cache_gb": 0.0,
+    "swapins": 3323213,
+    "swapouts": 5870061,
+    "pageouts": 5293405,
+    "compressed": 61118,
+    "load1": 3.6416015625
+   },
+   {
+    "phase": "trunks_decoded",
+    "t": 1793469341.1232178,
+    "active_gb": 2.531054432,
+    "peak_gb": 2.612056928,
+    "cache_gb": 0.081002496,
+    "swapins": 3323213,
+    "swapouts": 5870061,
+    "pageouts": 5293405,
+    "compressed": 61115,
+    "load1": 3.6416015625
+   },
+   {
+    "phase": "head_resident",
+    "t": 1793469341.5476449,
+    "active_gb": 3.855111008,
+    "peak_gb": 6.120559456,
+    "cache_gb": 1.13770496,
+    "swapins": 3323213,
+    "swapouts": 5870061,
+    "pageouts": 5293405,
+    "compressed": 61046,
+    "load1": 3.6416015625
+   },
+   {
+    "phase": "s0_indexer",
+    "t": 1793469342.295553,
+    "active_gb": 3.93159152,
+    "peak_gb": 5.367284308,
+    "cache_gb": 1.043826176,
+    "swapins": 3323584,
+    "swapouts": 5870061,
+    "pageouts": 5293405,
+    "compressed": 61066,
+    "load1": 3.6416015625
+   },
+   {
+    "phase": "s0_fwd_L36",
+    "t": 1793469354.114732,
+    "active_gb": 5.669753696,
+    "peak_gb": 9.370014576,
+    "cache_gb": 1.11355496,
+    "swapins": 3325810,
+    "swapouts": 5870061,
+    "pageouts": 5293405,
+    "compressed": 54999,
+    "load1": 3.5791015625
+   },
+   {
+    "phase": "s0_fwd_L37",
+    "t": 1793469366.135977,
+    "active_gb": 7.37722864,
+    "peak_gb": 11.07748952,
+    "cache_gb": 1.141306896,
+    "swapins": 3331486,
+    "swapouts": 5870061,
+    "pageouts": 5293444,
+    "compressed": 47061,
+    "load1": 3.8037109375
+   },
+   {
+    "phase": "s0_fwd_L38",
+    "t": 1793469378.7123,
+    "active_gb": 9.084703584,
+    "peak_gb": 12.784964464,
+    "cache_gb": 1.142653756,
+    "swapins": 3332161,
+    "swapouts": 5870061,
+    "pageouts": 5293490,
+    "compressed": 356369,
+    "load1": 3.61865234375
+   },
+   {
+    "phase": "s0_fwd_L39",
+    "t": 1793469391.209579,
+    "active_gb": 10.792178528,
+    "peak_gb": 14.492439408,
+    "cache_gb": 1.134999132,
+    "swapins": 3333490,
+    "swapouts": 5910261,
+    "pageouts": 5293510,
+    "compressed": 589936,
+    "load1": 3.5166015625
+   },
+   {
+    "phase": "s0_head",
+    "t": 1793469398.6222332,
+    "active_gb": 12.07637,
+    "peak_gb": 14.492439408,
+    "cache_gb": 1.08488488,
+    "swapins": 3335383,
+    "swapouts": 5910261,
+    "pageouts": 5293510,
+    "compressed": 510203,
+    "load1": 3.583984375
+   },
+   {
+    "phase": "s0_bwd_L39",
+    "t": 1793469428.2026188,
+    "active_gb": 11.619698768,
+    "peak_gb": 20.602527072,
+    "cache_gb": 1.28425984,
+    "swapins": 3361297,
+    "swapouts": 6095181,
+    "pageouts": 5293775,
+    "compressed": 456348,
+    "load1": 3.396484375
+   },
+   {
+    "phase": "s0_bwd_L38",
+    "t": 1793469457.977579,
+    "active_gb": 11.02418952,
+    "peak_gb": 20.602527072,
+    "cache_gb": 1.284276224,
+    "swapins": 3395811,
+    "swapouts": 6109329,
+    "pageouts": 5293845,
+    "compressed": 445131,
+    "load1": 3.36962890625
+   },
+   {
+    "phase": "s0_bwd_L37",
+    "t": 1793469491.7599459,
+    "active_gb": 10.428680272,
+    "peak_gb": 20.602527072,
+    "cache_gb": 1.132337384,
+    "swapins": 3552485,
+    "swapouts": 6241349,
+    "pageouts": 5294009,
+    "compressed": 433141,
+    "load1": 3.2451171875
+   },
+   {
+    "phase": "s0_bwd_L36",
+    "t": 1793469527.042615,
+    "active_gb": 9.833171024,
+    "peak_gb": 20.602527072,
+    "cache_gb": 1.082911288,
+    "swapins": 3723666,
+    "swapouts": 6381741,
+    "pageouts": 5294271,
+    "compressed": 420522,
+    "load1": 3.296875
+   }
+  ]
+ }
+}
