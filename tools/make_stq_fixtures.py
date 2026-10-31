@@ -29,6 +29,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--big", default=None)
     ap.add_argument("--seed", type=int, default=20261031)
+    ap.add_argument("--entry", default=None, help="a 3090 prefix entry state.safetensors (real-magnitude rows)")
     a = ap.parse_args()
     sys.path.insert(0, a.dsv41)
     import torch
@@ -125,6 +126,67 @@ def main():
         save(name, packed=sl.numpy(), M_bits=m.view(torch.int16).numpy(), suh=suh.numpy(), svh=svh.numpy(),
              x=x.numpy(), y=y.numpy(), g=g.numpy(), dx=dx.numpy(), codebook=np.array(dec.codebook),
              table=np.array(dec.table), window=np.array(dec.window))
+
+    # ---- R6 coverage (2026-10-31, REVIEW_MAC_TRAINER_P1 R6) ----
+    def sliced_case(name, shard, base, bank, dec, tiles=(8, 8)):
+        packed, su, sv = stq.read_stq_linear(shard, base, bank)
+        sl = packed[:tiles[0], :tiles[1]].contiguous()
+        ref = check_lut_vs_ref(sl, dec)
+        save(name, packed=sl.numpy(), M_bits=ref.view(torch.int16).numpy(), codebook=np.array(dec.codebook),
+             table=np.array(dec.table), window=np.array(dec.window), base=np.array(base), bank=np.array(bank))
+
+    gshard = str(pack / "model-globals.safetensors")
+    sliced_case("r6_head_n96", gshard, "head", 0, trunk_dec)
+    full = {}
+    def full_sha(tag, shard, base, bank, dec):
+        packed, _, _ = stq.read_stq_linear(shard, base, bank)
+        m = stq.decode_lut(packed, dec)
+        full[tag] = {"shard": Path(shard).name, "base": base, "bank": bank, "shape": list(m.shape),
+                     "n": int(packed.shape[-1]), "table": dec.table, "window": dec.window,
+                     "sha256_f16_bits": hashlib.sha256(m.view(torch.int16).numpy().tobytes()).hexdigest()}
+    full_sha("head_full", gshard, "head", 0, trunk_dec)
+    expert_map = {}
+    for layer in (36, 37, 38, 39):
+        shard = str(pack / f"model-layer-{layer}.safetensors")
+        sizes = stq.layer_group_sizes(shard, layer)
+        expert_map[str(layer)] = {"group_sizes": sizes,
+                                  "map": [list(stq.expert_bank(sizes, e)) for e in range(sum(sizes))]}
+        for g, size in enumerate(sizes):
+            bank = int(rng.integers(1, size)) if size > 1 else 0
+            for proj in ("up_proj", "gate_proj", "down_proj"):
+                sliced_case(f"r6_L{layer}_{proj}_g{g}_bank{bank}", shard,
+                            f"model.layers.{layer}.mlp.switch_mlp.{proj}.g{g}", bank, exp_dec)
+        if layer == 36:
+            full_sha("L36_down_g0_bank1_full", shard, "model.layers.36.mlp.switch_mlp.down_proj.g0", 1, exp_dec)
+            full_sha("L36_up_g3_bank5_full", shard, "model.layers.36.mlp.switch_mlp.up_proj.g3", 5, exp_dec)
+    tsh = str(pack / "model-trunk-36.safetensors")
+    for g in range(1, 8):
+        sliced_case(f"r6_L36_wo_a_group{g}", tsh, "layers.36.attn.wo_a", g, trunk_dec)
+    sliced_case("r6_L36_shexp_w3", tsh, "layers.36.ffn.shared_experts.w3", 0, trunk_dec)
+    for layer in (37, 38, 39):
+        ts = str(pack / f"model-trunk-{layer}.safetensors")
+        for base in ("attn.wq_b", "attn.wo_b", "ffn.shared_experts.w2"):
+            sliced_case(f"r6_L{layer}_{base.replace('.', '_')}", ts, f"layers.{layer}.{base}", 0, trunk_dec)
+    manifest["full_decode_sha256"] = full
+    manifest["expert_map"] = expert_map
+
+    # real-K linear on real-magnitude rows (a 3090 entry's h stream 0), fp32 spec exl3_base on CPU
+    if a.entry:
+        from safetensors.torch import load_file
+        st = load_file(a.entry)
+        xr = st["h"][0, :64, 0].to(torch.float32)
+        for name, shard, base, dec in (("lin_real_L36_gate_g0_bank0", str(pack / "model-layer-36.safetensors"),
+                                        "model.layers.36.mlp.switch_mlp.gate_proj.g0", exp_dec),
+                                       ("lin_real_L36_wq_a", tsh, "layers.36.attn.wq_a", trunk_dec)):
+            packed, su, sv = stq.read_stq_linear(shard, base, 0)
+            m = stq.decode_lut(packed, dec)
+            y = exl3.exl3_base(xr, m.to(torch.float32), su, sv)
+            g = torch.from_numpy(rng.standard_normal((xr.shape[0], m.shape[1])).astype(np.float32))
+            dx = exl3.exl3_base(g, m.to(torch.float32), su, sv, transpose=True)
+            np.savez_compressed(out / f"{name}.npz", x=xr.numpy(), y=y.numpy(), g=g.numpy(), dx=dx.numpy(),
+                                shard=np.array(Path(shard).name), base=np.array(base), bank=np.array(0),
+                                table=np.array(dec.table), window=np.array(dec.window))
+            manifest["cases"].append(name)
 
     json.dump(manifest, open(out / "MANIFEST.json", "w"), indent=1)
     print(f"{len(manifest['cases'])} cases -> {out}")

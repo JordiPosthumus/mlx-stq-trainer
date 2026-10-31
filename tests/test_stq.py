@@ -15,8 +15,11 @@ from exl3_mlx.stq_linear import stq_base, stq_linear, stq_linear_packed
 FIX = Path(__file__).resolve().parent.parent / "fixtures" / "stq"
 BIG = Path(__file__).resolve().parent.parent / "fixtures" / "big"
 MANIFEST = json.loads((FIX / "MANIFEST.json").read_text())
-DECODE_CASES = sorted(c for c in MANIFEST["cases"] if c.startswith(("real_", "syn_")))
-LIN_CASES = sorted(c for c in MANIFEST["cases"] if c.startswith("lin_"))
+DECODE_CASES = sorted(c for c in MANIFEST["cases"] if c.startswith(("real_", "syn_", "r6_")))
+LIN_CASES = sorted(c for c in MANIFEST["cases"] if c.startswith("lin_") and not c.startswith("lin_real_"))
+REAL_LIN_CASES = sorted(c for c in MANIFEST["cases"] if c.startswith("lin_real_"))
+PACK = Path(os.environ.get("KFORGE_PACK", os.path.expanduser(
+    "~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw")))
 
 
 def _load(name):
@@ -167,3 +170,66 @@ def test_planted_defect_fp8_input_quant_fails_tier_a():
     m = mx.array(d["M_bits"]).view(mx.float16)
     y = stq_linear(mx.array(_fp8_e4m3_roundtrip(d["x"])), m, mx.array(d["suh"]), mx.array(d["svh"]))
     assert _rel(y, d["y"]) > 1e-5
+
+
+# ---------- R6: full-size decodes by sha256, expert map, real-K linear on real-magnitude rows ----------
+def _need_pack(shard):
+    if not (PACK / shard).exists():
+        pytest.fail(f"{shard} not in KFORGE_PACK={PACK} (a missing pack is a failure, not a skip: R6)")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("tag", sorted(MANIFEST["full_decode_sha256"]))
+def test_full_decode_sha256(tag):
+    import hashlib
+    d = MANIFEST["full_decode_sha256"][tag]
+    _need_pack(d["shard"])
+    packed, _, _ = stq.read_stq_linear(str(PACK / d["shard"]), d["base"], d["bank"])
+    t = stq.TABLES[d["table"]]
+    m = stq.decode(mx.array(packed), stq.StqDecode(t.codebook, d["window"], t.name))
+    assert list(m.shape) == d["shape"]
+    assert hashlib.sha256(np.array(m).view(np.int16).tobytes()).hexdigest() == d["sha256_f16_bits"], tag
+
+
+@pytest.mark.parametrize("layer", ["36", "37", "38", "39"])
+def test_expert_bank_map_matches_spec(layer):
+    em = MANIFEST["expert_map"][layer]
+    _need_pack(f"model-layer-{layer}.safetensors")
+    sizes = stq.layer_group_sizes(str(PACK / f"model-layer-{layer}.safetensors"), int(layer))
+    assert sizes == em["group_sizes"]
+    assert [list(stq.expert_bank(sizes, e)) for e in range(sum(sizes))] == em["map"]
+
+
+def _per_row_rel_l2(got, ref):
+    """max over rows of each row's own rel-L2: a small-magnitude row is judged against itself, not against the
+    massive-activation rows (R6). (A per-channel max/max metric was tried and rejected: it flags fp32 sum-order noise
+    at cancellation points next to |x| ~ 3e5 channels; per row the error is ~1.3e-6.)"""
+    got, ref = np.asarray(got, np.float64), np.asarray(ref, np.float64)
+    return float(max(np.linalg.norm(got[i] - ref[i]) / max(np.linalg.norm(ref[i]), 1e-30) for i in range(ref.shape[0])))
+
+
+def _bf16_within_1ulp(got, ref):
+    """Fraction of elements within 1 bf16 ulp after rounding both to bf16 (the single table's bf16-boundary metric)."""
+    gb = np.array(mx.array(np.asarray(got, np.float32)).astype(mx.bfloat16).astype(mx.float32), np.float64)
+    rb = np.array(mx.array(np.asarray(ref, np.float32)).astype(mx.bfloat16).astype(mx.float32), np.float64)
+    ulp = np.exp2(np.floor(np.log2(np.maximum(np.abs(rb), 1e-38))) - 7)
+    return float(np.mean(np.abs(gb - rb) <= ulp))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("case", REAL_LIN_CASES)
+def test_linear_real_k_real_magnitude_rows(case):
+    d = _load(case)
+    _need_pack(str(d["shard"]))
+    packed, su, sv = stq.read_stq_linear(str(PACK / str(d["shard"])), str(d["base"]), int(d["bank"]))
+    t = stq.TABLES[str(d["table"])]
+    m = stq.decode(mx.array(packed), stq.StqDecode(t.codebook, int(d["window"]), t.name))
+    suh, svh = mx.array(su.astype(np.float32)), mx.array(sv.astype(np.float32))
+    x, g = mx.array(d["x"]), mx.array(d["g"])
+    y = stq_linear(x, m, suh, svh)
+    dx = mx.grad(lambda z: (stq_linear(z, m, suh, svh) * g).sum())(x)
+    assert float(np.abs(d["x"]).max()) > 1e3  # real massive-activation channels are present
+    for got, ref in ((y, d["y"]), (dx, d["dx"])):
+        assert _per_row_rel_l2(got, ref) <= 1e-5, _per_row_rel_l2(got, ref)
+        assert _bf16_within_1ulp(got, ref) >= 0.999, _bf16_within_1ulp(got, ref)
+
