@@ -49,9 +49,24 @@ def log(out, rec):
     print(json.dumps(rec), flush=True)
 
 
-def load_groups(path, idx, row_cap, summary=None):
+def _summary_sha(summary, path):
+    """round0.summary.json "sha256": a string, or a dict keyed by the file-name suffix after 'round0'
+    ('.rows.jsonl', '-val.rows.jsonl', ...)."""
+    want = json.loads(Path(summary).read_text()).get("sha256")
+    if isinstance(want, dict):
+        name = Path(path).name
+        hits = [v for k, v in want.items() if name.endswith(k) and name[:-len(k)].endswith("round0")]
+        if len(hits) != 1:
+            raise SystemExit(f"{summary}: no unique sha256 entry for {name} in {sorted(want)}")
+        want = hits[0]
+    return want
+
+
+def load_groups(path, idx, row_cap, summary=None, val=False):
     """Rows + meta -> groups [[pos, neg, ...], ...] with every 14:20 loader assert. Legacy pairs files (no 'group' in
-    meta) load as consecutive (pos, neg) groups."""
+    meta) load as consecutive (pos, neg) groups. val=True (round0-val.rows.jsonl): weights are 0 and a task holds up to
+    3 solves and 5 fails, so groups are per task, need >= 1 pos and >= 1 neg, and weight sign / group shape / code_span
+    are not checked (val is mean-token lbar only)."""
     path = Path(path)
     raw = path.read_bytes()
     rows = [json.loads(l) for l in raw.decode().splitlines() if l.strip()]
@@ -60,7 +75,7 @@ def load_groups(path, idx, row_cap, summary=None):
     if len(meta) != len(rows):
         raise SystemExit(f"{path}: {len(rows)} rows / {len(meta)} meta entries")
     if summary is not None:
-        want = json.loads(Path(summary).read_text()).get("sha256")
+        want = _summary_sha(summary, path)
         got = hashlib.sha256(raw).hexdigest()
         if want != got:
             raise SystemExit(f"{path}: rows sha256 {got} != summary {want}")
@@ -70,21 +85,22 @@ def load_groups(path, idx, row_cap, summary=None):
         role = ("pos" if i % 2 == 0 else "neg") if legacy else m.get("role")
         w = float(m["weight"])
         n = len(r["input_ids"]) - int(r["loss_start"])
-        if m.get("role") != role or role not in ("pos", "neg") or (w > 0) != (role == "pos") or w == 0:
+        if m.get("role") != role or role not in ("pos", "neg") or (not val and ((w > 0) != (role == "pos") or w == 0)):
             raise SystemExit(f"{path} row {i}: role {m.get('role')} / weight {w} inconsistent")
         if len(r["input_ids"]) > row_cap:
             raise SystemExit(f"{path} row {i}: {len(r['input_ids'])} ids > row cap {row_cap}")
         if "tokens" in m and int(m["tokens"]) != n:
             raise SystemExit(f"{path} row {i}: meta tokens {m['tokens']} != len(input_ids) - loss_start = {n}")
         span = m.get("code_span")
-        if not legacy and role == "neg":
+        if not legacy and not val and role == "neg":
             if r["input_ids"][-1] == EOS:
                 raise SystemExit(f"{path} row {i}: negative ends with EOS")
             if span is None or not (0 <= span[0] < span[1] <= n):
                 raise SystemExit(f"{path} row {i}: negative code_span {span} not inside [0, {n})")
         key = T.tokens_hex(r["input_ids"][:-1])
         row = {"i": i, "input_ids": r["input_ids"], "loss_start": int(r["loss_start"]), "weight": w, "role": role,
-               "task": m.get("task"), "group": (i // 2) if legacy else int(m["group"]),
+               "task": m.get("task"),
+               "group": (i // 2) if legacy else (m.get("task") if val else int(m["group"])),
                "code_span": tuple(span) if span is not None else None, "entry": idx.get(key)}
         if row["entry"] is None:
             missing.append(i)
@@ -94,7 +110,15 @@ def load_groups(path, idx, row_cap, summary=None):
             groups.append([row])
         else:
             groups[-1].append(row)
-    for g in groups:
+    if val:
+        tasks = {}
+        for row in out:
+            tasks.setdefault(row["task"], []).append(row)
+        groups = list(tasks.values())
+        for g in groups:
+            if not any(x["role"] == "pos" for x in g) or not any(x["role"] == "neg" for x in g):
+                raise SystemExit(f"{path}: val task {g[0]['task']} needs >= 1 solve and >= 1 fail")
+    for g in ([] if val else groups):
         if g[0]["role"] != "pos" or not 1 <= len(g) - 1 <= 3 or any(x["role"] != "neg" for x in g[1:]):
             raise SystemExit(f"{path}: group {g[0]['group']} is not one pos followed by 1-3 negs")
     if missing:
@@ -228,7 +252,7 @@ def main():
     else:
         idx = T.index_entries(*roots)
         groups = load_groups(a.data, idx, a.row_cap, a.summary)
-        val_groups = load_groups(a.val, idx, a.row_cap)
+        val_groups = load_groups(a.val, idx, a.row_cap, a.summary, val=True)
     rows = [r for g in groups for r in g]
     if a.init and Path(a.init).exists():
         lora = T.tensors_to_lora(T.load_tensors(a.init), model.layers, sites)
