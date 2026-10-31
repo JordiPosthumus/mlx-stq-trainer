@@ -146,7 +146,8 @@ def _check(table, grads):
         errs.setdefault(NAMES[i], []).append(e)
         if e > BAR:
             print(f"  {NAMES[i]}: analytic {an:.6e} fd ladder {[f'{fd:.6e}' for fd in fds]} |g| {gn:.3e} "
-                  f"(|<g,d>|/|g| = {abs(an) / gn:.2e}, random-direction expectation {1 / np.sqrt(d.size):.2e})")
+                  f"(|<g,d>|/|g| = {abs(an) / gn if gn else float('nan'):.2e}, "
+                  f"random-direction expectation {1 / np.sqrt(d.size):.2e})")  # gn = 0 when a defect zeroes a grad
     return {k: max(v) for k, v in errs.items()}
 
 

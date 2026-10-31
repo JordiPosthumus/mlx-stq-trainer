@@ -204,7 +204,8 @@ def main():
     ap.add_argument("--groups-per-step", "--pairs-per-step", dest="groups_per_step", type=int, default=8)
     ap.add_argument("--max-epochs", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=0)
-    ap.add_argument("--eval-every", type=int, default=4)
+    ap.add_argument("--eval-every", type=int, default=0,
+                    help="0 (default, round-0 14:45): eval at step 0, mid-epoch and end of each epoch only")
     ap.add_argument("--row-cap", type=int, default=6144)
     ap.add_argument("--smoke-cache", type=int, default=0)
     ap.add_argument("--attempt", default=os.environ.get("KFORGE_ATTEMPT", "0"))
@@ -329,7 +330,8 @@ def main():
             log(out, rec)
             end_of_epoch = s0 + a.groups_per_step >= len(groups)
             last = bool(a.max_steps and step >= a.max_steps)
-            if step % a.eval_every == 0 or end_of_epoch or last:
+            mid_epoch = (s0 // a.groups_per_step + 1) == max(1, steps_per_epoch // 2)
+            if (a.eval_every and step % a.eval_every == 0) or mid_epoch or end_of_epoch or last:
                 v = val_eval(model, val_groups, lora, scale)
                 dm = delivery_margin(groups, dbar_pos, dbar_neg) if a.objective == "gaw" else None
                 d = save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "cursor": s0 + len(chunk),
