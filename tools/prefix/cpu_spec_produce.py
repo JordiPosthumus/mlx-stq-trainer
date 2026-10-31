@@ -38,6 +38,8 @@ def main():
     ap.add_argument("--run-id", required=True)
     ap.add_argument("--host-id", required=True)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--start-floor-gb", type=float, default=40.0)
+    ap.add_argument("--stop-floor-gb", type=float, default=20.0)
     a = ap.parse_args()
     sys.path.insert(0, os.path.expanduser(a.spec))
     sys.path.insert(0, os.path.expanduser(a.prefix_src))
@@ -74,7 +76,8 @@ def main():
                "torch": torch.__version__, "device": f"cpu ({platform.machine()}, {platform.mac_ver()[0]})",
                "engram_rows": "verified sidecars from the release tables / proven-equal sushi container",
                "use": "Mac trainer only, training rows only (review F1-F4 open)"}
-    writer = MlxPrefixWriter(a.out, binding, run_id=a.run_id, host_id=a.host_id, producer="dsv41-cpu")
+    writer = MlxPrefixWriter(a.out, binding, run_id=a.run_id, host_id=a.host_id, producer="dsv41-cpu",
+                             start_floor_gb=a.start_floor_gb, stop_floor_gb=a.stop_floor_gb)
     out = Path(os.path.expanduser(a.out))
     logf = (out / f"produce-{a.run_id}.log").open("a")
 
