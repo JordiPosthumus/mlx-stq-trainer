@@ -277,7 +277,7 @@ class Layer:
         t0 = _tick("fwd_moe_routed", t0)
         outs, moe_outs = [], []
         for r in range(n):
-            h_mid, post2, comb2, _ = mids[r]
+            h_mid, post2, comb2 = mids[r][:3]
             moe_out = (routed[r] + shared_expert(W, xfs[r], lora, self.scale).astype(mx.float32)).astype(xfs[r].dtype)
             outs.append(F2(moe_out, h_mid, post2, comb2))
             ev(outs[-1], moe_out)
