@@ -66,7 +66,15 @@ CAPACITY_SHA = {"perm": "e1e98c394eeb3ef34b9e0d5df0509231f159ce3070ebc99d4196f91
                 "offline_groups": "f589b189b6b5f57dca8b9dbe5343c43fbf2651c08b128f0906dfa10232353c21",
                 "offline_heldout": "56c09bc22ce6064036eab0e57f4f45cfa28128f926df96f19a8923835699091c",
                 "armc": "341afba27123b1f959a23212e1c34c91aa6875b460d4e31dea79db2a2cb2da5b",
-                "select": None, "init": None}
+                "select": "310866d494738b6258adceb4a52401dee5a4f449f576aff354406e308a45a373",
+                "init": None}
+# PLAN_C1 v2 G8: the all-134 selections are suite-only / S-full candidates; the screen preset refuses them by sha
+CAPACITY_REFUSED_SELECT = {
+    "aa6b39529a1fb0343b66b3bb2f6b27b837b92331d7dae798c7e2d5fa3a76196e": "c1-experts-full-countbased.json (all 134)",
+    "f05a397ac8fb60887a87b42177e502775c929a283340f6fe41c026e0f7b1318e": "select_experts topn 22, all 134 (the suite's)"}
+# arm A's optimizer: stqtrain.clip_and_adam defaults, which the driver uses unchanged
+CAPACITY_OPT = {"clip": 1.0, "b1": 0.9, "b2": 0.999, "eps": 1e-8}
+CAPACITY_INIT_REC = {"seed": 1031, "rank": 16, "sites": ["xexp"], "drawn_by": "stqtrain.init_lora"}
 ROUND0B_THRESHOLDS = {"d_min": 0.025, "d_incorrect_min": 0.0125, "p_min": -0.005, "dval_min": 0.0, "pval_min": -0.02,
                       "undosed_max": 0.005, "p_val_max": 0.10, "ub_max": 0.005}  # PLAN_ROUND0B_v3.1 section 3.5
 EOS = 1
@@ -386,6 +394,22 @@ def capacity_preset(a):
     if unset:
         raise SystemExit(f"--capacity refuses: CAPACITY_SHA {unset} not pre-registered yet (freeze S-off / draw the init, "
                          f"log their sha, set them in the pin)")
+    if a.expert_select and Path(a.expert_select).exists():
+        got = T.file_sha256(a.expert_select)
+        if got in CAPACITY_REFUSED_SELECT:
+            raise SystemExit(f"--capacity refuses the suite-only selection {CAPACITY_REFUSED_SELECT[got]} ({got})")
+    import inspect
+    opt = {k: v.default for k, v in inspect.signature(T.clip_and_adam).parameters.items() if k in CAPACITY_OPT}
+    if opt != CAPACITY_OPT:
+        raise SystemExit(f"--capacity refuses optimizer {opt}: arm A's {CAPACITY_OPT}")
+    if a.init and Path(str(a.init) + ".json").exists():
+        rec = json.loads(Path(str(a.init) + ".json").read_text())
+        bad = {k: rec.get(k) for k, v in CAPACITY_INIT_REC.items() if rec.get(k) != v}
+        if bad or rec.get("experts_select_sha256") != CAPACITY_SHA["select"]:
+            raise SystemExit(f"--capacity refuses init record {bad or rec.get('experts_select_sha256')}: want "
+                             f"{CAPACITY_INIT_REC} drawn for select {CAPACITY_SHA['select']}")
+    elif a.init:
+        raise SystemExit(f"--capacity refuses --init {a.init}: no .json record next to it")
     for key, path in (("select", a.expert_select), ("init", a.init), ("val_guard", a.val_guard_tasks),
                       ("offline_groups", a.offline_groups), ("offline_heldout", a.offline_heldout),
                       ("armc", a.offline_armc)):
@@ -505,6 +529,16 @@ def xexp_dose(old, new, counts):
     return out
 
 
+def b_step_mean(old, new, grads, lr):
+    """PLAN_C1 v2 3'(ii): for every B factor whose summed gradient is non-zero, mean_elements |new - old| / lr; and the
+    median over them (Adam's first step ~ lr * sign(g), so ~1 unless eps-dominated)."""
+    if not lr:
+        return None
+    per = {k: float(np.mean(np.abs(new[k].astype(np.float64) - old[k].astype(np.float64)))) / lr
+           for k in sorted(old) if k.endswith("lora_b") and np.any(grads[k])}
+    return {"median": float(np.median(list(per.values()))) if per else None, "n": len(per), "per_tensor": per}
+
+
 def update_ratio(old, new, lr):
     """PLAN_ROUND0B_v3.1 6.1 #6b: per-tensor median_elements |new - old| / lr, plus the median / min / max over
     tensors (offline criterion 3 compares the median at steps 1-2 between arms A and B)."""
@@ -543,7 +577,11 @@ def offline_reads(model, groups, heldout, lora, scale, ref, swapped):
     def rows_of(gs):
         rr = [r for g in gs for r in g]
         return _code_rows(rr, {row_id(r): model.logprob(r, lora, scale) for r in rr}, ref)
-    tr_rows, ho_rows = rows_of(groups), rows_of(heldout)
+    return offline_aggregate(rows_of(groups), rows_of(heldout), swapped)
+
+
+def offline_aggregate(tr_rows, ho_rows, swapped):
+    """The pure aggregation half of offline_reads (PLAN_C1 v2 G9 reproduces the 0b arms' saved reads with it)."""
     by = {}
     for r in tr_rows:
         by.setdefault(r["task"], []).append(r)
@@ -926,6 +964,8 @@ def main():
     opt = T.new_opt(T.lora_to_tensors(lora))
     # every LoRA B == 0 at the start -> the model IS the reference; round 0b's step-1 sanity requires c_r == 0.0 exactly
     init_b_zero = all(not np.any(v) for k, v in T.lora_to_tensors(lora).items() if k.endswith("lora_b"))
+    if a.capacity and not init_b_zero:
+        raise SystemExit("--capacity refuses an init with B != 0 (the step-1 c_r == 0.0 sanity stop needs B = 0)")
     meta = {"env": env, "tier": tier, "args": vars(a), "init_sha256": init_sha, "entries": receipt,
             "groups": len(groups), "rows": len(rows),
             "val_groups": len(val_groups), "val_guard": vguard, "attempt": a.attempt, "expert_select": xsel_rec,
@@ -988,16 +1028,18 @@ def main():
                     stop = f"divergence: {e}"
                     break
                 upd = update_ratio(params, new_params, a.lr)
+                bstep = b_step_mean(params, new_params, acc, a.lr) if step < 2 else None
                 xdose = xexp_dose(params, new_params, info.get("xexp_counts")) if xsel is not None else None
                 lora = T.tensors_to_lora(new_params, model.layers, sites)
                 step += 1
                 rec = {"event": "step", "step": step, "epoch": epoch, "loss": info["loss"] / len(chunk),
                        "term_ipo": info["ipo"] / len(chunk), "term_anchor": info["anchor"] / len(chunk),
-                       "grad_norm": st["grad_norm"], "clip_scale": st["clip_scale"], "tokens": toks,
+                       "grad_norm": st["grad_norm"], "clip_scale": st["clip_scale"],
+                       "clip_fired": bool(st["clip_scale"] < 1.0), "tokens": toks,
                        "route_flips_recompute": 0, "h_mean": info["h_mean"], "pairs": info["pairs"],
                        "c_pos_mean": info["c_pos_mean"], "c_neg_mean": info["c_neg_mean"],
                        "anchor_rows_active": info["anchor_on"], "coupled_rows": info["coupled"],
-                       "update_over_lr": upd, "producer_mix": info["mix"], "xexp_dose": xdose,
+                       "update_over_lr": upd, "b_step_mean_over_lr": bstep, "producer_mix": info["mix"], "xexp_dose": xdose,
                        "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
                        "t_expert_read_s": block.STATS["t_read"] - st0["t_read"],
                        "t_expert_decode_s": block.STATS["t_decode"] - st0["t_decode"],

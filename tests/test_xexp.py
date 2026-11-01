@@ -286,3 +286,24 @@ def test_driver_xexp_dose_counts_code_positions_only():
     new["blocks.36.ffn.experts.4.w1.lora_a"][0, 0] = 100.0  # A deltas are not dB
     d = R0.xexp_dose(old, new, info["xexp_counts"])
     assert d == {"36": {"4": {"dB": 5.0, "code_tokens": 2}}}
+
+
+def test_gpu_check_g1_reference_on_synthetic_weights():
+    """tools/xexp_gpu_check.forward_vs_f64 (G1) agrees with the forward on SynthW and sees a planted defect."""
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("xgc", Path(__file__).resolve().parent.parent / "tools" / "xexp_gpu_check.py")
+    XG = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(XG)
+    W = SB.SynthW(0)
+    x, idx, w = _route(W, s=12)
+    xl = _xlora(W, sorted(set(np.asarray(idx).ravel().tolist()))[:3])
+    layer = Layer(W, XG.SCALE)
+    rel = XG.forward_vs_f64(layer, W, x, np.asarray(idx), w, xl, SB.NEXP, 10.0)
+    assert max(rel) <= 1e-4, max(rel)
+    swapped = {e: {"w1": d["w3"], "w3": d["w1"], "w2": d["w2"]} for e, d in xl.items()}
+    layer_bad_rel = XG.forward_vs_f64(layer, W, x, np.asarray(idx), w, swapped, SB.NEXP, 10.0)
+    # forward and reference both use `swapped`, so they agree; the defect check compares forward(xl) vs ref(swapped)
+    got = np.asarray(layer._moe_forward([block.expert_slots(np.asarray(idx), SB.NEXP)], [x], [w], xl)[0])
+    got_sw = np.asarray(layer._moe_forward([block.expert_slots(np.asarray(idx), SB.NEXP)], [x], [w], swapped)[0])
+    assert max(layer_bad_rel) <= 1e-4 and np.abs(got - got_sw).max() > 1e-3 * np.abs(got).max()

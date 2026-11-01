@@ -2,7 +2,7 @@
 refuses any other value / site / missing file / wrong sha, and refuses to run while S-off or the init sha is not yet
 pre-registered (CAPACITY_SHA None). CPU, no model."""
 import argparse
-import copy
+import json
 
 import pytest
 
@@ -24,6 +24,9 @@ def _ns(tmp, **over):
              delivery_span=None, producer="dsv41-cpu", smoke_cache=None, sites="xexp",
              **{k: None for k in R0.CAPACITY_PREREG})
     d.update(over)
+    rec = {"seed": 1031, "rank": 16, "sites": ["xexp"], "drawn_by": "stqtrain.init_lora",
+           "experts_select_sha256": T.file_sha256(files["select"])}
+    (tmp / "init.txt.json").write_text(json.dumps(rec))
     shas = {"select": T.file_sha256(files["select"]), "init": T.file_sha256(files["init"]),
             "val_guard": T.file_sha256(files["guard"]), "offline_groups": T.file_sha256(files["groups"]),
             "offline_heldout": T.file_sha256(files["heldout"]), "armc": T.file_sha256(files["armc"]),
@@ -94,6 +97,45 @@ def test_capacity_refuses_until_select_and_init_are_preregistered(tmp_path, monk
         R0.capacity_preset(a)
 
 
-def test_shipped_pin_refuses_today():
-    """The committed CAPACITY_SHA has select / init unset: the shipped pin cannot run a screen until they are logged."""
-    assert R0.CAPACITY_SHA["select"] is None and R0.CAPACITY_SHA["init"] is None
+def test_shipped_pin_pins_s_off_and_refuses_until_init():
+    """The committed pin holds the S-off sha (the trainer-consumed file, 88 ids == cf4c9ab5's) and no init sha yet."""
+    assert R0.CAPACITY_SHA["select"] == "310866d494738b6258adceb4a52401dee5a4f449f576aff354406e308a45a373"
+    assert R0.CAPACITY_SHA["init"] is None
+
+
+@pytest.mark.parametrize("refused", sorted(R0.CAPACITY_REFUSED_SELECT))
+def test_capacity_refuses_the_all134_selections(tmp_path, monkeypatch, refused):
+    a, shas, files = _ns(tmp_path)
+    monkeypatch.setattr(R0, "CAPACITY_SHA", shas)
+    monkeypatch.setattr(R0.T, "file_sha256", lambda p, _f=R0.T.file_sha256: refused if str(p) == a.expert_select else _f(p))
+    with pytest.raises(SystemExit, match="suite-only"):
+        R0.capacity_preset(a)
+
+
+@pytest.mark.parametrize("field,val", [("seed", 1032), ("rank", 64), ("sites", ["wq_a"]), ("drawn_by", "x"),
+                                       ("experts_select_sha256", "0" * 64)])
+def test_capacity_refuses_a_wrong_init_record(tmp_path, monkeypatch, field, val):
+    a, shas, _ = _ns(tmp_path)
+    p = tmp_path / "init.txt.json"
+    rec = json.loads(p.read_text())
+    rec[field] = val
+    p.write_text(json.dumps(rec))
+    monkeypatch.setattr(R0, "CAPACITY_SHA", shas)
+    with pytest.raises(SystemExit, match="init record"):
+        R0.capacity_preset(a)
+
+
+def test_capacity_refuses_init_without_record(tmp_path, monkeypatch):
+    a, shas, _ = _ns(tmp_path)
+    (tmp_path / "init.txt.json").unlink()
+    monkeypatch.setattr(R0, "CAPACITY_SHA", shas)
+    with pytest.raises(SystemExit, match="no .json record"):
+        R0.capacity_preset(a)
+
+
+def test_capacity_refuses_changed_optimizer_defaults(tmp_path, monkeypatch):
+    a, shas, _ = _ns(tmp_path)
+    monkeypatch.setattr(R0, "CAPACITY_SHA", shas)
+    monkeypatch.setattr(R0, "CAPACITY_OPT", dict(R0.CAPACITY_OPT, clip=0.5))
+    with pytest.raises(SystemExit, match="optimizer"):
+        R0.capacity_preset(a)

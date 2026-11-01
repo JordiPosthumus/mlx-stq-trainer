@@ -48,6 +48,35 @@ def xlora_for(W, experts, seed, b_sd):
     return out
 
 
+def forward_vs_f64(layer, W, xf, idx_r, w_r, xl, nexp, lim, scale=SCALE):
+    """G1: per (token, expert slot) rel L2 of Layer._moe_forward (one slot at a time) vs a float64 reference (base
+    projections from MLX f32 on fp32 inputs, LoRA deltas / clamp / silu / route weight / down delta in float64)."""
+    rel, memo = [], {}
+    xn = np.asarray(xf, np.float64)
+    w_np = np.asarray(w_r, np.float64)
+    for j in range(idx_r.shape[1]):
+        sl = [block.expert_slots(idx_r[:, j:j + 1], nexp)]
+        got = np.asarray(layer._moe_forward(sl, [xf], [w_r[:, j:j + 1]], xl)[0], np.float64)
+        for t in range(xn.shape[0]):
+            e = int(idx_r[t, j])
+            if e not in memo:
+                memo[e] = W.expert(e)
+            ms = memo[e]
+
+            def lin(i, v):
+                base = np.asarray(ms[i].f32(mx.array(v.astype(np.float32))), np.float64)
+                if e not in xl:
+                    return base
+                A_, B_ = (np.asarray(q, np.float64) for q in xl[e][block.XPROJ[i]])
+                return base + scale * ((v @ A_) @ B_)
+            gate, up = lin(0, xn[t:t + 1]), lin(1, xn[t:t + 1])
+            gate = np.where(gate < lim, gate, lim)
+            up = np.clip(up, -lim, lim)
+            ref = lin(2, (gate / (1 + np.exp(-gate))) * up * w_np[t, j])[0]
+            rel.append(float(np.linalg.norm(got[t] - ref) / max(np.linalg.norm(ref), 1e-30)))
+    return rel
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pack", required=True)
@@ -151,14 +180,18 @@ def main():
         gref = np.asarray(ga)
         if gm.shape == gref.shape:
             planted.append(float(np.abs(gm - gref).max() / max(np.abs(gref).max(), 1e-12)))
+    _, _, xg_now = layer._moe_backward(slots, [x], [mx.ones_like(w)], [cot], xl)  # planted: route weight dropped
+    nw = [float(np.abs(np.asarray(xg_now[0][e][p][i]) - np.asarray(ga)).max() / max(np.abs(np.asarray(ga)).max(), 1e-12))
+          for (e, p, i), ga in zip(keys, auto)]
     res["autodiff"] = {"layer": L, "experts": chosen, "max_rel": max(ad), "PASS": max(ad) <= 1e-4,
                        "planted_w1w3_swap_min_rel": min(planted) if planted else None,
-                       "planted_caught": bool(planted) and min(planted) > 1e-2}
+                       "planted_no_route_weight_max_rel": max(nw),
+                       "planted_caught": bool(planted) and min(planted) > 1e-2 and max(nw) > 1e-2}
 
     def loss(xl2):
         return float(np.sum(np.asarray(layer._moe_forward(slots, [x], [w], xl2)[0], np.float64)
                             * np.asarray(cot, np.float64)))
-    fd = []
+    fd, sg = [], []
     for e, p, i in keys:
         base_t = np.asarray(xl[e][p][i], np.float32)
         dv = g.standard_normal(base_t.shape).astype(np.float32)
@@ -169,13 +202,35 @@ def main():
                                                                              else 0)) for ii, t in enumerate(ab))
                               for pp, ab in pd.items()} for ee, pd in xl.items()})
         an = float(np.sum(np.asarray(xg[0][e][p][i], np.float64) * dv))
-        errs = [abs((at(1, eps) - at(-1, eps)) / (2 * eps) - an) / max(abs(an), 1e-3) for eps in (3e-3, 1e-2)]
-        fd.append(min(errs))
-    res["fd"] = {"median_rel": float(np.median(fd)), "max_rel": float(max(fd)), "PASS": max(fd) <= 3e-3}
+        best = None
+        for eps in (3e-3, 1e-2):
+            fdv = (at(1, eps) - at(-1, eps)) / (2 * eps)
+            rel = abs(fdv - an) / max(abs(an), 1e-3)
+            if best is None or rel < best[0]:
+                best = (rel, fdv)
+        fd.append(best[0])
+        sg.append(bool(np.sign(best[1]) == np.sign(an)))
+    # PLAN_C1 v2 G5: median <= 1e-3, max <= 1e-2, every sign agrees
+    res["fd"] = {"median_rel": float(np.median(fd)), "max_rel": float(max(fd)), "signs_agree": all(sg),
+                 "PASS": float(np.median(fd)) <= 1e-3 and max(fd) <= 1e-2 and all(sg)}
 
-    # determinism: one real layer fwd + bwd twice with nonzero xexp
+    # G1: nonzero-B forward vs an f64 reference per (token, expert slot), on a REAL row's FFN input at layer L
     r = rows[0]
     h, pre, state = T.load_entry(r["entry"], len(r["input_ids"]) - 1)
+    lay0 = Layer(W, SCALE)
+    _, _, st0 = lay0.forward([h], [pre], {}, state)
+    xf = st0["ffn_side"][0][2].astype(mx.float32)[:64]
+    idx_r = np.asarray(st0["idx"][0])[:64]
+    w_r = st0["w"][0].astype(mx.float32)[:64]
+    exps = sorted(set(idx_r.ravel().tolist()))
+    xg1 = xlora_for(W, [e for e in exps if e in sel.get(L, [])][:6] or exps[:6], 17, 0.05)
+    nexp = W.config["n_routed_experts"]
+    lim = float(W.config["swiglu_limit"])
+    rel = forward_vs_f64(lay0, W, xf, idx_r, w_r, xg1, nexp, lim)
+    res["g1_forward_f64"] = {"layer": L, "row": r["i"], "pairs": len(rel), "adapted_experts": sorted(xg1),
+                             "max_rel_l2": max(rel), "median_rel_l2": float(np.median(rel)), "PASS": max(rel) <= 1e-3}
+
+    # determinism: one real layer fwd + bwd twice with nonzero xexp
     lo = {block.XEXP: xlora_for(W, sel.get(L, chosen), 7, 0.02)}
     outs = []
     for _ in range(2):
@@ -193,7 +248,8 @@ def main():
             for i in (0, 1):
                 same &= _same(g1[block.XEXP][e][p][i], g2[block.XEXP][e][p][i])
     res["determinism"] = {"layer": L, "row": r["i"], "PASS": bool(same)}
-    keys_ = [k for k in ("zero_b", "zero_b_vs_pin", "batch_equiv_rpp2", "autodiff", "fd", "determinism") if k in res]
+    keys_ = [k for k in ("zero_b", "zero_b_vs_pin", "batch_equiv_rpp2", "g1_forward_f64", "autodiff", "fd", "determinism")
+             if k in res]
     res["PASS"] = all(res[k]["PASS"] for k in keys_) and res["autodiff"]["planted_caught"]
     res["seconds"] = round(time.time() - t0, 1)
     Path(a.out).write_text(json.dumps(res, indent=1))
