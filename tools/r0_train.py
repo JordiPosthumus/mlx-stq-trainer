@@ -425,6 +425,8 @@ def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False)
 def update_ratio(old, new, lr):
     """PLAN_ROUND0B_v3.1 6.1 #6b: per-tensor median_elements |new - old| / lr, plus the median / min / max over
     tensors (offline criterion 3 compares the median at steps 1-2 between arms A and B)."""
+    if not lr:
+        return None  # lr 0 (test fixtures): no ratio
     per = {k: float(np.median(np.abs(new[k].astype(np.float64) - old[k].astype(np.float64)))) / lr for k in sorted(old)}
     vals = list(per.values())
     return {"median": float(np.median(vals)), "min": float(np.min(vals)), "max": float(np.max(vals)), "per_tensor": per}
@@ -964,6 +966,7 @@ def main():
                 if stop:
                     break
                 params = T.lora_to_tensors(lora)
+                old_params = params
                 try:
                     params, opt, st = T.clip_and_adam(params, acc, len(chunk), opt, lr=a.lr)
                 except FloatingPointError as e:
@@ -976,7 +979,7 @@ def main():
                        **{f"term_{k}": v / len(chunk) for k, v in terms.items()}, "grad_norm": st["grad_norm"],
                        "clip_scale": st["clip_scale"], "tokens": toks, "route_flips_recompute": 0,
                        "train_pos_dbar_preupdate": float(np.mean(pos_dbar)) if pos_dbar else None,
-                       "producer_mix": mix,
+                       "producer_mix": mix, "update_over_lr": update_ratio(old_params, params, a.lr),
                        "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
                        "t_expert_read_s": block.STATS["t_read"] - st0["t_read"],
                        "t_expert_decode_s": block.STATS["t_decode"] - st0["t_decode"],

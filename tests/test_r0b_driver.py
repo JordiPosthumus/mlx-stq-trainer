@@ -667,3 +667,19 @@ def test_arm_c_gradient_matches_its_written_loss(tmp_path, monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "_total_loss",
                         lambda fm_, gs, lo, sc, rf, lam=1.0: _armc_loss(fm_, gs, lo, sc, rf, a._armc_swap, lam))
     assert _fd_check(groups, fm, lora, ref, acc) <= 1e-3
+
+
+def test_offline_arm_b_gaw_reads_and_update_logging(tmp_path, monkeypatch):
+    """Offline arm B = round-0 GAW on the same subset: it runs the same reads (report-only) and logs update/lr per step
+    (offline criterion 3 compares (A)'s and (B)'s median |dtheta|/lr at steps 1-2)."""
+    F._write_rows(tmp_path, n_groups=10, negs=(1, 2, 3), pos_spans=True)
+    extra = _offline_files(tmp_path, [0, 2, 3, 5, 6, 8], [1, 4, 7, 9])
+    argv = _argv(tmp_path, extra + F.FLAGS + ["--neg-mask-spans"], gps=2, epochs=2, lr="1e-1")
+    argv[argv.index("ipo_code")] = "gaw"
+    _main(monkeypatch, argv)
+    out = tmp_path / "run"
+    st = [e for e in _log(out) if e["event"] == "step"]
+    assert len(st) == 6 and all("per_tensor" in e["update_over_lr"] for e in st)
+    rd = json.loads((out / "offline.json").read_text())
+    assert rd["objective"] == "gaw" and rd["heldout"]["groups"] == 4
+    assert not (out / "JUDGED").exists() and not (out / "export").exists()
