@@ -1,0 +1,167 @@
+"""GPU validation of the per-expert LoRA site `xexp` on the REAL pack (coordinator 2026-11-01, c1 prerequisites):
+  zero_b      Model.logprob with every selected expert's B = 0 == no adapter, bitwise (and routes identical), on real rows
+  autodiff    per-expert dA/dB from Layer._moe_backward vs MLX autodiff of Layer._moe_forward on a REAL layer (real
+              router + real STQ experts, fp32 expert path), rtol 1e-4; a planted defect (w1/w3 grads swapped) must fail
+  fd          central FD of the same fp32 MoE loss along random directions, ladder (3e-3, 1e-2), better step <= 3e-3
+              (the MoE expert path has no activation quantization, so FD is informative here, unlike the 4-layer loss)
+  determinism one real layer forward + backward with nonzero xexp, twice: outputs + all grads bitwise
+Writes one JSON; exit 0 iff every check passes.
+  python tools/xexp_gpu_check.py --pack PACK --entries ROOT --data ROWS.jsonl --select SEL.json --out OUT.json"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+
+TREE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(TREE / "src"))
+sys.path.insert(0, str(TREE / "tools"))
+from exl3_mlx import block  # noqa: E402
+from exl3_mlx import stqtrain as T  # noqa: E402
+from exl3_mlx.block import Layer  # noqa: E402
+
+R = 16
+SCALE = 2.0
+
+
+def _np(a):
+    return np.array(a.astype(mx.float32) if a.dtype == mx.bfloat16 else a)
+
+
+def _same(a, b):
+    return a.dtype == b.dtype and a.shape == b.shape and _np(a).tobytes() == _np(b).tobytes()
+
+
+def xlora_for(W, experts, seed, b_sd):
+    g = np.random.default_rng(seed)
+    out = {}
+    for e in experts:
+        ms = W.expert(e)
+        out[e] = {p: (mx.array(g.uniform(-1, 1, (m.m.shape[0], R)).astype(np.float32) / np.sqrt(m.m.shape[0])),
+                      mx.array((b_sd * g.standard_normal((R, m.m.shape[1]))).astype(np.float32)))
+                  for p, m in zip(block.XPROJ, ms)}
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pack", required=True)
+    ap.add_argument("--entries", required=True)
+    ap.add_argument("--data", required=True)
+    ap.add_argument("--select", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--rows", type=int, default=2)
+    a = ap.parse_args()
+    import r0_train as R0
+    t0 = time.time()
+    sel = {int(L): [int(e) for e in v] for L, v in json.loads(Path(a.select).read_text()).items()}
+    model = T.Model(a.pack)
+    idx = T.index_entries(a.entries)
+    rows = [r for g in R0.load_groups(a.data, idx, 16384) for r in g if r["entry"] is not None][:a.rows]
+    res = {"rows": [r["i"] for r in rows], "select_layers": {str(L): len(v) for L, v in sel.items()}}
+
+    # zero_b: no adapter vs xexp with B = 0 on every selected expert (+ routes)
+    zero = {L: {block.XEXP: {e: {p: (A, mx.zeros_like(B)) for p, (A, B) in d.items()}
+                             for e, d in xlora_for(model.weights[L], sel.get(L, []), 1, 0.05).items()}}
+            for L in model.layers}
+    empty = {L: {} for L in model.layers}
+    zb = []
+    for r in rows:
+        lp0, lp1 = model.logprob(r, empty, SCALE), model.logprob(r, zero, SCALE)
+        r0, r1 = model.routing(r, empty, SCALE), model.routing(r, zero, SCALE)
+        zb.append(bool(np.asarray(lp0).tobytes() == np.asarray(lp1).tobytes()
+                       and all(np.array_equal(r0[L][0], r1[L][0]) and r0[L][1].tobytes() == r1[L][1].tobytes()
+                               for L in model.layers)))
+    res["zero_b"] = {"rows_bitwise": zb, "PASS": all(zb)}
+
+    # autodiff + fd on a real layer's MoE (fp32 expert path); routed inputs from the real gate
+    L = model.layers[0]
+    W = model.weights[L]
+    g = np.random.default_rng(3)
+    D = W.config["hidden_size"]
+    x = mx.array((g.standard_normal((32, D)) * 0.5).astype(np.float32))
+    idx_ = W.gate.select(W.gate.scores(x.astype(mx.bfloat16)))
+    w = block.gate_weights(W, x.astype(mx.bfloat16), idx_).astype(mx.float32)
+    routed = sorted(set(np.asarray(idx_).ravel().tolist()))
+    chosen = [e for e in sel.get(L, []) if e in routed][:2] or routed[:2]
+    xl = xlora_for(W, chosen, 5, 0.05)
+    layer = Layer(W, SCALE)
+    slots = [block.expert_slots(np.array(idx_), W.config["n_routed_experts"])]
+    cot = mx.array(g.standard_normal(x.shape).astype(np.float32))
+    _, _, xg = layer._moe_backward(slots, [x], [w], [cot], xl)
+    keys = [(e, p, i) for e in xl for p in block.XPROJ for i in (0, 1)]
+
+    def f(*ps):
+        d = {}
+        for (e, p, i), v in zip(keys, ps):
+            d.setdefault(e, {}).setdefault(p, [None, None])[i] = v
+        return (layer._moe_forward(slots, [x], [w], {e: {p: tuple(ab) for p, ab in pd.items()}
+                                                      for e, pd in d.items()})[0] * cot).sum()
+    auto = mx.grad(f, argnums=tuple(range(len(keys))))(*[xl[e][p][i] for e, p, i in keys])
+    ad = []
+    for (e, p, i), ga in zip(keys, auto):
+        gm, gref = np.asarray(xg[0][e][p][i]), np.asarray(ga)
+        ad.append(float(np.abs(gm - gref).max() / max(np.abs(gref).max(), 1e-12)))
+    swap = {"w1": "w3", "w3": "w1", "w2": "w2"}  # planted defect: w1/w3 grads exchanged
+    planted = []
+    for (e, p, i), ga in zip(keys, auto):
+        gm = np.asarray(xg[0][e][swap[p]][i])
+        gref = np.asarray(ga)
+        if gm.shape == gref.shape:
+            planted.append(float(np.abs(gm - gref).max() / max(np.abs(gref).max(), 1e-12)))
+    res["autodiff"] = {"layer": L, "experts": chosen, "max_rel": max(ad), "PASS": max(ad) <= 1e-4,
+                       "planted_w1w3_swap_min_rel": min(planted) if planted else None,
+                       "planted_caught": bool(planted) and min(planted) > 1e-2}
+
+    def loss(xl2):
+        return float(np.sum(np.asarray(layer._moe_forward(slots, [x], [w], xl2)[0], np.float64)
+                            * np.asarray(cot, np.float64)))
+    fd = []
+    for e, p, i in keys:
+        base_t = np.asarray(xl[e][p][i], np.float32)
+        dv = g.standard_normal(base_t.shape).astype(np.float32)
+        dv /= np.linalg.norm(dv)
+
+        def at(sgn, eps):
+            return loss({ee: {pp: tuple(mx.array(np.asarray(t, np.float32) + (sgn * eps * dv if (ee, pp, ii) == (e, p, i)
+                                                                             else 0)) for ii, t in enumerate(ab))
+                              for pp, ab in pd.items()} for ee, pd in xl.items()})
+        an = float(np.sum(np.asarray(xg[0][e][p][i], np.float64) * dv))
+        errs = [abs((at(1, eps) - at(-1, eps)) / (2 * eps) - an) / max(abs(an), 1e-3) for eps in (3e-3, 1e-2)]
+        fd.append(min(errs))
+    res["fd"] = {"median_rel": float(np.median(fd)), "max_rel": float(max(fd)), "PASS": max(fd) <= 3e-3}
+
+    # determinism: one real layer fwd + bwd twice with nonzero xexp
+    r = rows[0]
+    h, pre, state = T.load_entry(r["entry"], len(r["input_ids"]) - 1)
+    lo = {block.XEXP: xlora_for(W, sel.get(L, chosen), 7, 0.02)}
+    outs = []
+    for _ in range(2):
+        lay = Layer(W, SCALE)
+        o, n, st = lay.forward([h], [pre], lo, state)
+        cot_h = mx.array(np.random.default_rng(11).standard_normal(o[0].shape).astype(np.float32)).astype(o[0].dtype)
+        cot_p = mx.zeros_like(n[0])
+        dh, dp, gr = lay.backward([h], [pre], lo, state, st, [cot_h], [cot_p])
+        mx.eval(o[0], dh[0], dp[0])
+        outs.append((o[0], dh[0], dp[0], gr))
+    (o1, h1, p1, g1), (o2, h2, p2, g2) = outs
+    same = _same(o1, o2) and _same(h1, h2) and _same(p1, p2)
+    for e in g1[block.XEXP]:
+        for p in block.XPROJ:
+            for i in (0, 1):
+                same &= _same(g1[block.XEXP][e][p][i], g2[block.XEXP][e][p][i])
+    res["determinism"] = {"layer": L, "row": r["i"], "PASS": bool(same)}
+    res["PASS"] = all(res[k]["PASS"] for k in ("zero_b", "autodiff", "fd", "determinism")) and res["autodiff"]["planted_caught"]
+    res["seconds"] = round(time.time() - t0, 1)
+    Path(a.out).write_text(json.dumps(res, indent=1))
+    print(json.dumps(res))
+    sys.exit(0 if res["PASS"] else 1)
+
+
+if __name__ == "__main__":
+    main()
