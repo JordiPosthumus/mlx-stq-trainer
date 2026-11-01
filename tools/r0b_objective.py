@@ -21,21 +21,63 @@ TAU = 0.05         # 1 / (2 beta), beta = 10
 ANCHOR_LAMBDA = 1.0
 
 
+def norm_spans(span):
+    """One span (a, b) or a list of spans [[a, b], ...] (round 1: meta code_spans_nocomment) -> [(a, b), ...]."""
+    if span is None or len(span) == 0:
+        raise ValueError("no code span")
+    if len(span) == 2 and all(isinstance(x, (int, np.integer)) for x in span):
+        return [(int(span[0]), int(span[1]))]
+    return [(int(x[0]), int(x[1])) for x in span]
+
+
+def check_spans(spans, n, inside=None):
+    """Sorted, non-empty, non-overlapping, within [0, n) (and inside the span `inside` when given); raises."""
+    prev = None
+    lo, hi = (0, n) if inside is None else (int(inside[0]), int(inside[1]))
+    for a, b in spans:
+        if not (0 <= lo <= a < b <= hi <= n) or (prev is not None and a < prev):
+            raise ValueError(f"spans {spans} not sorted / non-empty / disjoint inside [{lo}, {hi}) of {n}")
+        prev = b
+
+
 def code_c(logp, ref, span):
-    """c_r over the frozen code span [a, b) (offsets into the supervised tokens), float64."""
-    a, b = int(span[0]), int(span[1])
-    if not 0 <= a < b <= len(logp) or len(ref) != len(logp):
-        raise ValueError(f"code span {span} outside the {len(logp)} supervised tokens (or ref length {len(ref)})")
-    d = np.asarray(logp, np.float64)[a:b] - np.asarray(ref, np.float64)[a:b]
+    """c_r = mean log-ratio over C_r, float64. C_r is the frozen code span [a, b) (offsets into the supervised tokens)
+    or, round 1, the union of the comment-free spans (a list of [a, b))."""
+    spans = norm_spans(span)
+    if len(ref) != len(logp):
+        raise ValueError(f"ref length {len(ref)} != {len(logp)} supervised tokens")
+    try:
+        check_spans(spans, len(logp))
+    except ValueError as e:
+        raise ValueError(f"code span {span} outside the {len(logp)} supervised tokens: {e}") from None
+    if len(spans) == 1:  # the round-0b path, unchanged arithmetic
+        a, b = spans[0]
+        d = np.asarray(logp, np.float64)[a:b] - np.asarray(ref, np.float64)[a:b]
+        return float(d.mean())
+    lp, rf = np.asarray(logp, np.float64), np.asarray(ref, np.float64)
+    d = np.concatenate([lp[a:b] - rf[a:b] for a, b in spans])
     return float(d.mean())
 
 
-def group_terms(c_p, c_ns, tau=TAU, lam=ANCHOR_LAMBDA):
-    """One group's loss and dL/dc for its positive and each negative (unnormalised; the step divides by groups)."""
+def group_terms(c_p, c_ns, tau=TAU, lam=ANCHOR_LAMBDA, weights=None):
+    """One group's loss and dL/dc for its positive and each negative (unnormalised; the step divides by groups).
+    weights=None: omega_j = 1/k (round 0b, unchanged arithmetic). Round 1: weights = omega_j, which must be positive
+    and sum to 1 (pair_weight_j / sum pair_weight): L = sum omega_j (h_j - tau)^2 + lambda max(0, -c_p)."""
     k = len(c_ns)
     if k < 1:
         raise ValueError("a group needs at least one negative")
     hs = [c_p - c for c in c_ns]
+    if weights is not None:
+        w = [float(x) for x in weights]
+        if len(w) != k or any(not x > 0 for x in w) or abs(sum(w) - 1.0) > 1e-12:
+            raise ValueError(f"pair weights {weights} must be {k} positive values summing to 1")
+        ipo = sum(wj * (h - tau) ** 2 for wj, h in zip(w, hs))
+        anchor_on = c_p < 0.0
+        anchor = lam * max(0.0, -c_p)
+        d_p = sum(2.0 * wj * (h - tau) for wj, h in zip(w, hs)) - (lam if anchor_on else 0.0)
+        d_ns = [-2.0 * wj * (h - tau) for wj, h in zip(w, hs)]
+        return {"loss": ipo + anchor, "ipo": ipo, "anchor": anchor, "anchor_on": anchor_on, "h": hs,
+                "dL_dc_p": d_p, "dL_dc_n": d_ns, "weights": w}
     ipo = sum((h - tau) ** 2 for h in hs) / k
     anchor_on = c_p < 0.0
     anchor = lam * max(0.0, -c_p)
@@ -76,16 +118,19 @@ class IPOTokenScale:
     EQUAL the coefficient pass's c_r bitwise, which the driver checks after every row."""
 
     def __init__(self, dL_dc, span, ref, c_coef):
-        self.dL_dc, self.span, self.ref, self.c_coef = float(dL_dc), (int(span[0]), int(span[1])), ref, c_coef
+        self.dL_dc, self.ref, self.c_coef = float(dL_dc), ref, c_coef
+        self.spans = norm_spans(span)
+        self.span = self.spans[0] if len(self.spans) == 1 else self.spans
         self.info = {}
 
     def __call__(self, nll):
         n = nll.shape[0]
-        a, b = self.span
         c_grad = code_c(-np.asarray(nll, np.float64), self.ref, self.span)
+        size = sum(b - a for a, b in self.spans)
         cot = np.zeros(n, np.float32)
-        cot[a:b] = np.float32(-self.dL_dc / (b - a))
-        self.info = {"c_grad": c_grad, "c_coef": self.c_coef, "coupled": c_grad == self.c_coef, "size": b - a}
+        for a, b in self.spans:
+            cot[a:b] = np.float32(-self.dL_dc / size)
+        self.info = {"c_grad": c_grad, "c_coef": self.c_coef, "coupled": c_grad == self.c_coef, "size": size}
         return cot
 
 

@@ -122,11 +122,25 @@ def load_groups(path, idx, row_cap, summary=None, val=False):
         if mspans is not None and not val and role == "neg":
             if span is None or not mspans or any(not (span[0] <= x[0] < x[1] <= span[1]) for x in mspans):
                 raise SystemExit(f"{path} row {i}: neg_mask_spans {mspans} not inside code_span {span}")
+        ncs = m.get("code_spans_nocomment")
+        if ncs is not None:
+            if span is None:
+                raise SystemExit(f"{path} row {i}: code_spans_nocomment without a code_span")
+            try:
+                OB.check_spans(OB.norm_spans(ncs) if len(ncs) else [], n, inside=span)
+                if not len(ncs):
+                    raise ValueError("empty list")
+            except ValueError as e:
+                raise SystemExit(f"{path} row {i}: code_spans_nocomment {ncs} invalid inside code_span {span}: {e}")
         row = {"i": i, "input_ids": r["input_ids"], "loss_start": int(r["loss_start"]), "weight": w, "role": role,
+               "code_spans_nocomment": [tuple(x) for x in ncs] if ncs is not None else None,
+               "pair_weight": m.get("pair_weight"), "n_groups_task": m.get("n_groups_task"),
+               "pair_kind": m.get("pair_kind"),
                "task": m.get("task"), "neg_class": m.get("neg_class"), "format_clean": m.get("format_clean"),
                "group": (i // 2) if legacy else (m.get("task") if val else int(m["group"])),
                "code_span": tuple(span) if span is not None else None,
                "mask_spans": [tuple(x) for x in mspans] if mspans else None, "entry": idx.get(key)}
+        row["c_spans"] = row["code_span"]  # C_r; --round1 replaces it with code_spans_nocomment
         if row["entry"] is None:
             missing.append(i)
         out.append(row)
@@ -347,6 +361,56 @@ def delivery_pass(model, groups, lora, scale, ref, *, pos_min, neg_max, undosed_
             "undosed_max": undosed_max}, "groups": len(use), "rows": per}
 
 
+def c_spans(r):
+    """C_r of a row: code_spans_nocomment under --round1 (set by round1_contract), else the frozen code_span."""
+    return r["c_spans"] if "c_spans" in r else r["code_span"]
+
+
+def round1_contract(groups, val_groups, a):
+    """--round1 fail-closed checks (DATA_ROUND1 v2 4.4-4.6, REVIEW B1 / S11), then C_r := code_spans_nocomment.
+      every train + val row: code_spans_nocomment present (validated inside code_span by load_groups);
+      every train negative: pair_weight > 0 (finite); every train row: n_groups_task = the number of train groups of
+      its task (an int >= 1, the same on all its rows); offline arm C (unweighted pair_terms) is refused."""
+    if a.offline_armc:
+        raise SystemExit("--round1 refuses --offline-armc (arm C's pair_terms has no pair weights)")
+    rows = [r for g in groups + val_groups for r in g]
+    miss = [r["i"] for r in rows if not r.get("code_spans_nocomment")]
+    if miss:
+        raise SystemExit(f"--round1: {len(miss)} rows lack code_spans_nocomment (first {miss[:8]})")
+    badw = [r["i"] for g in groups for r in g[1:]
+            if not isinstance(r.get("pair_weight"), (int, float)) or not math.isfinite(r["pair_weight"])
+            or r["pair_weight"] <= 0]
+    if badw:
+        raise SystemExit(f"--round1: {len(badw)} train negatives lack a positive pair_weight (first {badw[:8]})")
+    per_task = {}
+    for g in groups:
+        per_task[g[0]["task"]] = per_task.get(g[0]["task"], 0) + 1
+    badn = [r["i"] for g in groups for r in g
+            if not isinstance(r.get("n_groups_task"), int) or isinstance(r.get("n_groups_task"), bool)
+            or r["n_groups_task"] != per_task[g[0]["task"]]]
+    if badn:
+        raise SystemExit(f"--round1: {len(badn)} train rows' n_groups_task != their task's train group count "
+                         f"(first {badn[:8]})")
+    for r in rows:
+        r["c_spans"] = list(r["code_spans_nocomment"])
+    return {"tasks": len(per_task), "groups": len(groups), "multi_group_tasks": sum(v > 1 for v in per_task.values())}
+
+
+def group_weight(g, a):
+    """Round 1 (S11): 1 / n_groups_task, so a task with 2 groups (hinted H + own O) weighs as one; 1.0 otherwise."""
+    if not getattr(a, "round1", False):
+        return 1.0
+    return 1.0 / int(g[0]["n_groups_task"])
+
+
+def step_divisor(chunk, a):
+    """clip_and_adam's n_div: the number of groups (round 0b, D19) or, round 1, the sum of group weights (= the
+    number of task-equivalents in the step; equals len(chunk) when every task has one group)."""
+    if not getattr(a, "round1", False):
+        return len(chunk)
+    return float(sum(group_weight(g, a) for g in chunk))
+
+
 def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False):
     """Round 0b, design (a) (PLAN_ROUND0B_v2 6.1(1), REVIEW_ROUND0B_v2 NS3):
       1. coefficient pass: forward-only Model.logprob of every row of the step -> c_r on its code span;
@@ -366,10 +430,10 @@ def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False)
             res0 = ([model.row_grads(sub[0], lora, scale, zero)] if rpp0 == 1
                     else model.rows_grads(sub, lora, scale, [zero] * len(sub)))
             for r, (_, gi) in zip(sub, res0):
-                c[row_id(r)] = OB.code_c(gi["logp"], ref[row_id(r)], r["code_span"])
+                c[row_id(r)] = OB.code_c(gi["logp"], ref[row_id(r)], c_spans(r))
     else:
         for r in rows:  # 1. coefficient pass (forward only)
-            c[row_id(r)] = OB.code_c(model.logprob(r, lora, scale), ref[row_id(r)], r["code_span"])
+            c[row_id(r)] = OB.code_c(model.logprob(r, lora, scale), ref[row_id(r)], c_spans(r))
     if first_step:
         bad = [r["i"] for r in rows if c[row_id(r)] != 0.0]
         if bad:
@@ -387,7 +451,16 @@ def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False)
             gt = {"loss": pt["loss"], "ipo": pt["ipo"], "anchor": pt["anchor"], "anchor_on": pt["anchors_on"],
                   "h": pt["h"]}
         else:
-            gt = OB.group_terms(c[row_id(p)], [c[row_id(n)] for n in ns], tau=a.ipo_tau, lam=a.ipo_anchor_lambda)
+            wts = None
+            if getattr(a, "round1", False):  # omega_j = pair_weight_j / sum (DATA_ROUND1 v2 4.5)
+                pws = [float(n["pair_weight"]) for n in ns]
+                wts = [x / sum(pws) for x in pws]
+            kw = {} if wts is None else {"weights": wts}  # round 0b: the call is unchanged
+            gt = OB.group_terms(c[row_id(p)], [c[row_id(n)] for n in ns], tau=a.ipo_tau, lam=a.ipo_anchor_lambda, **kw)
+            gw = group_weight(g, a)
+            if gw != 1.0:  # per-task weighting (S11): the group's loss and dL/dc scale by 1/n_groups_task
+                gt = {**gt, "loss": gw * gt["loss"], "ipo": gw * gt["ipo"], "anchor": gw * gt["anchor"],
+                      "dL_dc_p": gw * gt["dL_dc_p"], "dL_dc_n": [gw * d for d in gt["dL_dc_n"]]}
             dldc[row_id(p)] = gt["dL_dc_p"]
             for n, d in zip(ns, gt["dL_dc_n"]):
                 dldc[row_id(n)] = d
@@ -396,7 +469,7 @@ def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False)
         info["anchor"] += gt["anchor"]
         info["anchor_on"] += int(gt["anchor_on"])
         info["hs"] += gt["h"]
-    fns = [OB.IPOTokenScale(dldc[row_id(r)], r["code_span"], ref[row_id(r)], c[row_id(r)]) for r in rows]
+    fns = [OB.IPOTokenScale(dldc[row_id(r)], c_spans(r), ref[row_id(r)], c[row_id(r)]) for r in rows]
     acc, toks = None, 0
     rpp = max(1, a.rows_per_pass)
     for b0 in range(0, len(rows), rpp):  # 3. grad pass (same batching as round 0)
@@ -497,7 +570,7 @@ def step0_extra_check(model, groups, lora, scale, ref, exclude, per_class=3):
             cls = "pos" if r["role"] == "pos" else r.get("neg_class")
             if cls in picked and len(picked[cls]) < per_class and row_id(r) not in skip:
                 picked[cls].append(r)
-    cs = {cls: [OB.code_c(model.logprob(r, lora, scale), ref[row_id(r)], r["code_span"]) for r in rs]
+    cs = {cls: [OB.code_c(model.logprob(r, lora, scale), ref[row_id(r)], c_spans(r)) for r in rs]
           for cls, rs in picked.items()}
     bad = {cls: [r["i"] for r, c in zip(picked[cls], v) if c != 0.0] for cls, v in cs.items()}
     stop = None
@@ -513,9 +586,10 @@ def _code_rows(rows, logps, ref):
         lp = logps[row_id(r)]
         out.append({"task": r["task"], "role": r["role"], "neg_class": r.get("neg_class"),
                     "format_clean": r.get("format_clean"), "i": r["i"],
-                    "c": OB.code_c(lp, ref[row_id(r)], r["code_span"]),
+                    "c": OB.code_c(lp, ref[row_id(r)], c_spans(r)),
                     "c_full": float(np.mean(np.asarray(lp, np.float64) - ref[row_id(r)].astype(np.float64))),
-                    "code_len": int(r["code_span"][1] - r["code_span"][0]),
+                    "code_len": int(sum(b_ - a_ for a_, b_ in OB.norm_spans(c_spans(r)))),
+                    "pair_kind": r.get("pair_kind"),
                     "len": len(r["input_ids"]) - r["loss_start"]})
     return out
 
@@ -573,6 +647,10 @@ def main():
                          "pass's own rows-per-pass batching (a zero-cotangent rows_grads; ~2x the coefficient cost)")
     ap.add_argument("--judged-epoch", type=int, default=None,
                     help="1-based epoch whose END is the judged checkpoint (default 1; --round0b asserts 2)")
+    ap.add_argument("--round1", action="store_true",
+                    help="round-1 data contract (DATA_ROUND1 v2 4.4-4.9): C_r = meta code_spans_nocomment, omega_j = "
+                         "pair_weight_j / sum, group loss x 1/n_groups_task; ipo_code only; fail-closed field checks. "
+                         "Hyperparameters are NOT pinned here until the round-1 plan is pre-registered")
     ap.add_argument("--round0b", action="store_true",
                     help="fail-closed round-0b preset (PLAN_ROUND0B_v2 section 6.1): asserts the pre-registered values "
                          "and shas; mutually exclusive with --round0")
@@ -640,8 +718,10 @@ def main():
     ap.add_argument("--offline-armc", default=None, help="arm C swap file (group ids): those groups train (n_j > p) "
                                                          "with a role-following anchor (ipo_code only)")
     a = ap.parse_args()
-    if a.round0 and a.round0b:
-        raise SystemExit("--round0 and --round0b are mutually exclusive")
+    if sum(map(bool, (a.round0, a.round0b, a.round1))) > 1:
+        raise SystemExit("--round0 / --round0b / --round1 are mutually exclusive")
+    if a.round1 and a.objective != "ipo_code":
+        raise SystemExit("--round1 needs --objective ipo_code")
     if not (a.round0 or a.round0b) and a.data and ROUND0_DATA.search(Path(a.data).name):
         raise SystemExit(f"{a.data} is round-0 data: it trains only under --round0 or --round0b (REVIEW_ROUND0_DELTA N3)")
     if a.round0b:
@@ -746,6 +826,8 @@ def main():
         nospan = [r["i"] for g in groups + val_groups for r in g if not r.get("code_span")]
         if nospan:
             raise SystemExit(f"--objective ipo_code: {len(nospan)} train/val rows lack a code_span (first {nospan[:8]})")
+    if a.round1:
+        round1_contract(groups, val_groups, a)
     vguard = load_val_guard(a.val_guard_tasks, val_groups) if a.val_guard_tasks else None
     guard = set(vguard["tasks"]) if vguard else None
     perm_info = None
@@ -865,7 +947,7 @@ def main():
                     break
                 params = T.lora_to_tensors(lora)
                 try:
-                    new_params, opt, st = T.clip_and_adam(params, acc, len(chunk), opt, lr=a.lr)
+                    new_params, opt, st = T.clip_and_adam(params, acc, step_divisor(chunk, a), opt, lr=a.lr)
                 except FloatingPointError as e:
                     stop = f"divergence: {e}"
                     break
