@@ -74,3 +74,37 @@ def test_cum_with_counts_from_refused(tmp_path):
     with pytest.raises(SystemExit):
         SE.main([str(tmp_path / "gm.json"), str(tmp_path / "o.json"), "--mode", "cum", "--counts-from",
                  str(tmp_path / "s.json")])
+
+
+def test_exclude_groups_builds_mass_from_kept_tasks_only(tmp_path):
+    rng = np.random.default_rng(5)
+    tasks = [f"task{i}" for i in range(6)]
+    tc = {L: {t: rng.random(64).tolist() for t in tasks} for L in ("36", "37")}
+    (tmp_path / "tc.json").write_text(json.dumps(tc))
+    (tmp_path / "gm.json").write_text(json.dumps({L: {"code": [0.0] * 64, "all": [1.0] * 64} for L in tc}))
+    (tmp_path / "held.txt").write_text("# comment\n3\ttask1\tk=2\n9\ttask4\tk=1\n")
+    SE.main([str(tmp_path / "gm.json"), str(tmp_path / "sel.json"), "--mode", "topn", "--n", "5", "--task-code",
+             str(tmp_path / "tc.json"), "--exclude-groups", str(tmp_path / "held.txt"), "--report", str(tmp_path / "r.json")])
+    sel = json.loads((tmp_path / "sel.json").read_text())
+    for L in tc:
+        want = np.sum([np.asarray(tc[L][t]) for t in tasks if t not in ("task1", "task4")], axis=0)
+        assert sel[L] == sorted(np.argsort(-want, kind="stable")[:5].tolist())
+    rep = json.loads((tmp_path / "r.json").read_text())
+    assert rep["group_filter"]["tasks_used"] == 4 and rep["group_filter"]["mode"] == "exclude_groups"
+    SE.main([str(tmp_path / "gm.json"), str(tmp_path / "keep.json"), "--mode", "topn", "--n", "5", "--task-code",
+             str(tmp_path / "tc.json"), "--groups", str(tmp_path / "held.txt")])
+    keep = json.loads((tmp_path / "keep.json").read_text())
+    want = np.asarray(tc["36"]["task1"]) + np.asarray(tc["36"]["task4"])
+    assert keep["36"] == sorted(np.argsort(-want, kind="stable")[:5].tolist())
+
+
+def test_group_filter_refuses_unknown_task_and_missing_task_code(tmp_path):
+    (tmp_path / "tc.json").write_text(json.dumps({"36": {"a": [1.0] * 8}}))
+    (tmp_path / "gm.json").write_text(json.dumps({"36": {"code": [1.0] * 8}}))
+    (tmp_path / "g.txt").write_text("1\tnot_a_task\n")
+    with pytest.raises(SystemExit):
+        SE.main([str(tmp_path / "gm.json"), str(tmp_path / "o.json"), "--mode", "topn", "--n", "2", "--task-code",
+                 str(tmp_path / "tc.json"), "--exclude-groups", str(tmp_path / "g.txt")])
+    with pytest.raises(SystemExit):
+        SE.main([str(tmp_path / "gm.json"), str(tmp_path / "o.json"), "--mode", "topn", "--exclude-groups",
+                 str(tmp_path / "g.txt")])

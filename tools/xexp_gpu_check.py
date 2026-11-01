@@ -56,6 +56,9 @@ def main():
     ap.add_argument("--select", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, default=2)
+    ap.add_argument("--pin-data", default=None, help="frozen round0.rows.jsonl (PLAN_C1 6 #2: zero-B == dcdd272 refs)")
+    ap.add_argument("--pin-entries", default=None, help="entries root holding the --pin-data rows")
+    ap.add_argument("--pin-ref-dir", default=None, help="the dcdd272 reference dir (r0-ref: <row_id>.npy + .json)")
     a = ap.parse_args()
     import r0_train as R0
     t0 = time.time()
@@ -78,6 +81,40 @@ def main():
                        and all(np.array_equal(r0[L][0], r1[L][0]) and r0[L][1].tobytes() == r1[L][1].tobytes()
                                for L in model.layers)))
     res["zero_b"] = {"rows_bitwise": zb, "PASS": all(zb)}
+
+    # PLAN_C1 6 #2: zero-B logpi == the pinned dcdd272 base forward (its saved r0-ref arrays) BITWISE on >= 6 real rows
+    if a.pin_data:
+        pidx = T.index_entries(a.pin_entries)
+        prow = [r for g in R0.load_groups(a.pin_data, pidx, 16384) for r in g]
+        want = {"pos": 2, "incorrect": 2, "compile_error": 2}
+        picked = []
+        for r in prow:
+            cls = "pos" if r["role"] == "pos" else r.get("neg_class")
+            if want.get(cls, 0) > 0 and r["entry"] is not None:
+                want[cls] -= 1
+                picked.append((cls, r))
+        pin = []
+        for cls, r in picked:
+            ref = np.load(Path(a.pin_ref_dir) / f"{R0.row_id(r)}.npy")
+            sc = json.loads((Path(a.pin_ref_dir) / f"{R0.row_id(r)}.json").read_text())
+            lp = np.asarray(model.logprob(r, zero, SCALE))
+            pin.append({"i": r["i"], "class": cls, "trainer_git": sc.get("trainer_git"),
+                        "bitwise": bool(lp.dtype == ref.dtype and lp.shape == ref.shape and lp.tobytes() == ref.tobytes())})
+        res["zero_b_vs_pin"] = {"rows": pin, "PASS": len(pin) >= 6 and all(x["bitwise"] for x in pin)
+                                and all(x["trainer_git"] == "dcdd272" for x in pin)}
+
+    # PLAN_C1 6 #4: rows_grads at rpp 2 == two row_grads, bitwise, with nonzero xexp
+    nz = {L: {block.XEXP: xlora_for(model.weights[L], sel.get(L, []), 13, 0.02)} for L in model.layers}
+    fn = lambda nll: np.full(np.asarray(nll).shape, 0.01, np.float32)  # noqa: E731
+    if len(rows) >= 2:
+        pair = model.rows_grads(rows[:2], nz, SCALE, [fn, fn])
+        single = [model.row_grads(r, nz, SCALE, fn) for r in rows[:2]]
+        beq = True
+        for (gp, ip), (gs, is_) in zip(pair, single):
+            A_, B_ = T.lora_to_tensors(gp), T.lora_to_tensors(gs)
+            beq &= sorted(A_) == sorted(B_) and all(A_[k].tobytes() == B_[k].tobytes() for k in A_)
+            beq &= np.asarray(ip["logp"]).tobytes() == np.asarray(is_["logp"]).tobytes()
+        res["batch_equiv_rpp2"] = {"PASS": bool(beq)}
 
     # autodiff + fd on a real layer's MoE (fp32 expert path); routed inputs from the real gate
     L = model.layers[0]
@@ -156,7 +193,8 @@ def main():
             for i in (0, 1):
                 same &= _same(g1[block.XEXP][e][p][i], g2[block.XEXP][e][p][i])
     res["determinism"] = {"layer": L, "row": r["i"], "PASS": bool(same)}
-    res["PASS"] = all(res[k]["PASS"] for k in ("zero_b", "autodiff", "fd", "determinism")) and res["autodiff"]["planted_caught"]
+    keys_ = [k for k in ("zero_b", "zero_b_vs_pin", "batch_equiv_rpp2", "autodiff", "fd", "determinism") if k in res]
+    res["PASS"] = all(res[k]["PASS"] for k in keys_) and res["autodiff"]["planted_caught"]
     res["seconds"] = round(time.time() - t0, 1)
     Path(a.out).write_text(json.dumps(res, indent=1))
     print(json.dumps(res))

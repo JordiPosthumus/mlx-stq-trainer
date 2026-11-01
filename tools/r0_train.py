@@ -55,6 +55,18 @@ ROUND0B_PREREG = {"objective": "ipo_code", "ipo_tau": 0.05, "ipo_anchor_lambda":
 ROUND0B_SHA = {"init": "b6fc5e65695c2bfeff289474ef4cce81f2f54274b81c06fd7456532c71bc8298",
                "perm": "e1e98c394eeb3ef34b9e0d5df0509231f159ce3070ebc99d4196f911b10318f7",
                "val_guard": "e6c527be2083900395ff3dfccd3dbb23605cef21d7b2a8068aecb02f3eedf1fd"}
+# PLAN_C1_2026-11-01 sections 2-3 + 6 #6: --capacity (the c1 screen, arms A' / C') fills these, refuses any other value
+CAPACITY_PREREG = {"objective": "ipo_code", "ipo_tau": 0.05, "ipo_anchor_lambda": 1.0, "lr": 1e-4, "groups_per_step": 4,
+                   "max_epochs": 2, "judged_epoch": 2, "rows_per_pass": 2, "displacement_every": 8,
+                   "mlx_cache_limit_gb": 8, "data_seed": 1031, "seed": 1031, "rank": 16, "alpha": 32.0}
+CAPACITY_SITES = "xexp"
+# select (S-off) and init are drawn/frozen later: None = not yet pre-registered -> --capacity refuses to run
+CAPACITY_SHA = {"perm": "e1e98c394eeb3ef34b9e0d5df0509231f159ce3070ebc99d4196f911b10318f7",
+                "val_guard": "e6c527be2083900395ff3dfccd3dbb23605cef21d7b2a8068aecb02f3eedf1fd",
+                "offline_groups": "f589b189b6b5f57dca8b9dbe5343c43fbf2651c08b128f0906dfa10232353c21",
+                "offline_heldout": "56c09bc22ce6064036eab0e57f4f45cfa28128f926df96f19a8923835699091c",
+                "armc": "341afba27123b1f959a23212e1c34c91aa6875b460d4e31dea79db2a2cb2da5b",
+                "select": None, "init": None}
 ROUND0B_THRESHOLDS = {"d_min": 0.025, "d_incorrect_min": 0.0125, "p_min": -0.005, "dval_min": 0.0, "pval_min": -0.02,
                       "undosed_max": 0.005, "p_val_max": 0.10, "ub_max": 0.005}  # PLAN_ROUND0B_v3.1 section 3.5
 EOS = 1
@@ -347,6 +359,42 @@ def delivery_pass(model, groups, lora, scale, ref, *, pos_min, neg_max, undosed_
             "undosed_max": undosed_max}, "groups": len(use), "rows": per}
 
 
+def capacity_preset(a):
+    """--capacity (PLAN_C1 6 #6): fill CAPACITY_PREREG where unset, refuse any other value; sites == xexp only; required
+    files present with their pre-registered shas; select / init shas must be pre-registered (non-None) first."""
+    missing = [n for n, v in (("--summary", a.summary), ("--val-binding", a.val_binding),
+                              ("--val-guard-tasks", a.val_guard_tasks), ("--init", a.init),
+                              ("--expert-select", a.expert_select), ("--offline-groups", a.offline_groups),
+                              ("--offline-heldout", a.offline_heldout)) if v is None]
+    gaw_flags = [n for n, v in (("--neg-row-hinge", a.neg_row_hinge is not None), ("--pos-anchor", a.pos_anchor is not None),
+                                ("--neg-code-span", a.neg_code_span), ("--neg-mask-spans", a.neg_mask_spans),
+                                ("--delivery-span", a.delivery_span is not None)) if v]
+    if missing or gaw_flags or a.producer != "dsv41-cpu" or a.smoke_cache:
+        raise SystemExit(f"--capacity refuses: missing {missing}, GAW-only flags {gaw_flags}, producer {a.producer!r} "
+                         f"(need dsv41-cpu), smoke {a.smoke_cache}")
+    if a.sites != CAPACITY_SITES:
+        raise SystemExit(f"--capacity refuses --sites {a.sites!r}: pre-registered {CAPACITY_SITES!r} only")
+    for k, want in CAPACITY_PREREG.items():
+        have = getattr(a, k)
+        if have is None:
+            setattr(a, k, want)
+        elif have != want:
+            raise SystemExit(f"--capacity refuses {k}={have!r}: pre-registered value is {want!r}")
+    if OB.DELIVERY_THRESHOLDS != ROUND0B_THRESHOLDS:
+        raise SystemExit(f"--capacity refuses delivery thresholds {OB.DELIVERY_THRESHOLDS}: 0b's {ROUND0B_THRESHOLDS}")
+    unset = [k for k in ("select", "init") if not CAPACITY_SHA.get(k)]
+    if unset:
+        raise SystemExit(f"--capacity refuses: CAPACITY_SHA {unset} not pre-registered yet (freeze S-off / draw the init, "
+                         f"log their sha, set them in the pin)")
+    for key, path in (("select", a.expert_select), ("init", a.init), ("val_guard", a.val_guard_tasks),
+                      ("offline_groups", a.offline_groups), ("offline_heldout", a.offline_heldout),
+                      ("armc", a.offline_armc)):
+        if path is None:
+            continue
+        if not Path(path).exists() or T.file_sha256(path) != CAPACITY_SHA[key]:
+            raise SystemExit(f"--capacity refuses {key} file {path}: sha256 must be {CAPACITY_SHA[key]}")
+
+
 def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False):
     """Round 0b, design (a) (PLAN_ROUND0B_v2 6.1(1), REVIEW_ROUND0B_v2 NS3):
       1. coefficient pass: forward-only Model.logprob of every row of the step -> c_r on its code span;
@@ -625,8 +673,11 @@ def main():
                     help="comma list of block sites, plus 'xexp' (per-expert LoRA on --expert-select's experts)")
     ap.add_argument("--expert-select", default=None,
                     help="xexp: JSON {layer: [expert ids]} (tools/select_experts.py); its sha256 goes in run.json")
-    ap.add_argument("--rank", type=int, default=64)
-    ap.add_argument("--alpha", type=float, default=128.0)
+    ap.add_argument("--rank", type=int, default=None, help="LoRA rank (default 64)")
+    ap.add_argument("--alpha", type=float, default=None, help="LoRA alpha (default 128)")
+    ap.add_argument("--capacity", action="store_true",
+                    help="fail-closed c1 screen preset (PLAN_C1 sections 2-3, 6 #6): ipo_code at xexp sites only, r16/a32, "
+                         "the 0b offline schedule; asserts the S-off selection, init, perm, guard and offline files' shas")
     ap.add_argument("--seed", type=int, default=1031, help="LoRA init draw only (init_lora); recorded next to the init")
     ap.add_argument("--data-seed", type=int, default=None,
                     help="permute the TASK GROUPS once before epoch 1 (np.random.default_rng(N).permutation); row "
@@ -678,10 +729,13 @@ def main():
     ap.add_argument("--offline-armc", default=None, help="arm C swap file (group ids): those groups train (n_j > p) "
                                                          "with a role-following anchor (ipo_code only)")
     a = ap.parse_args()
-    if a.round0 and a.round0b:
-        raise SystemExit("--round0 and --round0b are mutually exclusive")
-    if not (a.round0 or a.round0b) and a.data and ROUND0_DATA.search(Path(a.data).name):
-        raise SystemExit(f"{a.data} is round-0 data: it trains only under --round0 or --round0b (REVIEW_ROUND0_DELTA N3)")
+    if sum(map(bool, (a.round0, a.round0b, a.capacity))) > 1:
+        raise SystemExit("--round0 / --round0b / --capacity are mutually exclusive")
+    if not (a.round0 or a.round0b or a.capacity) and a.data and ROUND0_DATA.search(Path(a.data).name):
+        raise SystemExit(f"{a.data} is round-0 data: it trains only under --round0 or --round0b (or --capacity) "
+                         f"(REVIEW_ROUND0_DELTA N3)")
+    if a.capacity:
+        capacity_preset(a)
     if a.round0b:
         missing = [n for n, v in (("--summary", a.summary), ("--val-binding", a.val_binding),
                                   ("--val-guard-tasks", a.val_guard_tasks), ("--init", a.init)) if v is None]
@@ -719,6 +773,10 @@ def main():
                 setattr(a, k, want)
             elif have != want:
                 raise SystemExit(f"--round0 refuses {k}={have!r}: pre-registered value is {want!r}")
+    if a.rank is None:
+        a.rank = 64
+    if a.alpha is None:
+        a.alpha = 128.0
     if a.groups_per_step is None:
         a.groups_per_step = 8
     for k, v in (("delivery_pos_min", 0.02), ("delivery_neg_max", -0.015), ("undosed_max", 0.005)):
@@ -806,6 +864,9 @@ def main():
         groups = [groups[int(k)] for k in perm]
         perm_info = {"data_seed": a.data_seed, "perm_sha256": hashlib.sha256(perm.astype("<i8").tobytes()).hexdigest(),
                      "first_tasks": [g[0]["task"] for g in groups[:5]]}
+    if a.capacity and (perm_info or {}).get("perm_sha256") != CAPACITY_SHA["perm"]:
+        raise SystemExit(f"--capacity refuses data order perm_sha256 {(perm_info or {}).get('perm_sha256')}: "
+                         f"pre-registered {CAPACITY_SHA['perm']}")
     if a.round0b and (perm_info or {}).get("perm_sha256") != ROUND0B_SHA["perm"]:
         raise SystemExit(f"--round0b refuses data order perm_sha256 {(perm_info or {}).get('perm_sha256')}: "
                          f"pre-registered {ROUND0B_SHA['perm']}")

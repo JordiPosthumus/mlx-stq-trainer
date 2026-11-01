@@ -48,6 +48,36 @@ def select(mass, mode="cum", n=8, target=0.5, min_frac=0.05, max_frac=0.25, key=
     return out
 
 
+def group_tasks(path):
+    """Tasks named in an offline group file ('<group id>\\t<task>...' per line, '#' comments; task column required)."""
+    tasks = []
+    for line in Path(path).read_text().splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2 or not parts[1].strip():
+            raise SystemExit(f"{path}: line without a task column: {line!r}")
+        tasks.append(parts[1].strip())
+    return tasks
+
+
+def mass_from_task_code(task_code, keep=None, exclude=None):
+    """{layer: {"code": [n_exp]}} summed over the train tasks of routing_dump's task_code.json, restricted to `keep`
+    or minus `exclude` (task names); every named task must exist in task_code (no silent miss)."""
+    out, used = {}, None
+    for layer, per in task_code.items():
+        names = set(per)
+        for nm in (keep or []) + (exclude or []):
+            if nm not in names:
+                raise SystemExit(f"task {nm!r} not in task_code layer {layer}")
+        use = sorted(t for t in names if (keep is None or t in keep) and (exclude is None or t not in exclude))
+        if not use:
+            raise SystemExit("group filter leaves no tasks")
+        out[layer] = {"code": np.sum([np.asarray(per[t], dtype=float) for t in use], axis=0).tolist()}
+        used = use
+    return out, used
+
+
 def report(mass, sel, compare=None, key="code"):
     rep = {}
     for layer, ids in sel.items():
@@ -77,8 +107,26 @@ def main(argv=None):
                                                      "(defaults to --counts-from)")
     ap.add_argument("--seed", type=int, default=20261030)
     ap.add_argument("--report", default=None)
+    ap.add_argument("--task-code", default=None, help="routing_dump task_code.json: build the code mass from train "
+                                                      "tasks instead of GATE_MASS's 'code' (with --groups / --exclude-groups)")
+    ap.add_argument("--groups", default=None, help="offline group file: keep only these groups' tasks")
+    ap.add_argument("--exclude-groups", default=None, help="offline group file: drop these groups' tasks")
     a = ap.parse_args(argv)
     mass = json.loads(Path(a.gate_mass).read_text())
+    filt = None
+    if a.groups or a.exclude_groups:
+        if not a.task_code or (a.groups and a.exclude_groups):
+            raise SystemExit("--groups / --exclude-groups need --task-code (and only one of them)")
+        gf = a.groups or a.exclude_groups
+        names = group_tasks(gf)
+        tmass, used = mass_from_task_code(json.loads(Path(a.task_code).read_text()),
+                                          keep=names if a.groups else None, exclude=names if a.exclude_groups else None)
+        mass = {L: {**mass.get(L, {}), "code": tmass[L]["code"]} for L in tmass}
+        filt = {"mode": "groups" if a.groups else "exclude_groups", "file": gf,
+                "file_sha256": hashlib.sha256(Path(gf).read_bytes()).hexdigest(), "named_tasks": len(names),
+                "tasks_used": len(used), "task_code_sha256": hashlib.sha256(Path(a.task_code).read_bytes()).hexdigest()}
+    elif a.task_code:
+        raise SystemExit("--task-code needs --groups or --exclude-groups")
     counts = None
     if a.counts_from:
         if a.mode == "cum":
@@ -88,7 +136,8 @@ def main(argv=None):
     cmp_path = a.compare or a.counts_from
     rep = {"mode": a.mode, "gate_mass_sha256": hashlib.sha256(Path(a.gate_mass).read_bytes()).hexdigest(),
            "args": {k: v for k, v in vars(a).items() if k not in ("gate_mass", "out", "report")},
-           "layers": report(mass, sel, json.loads(Path(cmp_path).read_text()) if cmp_path else None)}
+           "layers": report(mass, sel, json.loads(Path(cmp_path).read_text()) if cmp_path else None),
+           "group_filter": filt}
     Path(a.out).write_text(json.dumps(sel, sort_keys=True))
     rep["selection_sha256"] = hashlib.sha256(Path(a.out).read_bytes()).hexdigest()
     if a.report:
