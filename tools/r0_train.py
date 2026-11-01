@@ -45,7 +45,7 @@ ROUND0_DATA = __import__("re").compile(r"^round0(-val)?\.rows\.jsonl$")
 # PLAN_ROUND0 section 2 + LOG (round-0 agent, 2026-10-31 14:5x): --round0 fills these and refuses any other value
 ROUND0_PREREG = {"groups_per_step": 4, "neg_row_hinge": 0.025, "pos_anchor": 0.01, "pos_anchor_weight": 1.0,
                  "neg_code_span": True, "neg_mask_spans": True, "delivery_pos_min": 0.02, "delivery_neg_max": -0.015,
-                 "undosed_max": 0.005, "displacement_every": 4}
+                 "undosed_max": 0.005, "displacement_every": 8}  # 8: PLAN_ROUND0 section 3 AMENDMENT (coordinator)
 EOS = 1
 
 
@@ -330,7 +330,8 @@ def main():
                     help="fail-closed round-0 preset (REVIEW F6): flags ON at the pre-registered values unless given, "
                          "and refuses without --summary, --producer dsv41-cpu, --groups-per-step, the delivery "
                          "thresholds, the grouped rows format and positives' code spans")
-    ap.add_argument("--displacement-every", type=int, default=4, help="val positives' lbar check every K steps")
+    ap.add_argument("--displacement-every", type=int, default=None,
+                    help="val positives' lbar check every K steps (default 4; --round0 asserts 8)")
     ap.add_argument("--delivery-pos-min", type=float, default=None)
     ap.add_argument("--delivery-neg-max", type=float, default=None)
     ap.add_argument("--undosed-max", type=float, default=None)
@@ -380,6 +381,8 @@ def main():
             setattr(a, k, v)  # REVIEW F1's suggested values; --round0 requires them stated explicitly
     if a.delivery_span is None:
         a.delivery_span = "code"
+    if a.displacement_every is None:
+        a.displacement_every = 4
     flags_on = a.neg_row_hinge is not None or a.pos_anchor is not None or a.neg_code_span or a.neg_mask_spans
     if flags_on and a.objective != "gaw":
         raise SystemExit("--neg-row-hinge / --pos-anchor / --neg-code-span apply to --objective gaw only")
