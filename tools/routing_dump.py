@@ -288,8 +288,11 @@ def main(argv=None):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
     if a.make_cpu_rows:
         import r0_train as R
-        tg = R.load_groups(a.data, {}, a.row_cap, a.summary)
-        vg = R.load_groups(a.val, {}, a.row_cap, a.summary, val=True)
+        class NoEntries(dict):  # row picking needs no prefix entries (load_groups refuses rows without one)
+            def get(self, k, d=None):
+                return "-"
+        tg = R.load_groups(a.data, NoEntries(), a.row_cap, a.summary)
+        vg = R.load_groups(a.val, NoEntries(), a.row_cap, a.summary, val=True)
         picked = pick_cpu_rows(tg, vg)
         np.savez(out / "rows.npz", **{f"row_{k}": np.asarray(r["input_ids"][:-1], np.int64) for k, _, r in picked})
         rmap = {k: {"split": sp, "i": r["i"], "task": r["task"], "role": r["role"], "loss_start": r["loss_start"],
