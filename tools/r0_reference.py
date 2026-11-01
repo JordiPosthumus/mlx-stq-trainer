@@ -24,6 +24,7 @@ from exl3_mlx import block  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 from exl3_mlx.precision import require_tier_a  # noqa: E402
 import r0_train as R0  # noqa: E402
+import power  # noqa: E402
 
 
 def main():
@@ -34,6 +35,9 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     a = ap.parse_args()
     tier = require_tier_a()
+    why = power.preflight()
+    if why:
+        raise SystemExit(f"power preflight refuses: {why}")
     env = benchlib.environment(TREE)
     idx = T.index_entries(*a.entries.split(","))
     rows = []
@@ -59,6 +63,10 @@ def main():
     zero = {L: {s: (x * 0, y) for s, (x, y) in d.items()} for L, d in zero.items()}  # A = 0, B = 0
     chip = (env.get("device") or {}).get("device_name")
     for r in todo:
+        why = power.midrun()
+        if why:  # rows already written survive; rerun when power is back
+            print(json.dumps({"power_stop": why, "pmset": power.record()}), flush=True)
+            break
         rec = T.entry_receipt(r["entry"])  # receipt + state sha before use
         t0 = time.perf_counter()
         lp = model.logprob(r, zero, 0.0).astype(np.float32)

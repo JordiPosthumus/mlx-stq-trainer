@@ -33,7 +33,9 @@ import numpy as np
 TREE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TREE / "src"))
 sys.path.insert(0, str(TREE / "bench"))
+sys.path.insert(0, str(TREE / "tools"))
 import benchlib  # noqa: E402
+import power  # noqa: E402
 from exl3_mlx import block  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 from exl3_mlx.precision import require_tier_a  # noqa: E402
@@ -342,6 +344,8 @@ def main():
                     help="layer-major sub-batch size inside a step (shares expert reads; per-row grads, same fold)")
     ap.add_argument("--attempt", default=os.environ.get("KFORGE_ATTEMPT", "0"))
     ap.add_argument("--ref-dir", default=None, help="precomputed scale-0 references (tools/r0_reference.py)")
+    ap.add_argument("--no-power-check", action="store_true",
+                    help="skip the laptop power preflight / mid-run stop (tests, desktops are already exempt)")
     ap.add_argument("--producer", default=None,
                     help="the ONE producer of the measurement (val) entries (round 0: dsv41-cpu); one binding")
     ap.add_argument("--val-binding", default=None, help="pin the val entries' binding_sha256")
@@ -375,6 +379,10 @@ def main():
     if flags_on and a.objective != "gaw":
         raise SystemExit("--neg-row-hinge / --pos-anchor / --neg-code-span apply to --objective gaw only")
     tier = require_tier_a()
+    if not a.no_power_check:
+        why = power.preflight()
+        if why:
+            raise SystemExit(f"power preflight refuses: {why} (need AC >= 60 W; battery >= 20% or fast-charging)")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     env = benchlib.environment(TREE)
@@ -568,6 +576,14 @@ def main():
                 rec["neg_by_class"] = {k: {"rows_hinged_off": v[0], "rows": v[1],
                                            "masked_frac": v[2] / max(v[3], 1)} for k, v in per_class.items()}
             log(out, rec)
+            pwr = None if a.no_power_check else power.midrun()
+            if pwr:  # stop cleanly with a checkpoint instead of dying on a flat battery
+                d = save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "cursor": s0 + len(chunk),
+                                                     "init_sha256": init_sha, "attempt": a.attempt,
+                                                     "guard_tripped": f"power: {pwr}"}, a, base_identity)
+                log(out, {"event": "power_stop", "step": step, "reason": pwr, "ckpt": str(d), "pmset": power.record()})
+                stop = f"power: {pwr}"
+                break
             end_of_epoch = s0 + a.groups_per_step >= len(groups)
             last = bool(a.max_steps and step >= a.max_steps)
             mid_epoch = (s0 // a.groups_per_step + 1) == max(1, steps_per_epoch // 2)
@@ -592,7 +608,7 @@ def main():
                 if is_judged:
                     judged = d  # JUDGED = end of epoch 1, fixed in advance
                 log(out, {"event": "eval", "step": step, "epoch": epoch, **v, "ckpt": str(d), "judged": is_judged,
-                          "guard_tripped": stop})
+                          "guard_tripped": stop, "pmset": None if a.no_power_check else power.record()})
                 if is_judged and a.objective == "gaw":
                     delivery = delivery_pass(model, groups, lora, scale, ref, pos_min=a.delivery_pos_min,
                                              neg_max=a.delivery_neg_max, undosed_max=a.undosed_max,
