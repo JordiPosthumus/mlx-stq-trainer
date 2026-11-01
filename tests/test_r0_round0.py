@@ -63,11 +63,12 @@ def test_delivery_uses_same_span_for_pos_and_neg(tmp_path, monkeypatch):
 
 def _round0_argv(tmp, extra=()):
     vb = json.loads(next((tmp / "entries").iterdir()).joinpath("entry.json").read_text())["binding_sha256"]
+    (tmp / "guard.txt").write_text("# twin-free val tasks (fixture)\nt0\nt1\n")  # --val-guard-tasks (S1)
     return ["r0_train.py", "--pack", "x", "--entries", str(tmp / "entries"), "--data", str(tmp / "train.rows.jsonl"),
             "--val", str(tmp / "val.rows.jsonl"), "--summary", str(tmp / "summary.json"), "--base-identity",
             str(tmp / "bi.json"), "--out", str(tmp / "r"), "--sites", ",".join(G.SITES), "--rank", str(G.RANK),
             "--producer", "dsv41-cpu", "--val-binding", vb, "--delivery-span", "trained", "--round0", "--max-epochs",
-            "1", *extra]
+            "1", "--val-guard-tasks", str(tmp / "guard.txt"), *extra]
 
 
 def _main(mp, argv):
@@ -92,6 +93,7 @@ def test_round0_preset_valid_run(tmp_path, monkeypatch):
 MUTATIONS = {
     "no_summary": ("drop", "--summary"), "no_val_binding": ("drop", "--val-binding"),
     "no_delivery_span": ("drop", "--delivery-span"), "no_producer": ("drop", "--producer"),
+    "no_val_guard_tasks": ("drop", "--val-guard-tasks"),  # S1: the twin-free subset guard is required
     "gps_8": ("add", ["--groups-per-step", "8"]), "hinge_0.05": ("add", ["--neg-row-hinge", "0.05"]),
     "anchor_0.02": ("add", ["--pos-anchor", "0.02"]), "anchor_w_2": ("add", ["--pos-anchor-weight", "2.0"]),
     "pos_min": ("add", ["--delivery-pos-min", "0.03"]), "neg_max": ("add", ["--delivery-neg-max", "-0.01"]),

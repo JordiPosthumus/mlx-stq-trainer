@@ -12,7 +12,8 @@ Data (14:20): <rows>.jsonl + .meta.json, grouped per task as [pos, neg1(, neg2, 
 weight, tokens, code_span ([a, b) offsets from loss_start, the final metal code block; null for positives). The legacy
 round0.pairs.jsonl (even pos, odd neg) loads as groups of two. Step (D19): `--groups-per-step` groups (8), their rows
 in data order, left fold, / groups in the step, clip 1.0, CPU Adam. Objective defaults = section 2 exactly (flags OFF).
-Guards (abort only, never select): displacement (val positives' mean lbar < step-0 - 0.05) and non-finite/divergence;
+Guards (abort only, never select): displacement (val positives' mean lbar < step-0 - 0.05, on all val tasks AND, with
+--val-guard-tasks, again on that subset alone: either trips) and non-finite/divergence;
 router/replay mismatch on recompute. Val = every solve x fail combination within each val task, mean-token lbar, no masks.
 JUDGED CHECKPOINT = END OF EPOCH 1 (fixed in advance); epoch 2 optional, never judged.
 Run layout: <out>/log.jsonl, <out>/ref/<row>.npy (per-token reference logpi, cached once), <out>/ckpt/step-NNNNNN/
@@ -196,13 +197,42 @@ def reference_cache(model, rows, lora, out, ref_dir=None, chip=None):
     return ref
 
 
-def val_eval(model, val_groups, lora, scale):
-    """Every solve x fail combination within each val task: own-pair accuracy and mean margin of mean-token lbar."""
-    by_task = {}
+def load_val_guard(path, val_groups):
+    """--val-guard-tasks: one val task name per line ('#' comments and blank lines ignored). Every name must be a val
+    task, no duplicates, non-empty. Returns the record logged in run.json (path, sha256, tasks)."""
+    raw = Path(path).read_bytes()
+    tasks = [x.strip() for x in raw.decode().splitlines() if x.strip() and not x.strip().startswith("#")]
+    val_tasks = {r["task"] for g in val_groups for r in g}
+    unknown = sorted(set(tasks) - val_tasks)
+    if not tasks or unknown or len(set(tasks)) != len(tasks):
+        raise SystemExit(f"--val-guard-tasks {path}: {len(tasks)} names, unknown {unknown[:5]}, "
+                         f"{len(tasks) - len(set(tasks))} duplicates (need a non-empty subset of the val tasks)")
+    return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "tasks": sorted(tasks),
+            "n_tasks": len(tasks), "n_val_tasks": len(val_tasks)}
+
+
+def _guard_groups(val_groups, guard):
+    return [g for g in val_groups if g[0]["task"] in guard]
+
+
+def val_eval(model, val_groups, lora, scale, guard=None):
+    """Every solve x fail combination within each val task: own-pair accuracy and mean margin of mean-token lbar.
+    guard (a set of val task names, --val-guard-tasks): the same statistics again on those tasks only, as <key>_guard
+    (each row's lbar is computed once and shared)."""
     lbar = {}
     for g in val_groups:
         for r in g:
             lbar[row_id(r)] = float(np.mean(model.logprob(r, lora, scale), dtype=np.float64))
+    res = _val_stats(val_groups, lbar)
+    if guard is not None:
+        res.update({f"{k}_guard": v for k, v in _val_stats(_guard_groups(val_groups, guard), lbar).items()})
+    return res
+
+
+def _val_stats(val_groups, lbar):
+    by_task = {}
+    for g in val_groups:
+        for r in g:
             by_task.setdefault(r["task"], {"pos": [], "neg": []})[r["role"]].append(lbar[row_id(r)])
     pairs = [(p, q) for t in by_task.values() for p in t["pos"] for q in t["neg"]]
     pos = [x for t in by_task.values() for x in t["pos"]]
@@ -220,11 +250,30 @@ def val_eval(model, val_groups, lora, scale):
     return res
 
 
-def val_pos_lbar(model, val_groups, lora, scale):
-    """The displacement guard alone: val positives' mean-token lbar (cheap, run every --displacement-every steps)."""
-    pos = [float(np.mean(model.logprob(r, lora, scale), dtype=np.float64)) for g in val_groups for r in g
-           if r["role"] == "pos"]
-    return float(np.mean(pos)) if pos else float("nan")
+def val_pos_lbar(model, val_groups, lora, scale, guard=None):
+    """The displacement guard alone: val positives' mean-token lbar (cheap, run every --displacement-every steps).
+    Returns (all val tasks, guard tasks only or None)."""
+    pos = {}
+    for g in val_groups:
+        for r in g:
+            if r["role"] == "pos":
+                pos[row_id(r)] = (g[0]["task"], float(np.mean(model.logprob(r, lora, scale), dtype=np.float64)))
+    allv = [x for _, x in pos.values()]
+    gv = None if guard is None else [x for t, x in pos.values() if t in guard]
+    mean = lambda v: float(np.mean(v)) if v else float("nan")  # noqa: E731
+    return mean(allv), (None if gv is None else mean(gv))
+
+
+def displacement_stop(vp, vg, pos0, pos0_guard):
+    """Abort-only displacement guard: all val tasks (as before) OR the --val-guard-tasks subset (strictly additive)."""
+    if not math.isfinite(vp) or (vg is not None and not math.isfinite(vg)):
+        return "divergence: non-finite val log-prob"
+    if vp < pos0 - 0.05:
+        return f"displacement: val positives' lbar {vp:.4f} < step-0 {pos0:.4f} - 0.05 (all val tasks)"
+    if vg is not None and vg < pos0_guard - 0.05:
+        return (f"displacement: val-guard-tasks positives' lbar {vg:.4f} < step-0 {pos0_guard:.4f} - 0.05 "
+                f"(all val tasks {vp:.4f} vs {pos0:.4f})")
+    return None
 
 
 def trained_span(r, neg_code_span, neg_mask_spans):
@@ -355,6 +404,10 @@ def main():
     ap.add_argument("--producer", default=None,
                     help="the ONE producer of the measurement (val) entries (round 0: dsv41-cpu); one binding")
     ap.add_argument("--val-binding", default=None, help="pin the val entries' binding_sha256")
+    ap.add_argument("--val-guard-tasks", default=None,
+                    help="file of val task names (one per line): the displacement guard ALSO runs on these tasks' "
+                         "positives alone (abort if either trips) and every val metric is logged for them too "
+                         "(<key>_guard); its sha256 goes in run.json; required under --round0")
     ap.add_argument("--train-bindings", default=None,
                     help="JSON list of {producer, binding_sha256, ...} allowed for TRAINING rows (several hosts); "
                          "default: training rows must match the val producer and binding")
@@ -364,7 +417,8 @@ def main():
         raise SystemExit(f"{a.data} is round-0 data: it trains only under --round0 (REVIEW_ROUND0_DELTA N3)")
     if a.round0:
         missing = [n for n, v in (("--summary", a.summary), ("--val-binding", a.val_binding),
-                                  ("--delivery-span", a.delivery_span)) if v is None]
+                                  ("--delivery-span", a.delivery_span),
+                                  ("--val-guard-tasks", a.val_guard_tasks)) if v is None]
         if missing or a.producer != "dsv41-cpu" or a.objective != "gaw" or a.smoke_cache:
             raise SystemExit(f"--round0 refuses: missing {missing}, producer {a.producer!r} (need dsv41-cpu), "
                              f"objective {a.objective}, smoke {a.smoke_cache}")
@@ -413,6 +467,8 @@ def main():
             if nospan:
                 raise SystemExit(f"--round0: {len(nospan)} training rows lack a code_span (delivery needs the same span "
                                  f"for positives and negatives; first {nospan[:8]})")
+    vguard = load_val_guard(a.val_guard_tasks, val_groups) if a.val_guard_tasks else None
+    guard = set(vguard["tasks"]) if vguard else None
     perm_info = None
     if a.data_seed is not None:
         perm = np.random.default_rng(a.data_seed).permutation(len(groups))
@@ -455,9 +511,11 @@ def main():
     opt = T.new_opt(T.lora_to_tensors(lora))
     meta = {"env": env, "tier": tier, "args": vars(a), "init_sha256": init_sha, "entries": receipt,
             "groups": len(groups), "rows": len(rows),
-            "val_groups": len(val_groups), "attempt": a.attempt, "t_load_s": time.perf_counter() - t0}
+            "val_groups": len(val_groups), "val_guard": vguard, "attempt": a.attempt,
+            "t_load_s": time.perf_counter() - t0}
     (out / "run.json").write_text(json.dumps(meta, indent=1, default=str))
     log(out, {"event": "start", "groups": len(groups), "rows": len(rows), "val_groups": len(val_groups), "entries": receipt,
+              "val_guard": {k: vguard[k] for k in ("sha256", "n_tasks", "n_val_tasks")} if vguard else None,
               "data_order": perm_info or {"data_seed": None, "order": "file"}, "seed": a.seed,
               "init_sha256": init_sha, "sites": sites, "flags": {"neg_row_hinge": a.neg_row_hinge,
               "pos_anchor": a.pos_anchor, "pos_anchor_weight": a.pos_anchor_weight, "neg_code_span": a.neg_code_span,
@@ -468,9 +526,9 @@ def main():
     ref = reference_cache(model, rows, lora, out, a.ref_dir, chip) if a.objective == "gaw" else {"__reused__": 0}
     reused = ref.pop("__reused__")
     log(out, {"event": "reference_cached", "rows": len(ref), "reused_from_ref_dir": reused, "chip": chip})
-    v0 = val_eval(model, val_groups, lora, scale)
+    v0 = val_eval(model, val_groups, lora, scale, guard)
     log(out, {"event": "eval", "step": 0, **v0})
-    pos0 = v0["val_pos_lbar"]
+    pos0, pos0_guard = v0["val_pos_lbar"], v0.get("val_pos_lbar_guard")
     step, stop, judged, delivery = 0, None, None, None
     steps_per_epoch = math.ceil(len(groups) / a.groups_per_step)
     for epoch in range(a.max_epochs):
@@ -597,18 +655,16 @@ def main():
             mid_epoch = (s0 // a.groups_per_step + 1) == max(1, steps_per_epoch // 2)
             full_eval = (a.eval_every and step % a.eval_every == 0) or mid_epoch or end_of_epoch or last
             if not full_eval and a.displacement_every and step % a.displacement_every == 0:
-                vp = val_pos_lbar(model, val_groups, lora, scale)
-                log(out, {"event": "displacement_check", "step": step, "val_pos_lbar": vp, "step0": pos0})
-                if not math.isfinite(vp):
-                    stop = "divergence: non-finite val log-prob"
-                elif vp < pos0 - 0.05:
-                    stop = f"displacement: val positives' lbar {vp:.4f} < step-0 {pos0:.4f} - 0.05"
+                vp, vg = val_pos_lbar(model, val_groups, lora, scale, guard)
+                rec = {"event": "displacement_check", "step": step, "val_pos_lbar": vp, "step0": pos0}
+                if guard is not None:
+                    rec.update(val_pos_lbar_guard=vg, step0_guard=pos0_guard)
+                log(out, rec)
+                stop = displacement_stop(vp, vg, pos0, pos0_guard)
             if full_eval and not stop:
-                v = val_eval(model, val_groups, lora, scale)
-                if not math.isfinite(v["val_pos_lbar"]):  # guards FIRST: a tripped checkpoint is never judged (N2)
-                    stop = "divergence: non-finite val log-prob"
-                elif v["val_pos_lbar"] < pos0 - 0.05:
-                    stop = f"displacement: val positives' lbar {v['val_pos_lbar']:.4f} < step-0 {pos0:.4f} - 0.05"
+                v = val_eval(model, val_groups, lora, scale, guard)
+                # guards FIRST: a tripped checkpoint is never judged (N2)
+                stop = displacement_stop(v["val_pos_lbar"], v.get("val_pos_lbar_guard"), pos0, pos0_guard)
                 d = save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "cursor": s0 + len(chunk),
                                                      "end_of_epoch": end_of_epoch, "init_sha256": init_sha,
                                                      "attempt": a.attempt, "guard_tripped": stop}, a, base_identity)
