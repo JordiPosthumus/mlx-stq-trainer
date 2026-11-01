@@ -180,6 +180,71 @@ def markdown(rep):
     return "\n".join(out) + "\n"
 
 
+# ------------------------------------------------------------------------------------------------- full depth (CPU spec)
+def pick_cpu_rows(train_groups, val_groups, n_train=5, n_val=5):
+    """The ~20-row full-depth sample: the first n_train train groups' positive + first negative, and the first n_val
+    val tasks' first positive + first negative (deterministic, distinct tasks)."""
+    out = []
+    for split, groups, n in (("t", train_groups, n_train), ("v", val_groups, n_val)):
+        seen = set()
+        for g in groups:
+            if len(seen) >= n:
+                break
+            if g[0]["task"] in seen:
+                continue
+            pos = next((r for r in g if r["role"] == "pos"), None)
+            neg = next((r for r in g if r["role"] == "neg"), None)
+            if pos is None or neg is None:
+                continue
+            seen.add(g[0]["task"])
+            out += [(f"{split}{r['i']:04d}", split, r) for r in (pos, neg)]
+    return out
+
+
+def merge_routes(routes_dir, row_map, layers, n_exp):
+    """gate_mass / task_code (routing_dump's format) from cpu_routes.py's routes_<key>.npz + the row map."""
+    keys = ("code", "code_pos", "code_neg", "answer", "prose", "val_code", "val_answer")
+    acc = {L: {k: np.zeros(n_exp) for k in keys + tuple(k + "_w" for k in keys)} for L in layers}
+    task_code = {L: {} for L in layers}
+    for key, m in sorted(row_map.items()):
+        z = np.load(Path(routes_dir) / f"routes_{key}.npz")
+        S = int(m["S"])
+        r = {"loss_start": m["loss_start"], "code_span": m["code_span"]}
+        (clo, chi), (alo, ahi) = spans_of(r, S)
+        for L in layers:
+            ix, w = z[f"L{L}_idx"], z[f"L{L}_w"]
+            if ix.shape[0] != S:
+                raise SystemExit(f"{key} layer {L}: {ix.shape[0]} route rows != S {S}")
+            A = acc[L]
+            if m["split"] == "t":
+                accumulate(A, "code", ix, w, clo, chi, n_exp)
+                accumulate(A, "code_" + m["role"], ix, w, clo, chi, n_exp)
+                accumulate(A, "answer", ix, w, alo, ahi, n_exp)
+                accumulate(A, "prose", ix, w, alo, clo, n_exp)
+                accumulate(A, "prose", ix, w, chi, ahi, n_exp)
+                tc = task_code[L].setdefault(str(m["task"]), np.zeros(n_exp))
+                tc += np.bincount(np.asarray(ix[clo:chi]).ravel().astype(np.int64), minlength=n_exp)[:n_exp]
+            else:
+                accumulate(A, "val_code", ix, w, clo, chi, n_exp)
+                accumulate(A, "val_answer", ix, w, alo, ahi, n_exp)
+    gm = {str(L): {k: v.tolist() for k, v in acc[L].items()} for L in layers}
+    tc = {str(L): {t: v.tolist() for t, v in task_code[L].items()} for L in layers}
+    return gm, tc
+
+
+def pack_group_info(pack, layers):
+    from exl3_mlx import stq
+    gi = {}
+    for L in layers:
+        cands = [Path(pack) / f"model-layer-{L:02d}.safetensors", Path(pack) / f"model-layer-{L}.safetensors"]
+        path = str(next(c for c in cands if c.exists()))
+        sizes = stq.layer_group_sizes(path, L)
+        _, h = stq.st_header(path)
+        gi[str(L)] = {"sizes": sizes, "bpw": [h[f"model.layers.{L}.mlp.switch_mlp.gate_proj.g{g}.trellis"]["shape"][-1]
+                                              / 16 for g in range(len(sizes))]}
+    return gi
+
+
 # ------------------------------------------------------------------------------------------------- accumulation
 def spans_of(r, S):
     """(code positions, answer positions) as [lo, hi) stream-position ranges, clipped to [0, S)."""
@@ -212,9 +277,43 @@ def main(argv=None):
     ap.add_argument("--row-cap", type=int, default=16384)
     ap.add_argument("--report-only", action="store_true")
     ap.add_argument("--group-info", default=None)
+    ap.add_argument("--make-cpu-rows", action="store_true",
+                    help="write rows.npz + row_map.json + keys.txt (the ~20-row full-depth sample) into --out; no GPU")
+    ap.add_argument("--from-routes", default=None, help="cpu_routes.py output dir: report layers 0-35 from it")
     a = ap.parse_args(argv)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    if a.make_cpu_rows or a.from_routes:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if a.make_cpu_rows:
+        import r0_train as R
+        tg = R.load_groups(a.data, {}, a.row_cap, a.summary)
+        vg = R.load_groups(a.val, {}, a.row_cap, a.summary, val=True)
+        picked = pick_cpu_rows(tg, vg)
+        np.savez(out / "rows.npz", **{f"row_{k}": np.asarray(r["input_ids"][:-1], np.int64) for k, _, r in picked})
+        rmap = {k: {"split": sp, "i": r["i"], "task": r["task"], "role": r["role"], "loss_start": r["loss_start"],
+                    "code_span": list(r["code_span"]), "S": len(r["input_ids"]) - 1} for k, sp, r in picked}
+        (out / "row_map.json").write_text(json.dumps(rmap, indent=1))
+        (out / "keys.txt").write_text("\n".join(k for k, _, _ in picked) + "\n")
+        print(f"{len(picked)} rows, {sum(m['S'] for m in rmap.values())} tokens -> {out}")
+        return
+    if a.from_routes:
+        rmap = json.loads((out / "row_map.json").read_text())
+        meta = json.loads((Path(a.from_routes) / "routes.json").read_text())
+        layers = meta["layers"]
+        gm, tc = merge_routes(a.from_routes, rmap, layers, 384)
+        (out / "gate_mass.json").write_text(json.dumps(gm))
+        (out / "task_code.json").write_text(json.dumps(tc))
+        gi = pack_group_info(a.pack, layers)
+        (out / "group_info.json").write_text(json.dumps(gi, indent=1))
+        rep = build_report(gm, tc, a.top_n, gi, a.usage)
+        rep["inputs"] = {"routes": a.from_routes, "routes_binding": {k: meta[k] for k in ("device", "torch", "model")
+                                                                     if k in meta}, "rows": len(rmap)}
+        (out / "report.json").write_text(json.dumps(rep, indent=1))
+        (out / "report.md").write_text(markdown(rep))
+        print(markdown(rep))
+        return
     if a.report_only:
         gm = json.loads((out / "gate_mass.json").read_text())
         tc = json.loads((out / "task_code.json").read_text()) if (out / "task_code.json").exists() else None

@@ -89,3 +89,28 @@ def test_report_only_cli(tmp_path):
     assert r["generic"]["selected_in_generic_bottom_half"] == sum(e >= 192 for e in sel)
     assert r["code"]["n50"] == RD.n_cover(code, 0.5) and r["code"]["ever"] == int((code > 0).sum())
     assert "| 36 | code |" in (tmp_path / "report.md").read_text()
+
+
+def test_pick_cpu_rows_distinct_tasks_pos_neg():
+    def g(task, i0, roles):
+        return [{"task": task, "role": ro, "i": i0 + j} for j, ro in enumerate(roles)]
+    tg = [g("a", 0, ["pos", "neg", "neg"]), g("a", 3, ["pos", "neg"]), g("b", 5, ["pos", "neg"]),
+          g("c", 7, ["neg", "pos"])]
+    vg = [g("x", 0, ["pos", "pos", "neg"]), g("y", 3, ["neg"])]
+    p = RD.pick_cpu_rows(tg, vg, n_train=5, n_val=5)
+    assert [k for k, _, _ in p] == ["t0000", "t0001", "t0005", "t0006", "t0008", "t0007", "v0000", "v0002"]
+
+
+def test_merge_routes_matches_direct_accumulation(tmp_path):
+    rng = np.random.default_rng(3)
+    rmap, direct = {}, {"code": np.zeros(384), "val_code": np.zeros(384)}
+    for key, split in (("t0001", "t"), ("v0002", "v")):
+        S = 30
+        ix = rng.integers(0, 384, (S, 6)).astype(np.int16)
+        w = rng.random((S, 6)).astype(np.float32)
+        np.savez(tmp_path / f"routes_{key}.npz", L0_idx=ix, L0_w=w, L5_idx=ix, L5_w=w)
+        rmap[key] = {"split": split, "task": "a", "role": "pos", "loss_start": 10, "code_span": [3, 12], "S": S}
+        direct["code" if split == "t" else "val_code"] += np.bincount(ix[12:21].ravel(), minlength=384)
+    gm, tc = RD.merge_routes(tmp_path, rmap, [0, 5], 384)
+    assert np.array_equal(gm["0"]["code"], direct["code"]) and np.array_equal(gm["5"]["val_code"], direct["val_code"])
+    assert np.array_equal(tc["0"]["a"], direct["code"])
