@@ -36,7 +36,8 @@ TARGET_OF = {"wq_a": "wq_a", "wq_b": "wq_b", "wkv": "wkv", "wo_a": "wo_a", "wo_b
 SITE_OF = {v: k for k, v in TARGET_OF.items()}
 FORMAT, FORMAT_WIDE = "exl3-mlx-deepseek-short-text-v1", "exl3-mlx-deepseek-short-text-v1-wide1"
 ENGINE_SEMANTICS = "deepseek-v41-sparse-prefill-v4-grouped-vjp-nested-attention"
-KNOWN_TARGETS = ("wq_a", "wq_b", "wkv", "wo_a", "wo_b", "shexp_w1", "shexp_w2", "shexp_w3")
+KNOWN_TARGETS = ("wq_a", "wq_b", "wkv", "wo_a", "wo_b", "shexp_w1", "shexp_w2", "shexp_w3", "xexp")
+TARGET_OF["xexp"] = "xexp"
 
 
 # ---------------------------------------------------------------------------------------------------------------- keys
@@ -48,11 +49,34 @@ def adapter_key(layer, site, part, group=None):
     return f"blocks.{layer}.ffn.shared_experts.{site}.lora_{part}"
 
 
+def xexp_key(layer, expert, proj, part):
+    """Spec per-expert key (dsv41-wide/dsv41/adapter.py target_prefixes 'xexp')."""
+    return f"blocks.{layer}.ffn.experts.{int(expert)}.{proj}.lora_{part}"
+
+
+def xexp_experts(tensors):
+    """{layer: [expert ids]} found among xexp keys."""
+    out = {}
+    for k in tensors:
+        p = k.split(".")
+        if len(p) == 7 and p[2] == "ffn" and p[3] == "experts":
+            out.setdefault(int(p[1]), set()).add(int(p[4]))
+    return {L: sorted(v) for L, v in out.items()}
+
+
 def lora_to_tensors(lora):
-    """{layer: {site: (a, b)}} -> {sushi/spec key: fp32 numpy} (wo_a split into its 8 groups)."""
+    """{layer: {site: (a, b)}} -> {sushi/spec key: fp32 numpy} (wo_a split into its 8 groups; xexp per expert and
+    projection, the spec 'xexp' keys)."""
     out = {}
     for L, d in lora.items():
-        for s, (a, b) in d.items():
+        for s, v in d.items():
+            if s == block.XEXP:
+                for e, pd in v.items():
+                    for proj, (a, b) in pd.items():
+                        out[xexp_key(L, e, proj, "a")] = np.array(a, np.float32)
+                        out[xexp_key(L, e, proj, "b")] = np.array(b, np.float32)
+                continue
+            a, b = v
             a, b = np.array(a, np.float32), np.array(b, np.float32)
             if s == "wo_a":
                 for g in range(a.shape[0]):
@@ -64,9 +88,14 @@ def lora_to_tensors(lora):
 
 def tensors_to_lora(tensors, layers, sites):
     lora = {}
+    xe = xexp_experts(tensors) if block.XEXP in sites else {}
     for L in layers:
         d = {}
         for s in sites:
+            if s == block.XEXP:
+                d[s] = {e: {p: (mx.array(tensors[xexp_key(L, e, p, "a")]), mx.array(tensors[xexp_key(L, e, p, "b")]))
+                            for p in block.XPROJ} for e in xe.get(L, [])}
+                continue
             if s == "wo_a":
                 d[s] = (mx.array(np.stack([tensors[adapter_key(L, s, "a", g)] for g in range(8)])),
                         mx.array(np.stack([tensors[adapter_key(L, s, "b", g)] for g in range(8)])))
@@ -76,11 +105,14 @@ def tensors_to_lora(tensors, layers, sites):
     return lora
 
 
-def init_lora(weights, layers, sites, rank, seed):
+def init_lora(weights, layers, sites, rank, seed, experts=None):
     """Spec init contract: A ~ U(-1/sqrt(in), 1/sqrt(in)), B = 0 (step 0 == the base model). numpy PCG64(seed), drawn in
-    (layer, site, group) order. Ship the result as a content-addressed file (save_tensors) - never redraw it."""
+    (layer, site, group) order; xexp (experts = {layer: [ids]}) after a layer's other sites, in (expert, w1, w3, w2)
+    order, dims from the expert's own projections. Ship the result as a content-addressed file - never redraw it."""
     g = np.random.default_rng(seed)
     lora = {}
+    if block.XEXP in sites and not experts:
+        raise ValueError("xexp needs the expert selection {layer: [ids]}")
     for L in layers:
         W, d = weights[L], {}
         for s in block.SITES:
@@ -95,6 +127,17 @@ def init_lora(weights, layers, sites, rank, seed):
                 din, dout = getattr(W, s).m.shape
                 a = g.uniform(-1, 1, (din, rank)).astype(np.float32) / np.float32(math.sqrt(din))
                 d[s] = (mx.array(a), mx.zeros((rank, dout), dtype=mx.float32))
+        if block.XEXP in sites:
+            xd = {}
+            for e in sorted(int(x) for x in experts.get(L, experts.get(str(L), []))):
+                ms = W.expert(e)
+                pd = {}
+                for proj, m in zip(block.XPROJ, ms):  # expert() returns (w1 gate, w3 up, w2 down)
+                    din, dout = m.m.shape
+                    a = g.uniform(-1, 1, (din, rank)).astype(np.float32) / np.float32(math.sqrt(din))
+                    pd[proj] = (mx.array(a), mx.zeros((rank, dout), dtype=mx.float32))
+                xd[e] = pd
+            d[block.XEXP] = xd
         lora[L] = d
     return lora
 
@@ -124,8 +167,8 @@ def export_adapter(lora, directory, *, rank, alpha, base_identity, training=None
     layers = sorted(lora)
     sites = sorted({s for d in lora.values() for s in d})
     targets = tuple(t for t in KNOWN_TARGETS if t in {TARGET_OF[s] for s in sites})
-    if not {"wq_a", "wo_b"} <= set(targets):
-        raise ValueError("wide1 adapters always hold wq_a and wo_b")
+    if not {"wq_a", "wo_b"} <= set(targets) and "xexp" not in targets:
+        raise ValueError("wide1 adapters hold wq_a and wo_b (or are an xexp per-expert adapter)")
     default = set(targets) == {"wq_a", "wo_b"}
     tensors = lora_to_tensors(lora)
     for k, t in tensors.items():
@@ -147,6 +190,10 @@ def export_adapter(lora, directory, *, rank, alpha, base_identity, training=None
         config["targets"] = sorted(targets)
         if "wo_a" in targets:
             config["wo_a_groups"] = 8
+        if "xexp" in targets:  # spec dsv41.adapter save_adapter 'per_expert_lora'
+            config["per_expert_lora"] = {"rank": int(rank), "alpha": float(alpha),
+                                         "experts": {str(L): sorted(int(e) for e in lora[L].get(block.XEXP, {}))
+                                                     for L in layers}}
     (directory / "adapter_config.json").write_text(json.dumps(config, indent=2) + "\n")
     back = load_tensors(path)
     if set(back) != set(tensors) or any(not np.array_equal(back[k], tensors[k]) for k in tensors):
@@ -290,11 +337,13 @@ class Model:
         state = {k: [st[k][0] for st in states] for k in ("shared_kv", "index_keys", "candidates", "selected")}
         mx.eval(*hs, *pres)
         block._tick("load_entry", t0)
-        saved = {}
+        saved, routes = {}, [dict() for _ in rows]
         for L in self.layers:
             layer = Layer(self.weights[L], scale)
             outs, nxt, store = layer.forward(hs, pres, lora[L], state)
             saved[L] = (hs, pres, store, layer)
+            for i in range(len(rows)):  # route indices as the forward computed them (xexp dose logging)
+                routes[i][L] = np.array(store["idx"][i]).astype(np.int16)
             hs, pres = outs, nxt
         d_out, d_pre, infos = [], [], []
         for i, r in enumerate(rows):
@@ -305,7 +354,7 @@ class Model:
             block._tick("head_fwd_bwd", t0)
             d_out.append(dh)
             d_pre.append(dpre)
-            infos.append({"logp": -nll, "nll_sum": nll_sum, "cot": cot})
+            infos.append({"logp": -nll, "nll_sum": nll_sum, "cot": cot, "route_idx": routes[i]})
         flips0 = block.STATS["route_flips_recompute"]
         per = [dict() for _ in rows]
         for L in reversed(self.layers):
@@ -318,6 +367,19 @@ class Model:
         for info in infos:
             info["route_flips_recompute"] = flips
         return list(zip(per, infos))
+
+    def routing(self, row, lora, scale):
+        """Forward-only routing dump (DESIGN_CAPACITY_RUN_v2 2): per layer (route indices [S, top_k] int16, route weights
+        [S, top_k] fp32) as Layer.forward computes them; no store is kept."""
+        h, pre, state = load_entry(row["entry"], len(row["input_ids"]) - 1)
+        mx.eval(h, pre, *state["shared_kv"], *state["index_keys"], *state["candidates"])
+        hs, pres, out = [h], [pre], {}
+        for L in self.layers:
+            layer = Layer(self.weights[L], scale, keep_ffn_side=False)
+            outs, nxt, store = layer.forward(hs, pres, lora[L], state)
+            out[L] = (np.array(store["idx"][0]).astype(np.int16), np.array(store["w"][0].astype(mx.float32)))
+            hs, pres = outs, nxt
+        return out
 
     def logprob(self, row, lora, scale):
         """Per-token log-prob over the supervised span (fp32 numpy), forward only."""
@@ -340,6 +402,7 @@ class Model:
             d_out, d_pre, g = layer.backward(hs, pres, lora[L], state, store, d_out, d_pre)
             grads[L] = g
         return grads, {"logp": -nll, "nll_sum": nll_sum, "cot": cot,
+                       "route_idx": {L: np.array(saved[L][2]["idx"][0]).astype(np.int16) for L in self.layers},
                        "route_flips_recompute": block.STATS["route_flips_recompute"] - flips0}
 
 

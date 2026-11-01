@@ -411,6 +411,7 @@ def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False)
             info["coupled"] += 1
             bk = bind_of.get(str(r["entry"]), "unverified")
             info["mix"][bk] = info["mix"].get(bk, 0) + 1
+            xexp_count(info, r, ginfo, getattr(a, "_xsel", None))
             gt_ = T.lora_to_tensors(grads)
             acc = gt_ if acc is None else {k: (acc[k] + gt_[k]).astype(np.float32) for k in acc}  # left fold
             toks += len(r["input_ids"]) - r["loss_start"]
@@ -420,6 +421,40 @@ def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False)
     nc = [c[row_id(n)] for g in chunk for n in g[1:]]
     info["c_pos_mean"], info["c_neg_mean"] = float(np.mean(pc)), float(np.mean(nc))
     return acc, toks, info, None
+
+
+def xexp_count(info, r, ginfo, xsel):
+    """Per-expert routed CODE-token counts for the step (DESIGN v2 3.4 / REVIEW N5 dose): stream positions
+    [loss_start - 1 + a, loss_start - 1 + b) of the row's code span, every top-k slot, selected experts only."""
+    if not xsel or "route_idx" not in ginfo or not r.get("code_span"):
+        return
+    a0, b0 = r["code_span"]
+    lo, hi = r["loss_start"] - 1 + int(a0), r["loss_start"] - 1 + int(b0)
+    acc = info.setdefault("xexp_counts", {})
+    for L, idx in ginfo["route_idx"].items():
+        if L not in xsel:
+            continue
+        ids, cnt = np.unique(np.asarray(idx)[lo:hi].ravel(), return_counts=True)
+        d = acc.setdefault(str(L), {})
+        for e, c in zip(ids.tolist(), cnt.tolist()):
+            if e in xsel[L]:
+                d[str(e)] = d.get(str(e), 0) + int(c)
+
+
+def xexp_dose(old, new, counts):
+    """Per selected expert: |dB| (L2 over its w1/w3/w2 B deltas) this step, and its routed code-token count."""
+    out = {}
+    for k in old:
+        p = k.split(".")
+        if len(p) == 7 and p[3] == "experts" and k.endswith("lora_b"):
+            L, e = p[1], p[4]
+            d = new[k].astype(np.float64) - old[k].astype(np.float64)
+            out.setdefault(L, {}).setdefault(e, {"dB": 0.0, "code_tokens": 0})["dB"] += float(np.sum(d * d))
+    for L, d in out.items():
+        for e, v in d.items():
+            v["dB"] = float(np.sqrt(v["dB"]))
+            v["code_tokens"] = int(((counts or {}).get(L) or {}).get(e, 0))
+    return out
 
 
 def update_ratio(old, new, lr):
@@ -586,7 +621,10 @@ def main():
     ap.add_argument("--neg-code-span", action="store_true")
     ap.add_argument("--neg-mask-spans", action="store_true",
                     help="negatives use only meta neg_mask_spans (inside the code span) for loss, masks and hinge")
-    ap.add_argument("--sites", default=",".join(DEFAULT_SITES))
+    ap.add_argument("--sites", default=",".join(DEFAULT_SITES),
+                    help="comma list of block sites, plus 'xexp' (per-expert LoRA on --expert-select's experts)")
+    ap.add_argument("--expert-select", default=None,
+                    help="xexp: JSON {layer: [expert ids]} (tools/select_experts.py); its sha256 goes in run.json")
     ap.add_argument("--rank", type=int, default=64)
     ap.add_argument("--alpha", type=float, default=128.0)
     ap.add_argument("--seed", type=int, default=1031, help="LoRA init draw only (init_lora); recorded next to the init")
@@ -725,6 +763,20 @@ def main():
     env = benchlib.environment(TREE)
     roots = [Path(r) for r in a.entries.split(",")]
     sites = tuple(s for s in block.SITES if s in a.sites.split(","))
+    xsel, xsel_rec = None, None
+    if block.XEXP in a.sites.split(","):
+        if not a.expert_select:
+            raise SystemExit("--sites xexp needs --expert-select")
+        raw = Path(a.expert_select).read_bytes()
+        xsel = {int(L): sorted(int(e) for e in v) for L, v in json.loads(raw).items()}
+        xsel_rec = {"path": a.expert_select, "sha256": hashlib.sha256(raw).hexdigest(),
+                    "experts": {str(L): v for L, v in sorted(xsel.items())}}
+        sites = sites + (block.XEXP,)
+    elif a.expert_select:
+        raise SystemExit("--expert-select applies to --sites ...,xexp only")
+    unknown = set(a.sites.split(",")) - set(block.SITES) - {block.XEXP}
+    if unknown:
+        raise SystemExit(f"--sites: unknown {sorted(unknown)}")
     base_identity = json.loads(Path(a.base_identity).read_text())["base_identity"]
     t0 = time.perf_counter()
     model = T.Model(a.pack)
@@ -797,20 +849,25 @@ def main():
                 raise SystemExit(f"--init {a.init} was drawn with seed {rec.get('seed')} rank {rec.get('rank')}; this run "
                                  f"says --seed {a.seed} --rank {a.rank} (use a new --init path for a new seed)")
         lora = T.tensors_to_lora(T.load_tensors(a.init), model.layers, sites)
+        if xsel is not None:  # the init must hold exactly the selected experts
+            got = {L: sorted(lora[L].get(block.XEXP, {})) for L in model.layers}
+            if got != {L: xsel.get(L, []) for L in model.layers}:
+                raise SystemExit(f"--init xexp experts {got} != --expert-select {xsel}")
         init_sha = T.file_sha256(a.init)
     else:
-        lora = T.init_lora(model.weights, model.layers, sites, a.rank, a.seed)
+        lora = T.init_lora(model.weights, model.layers, sites, a.rank, a.seed, experts=xsel)
         init_path = Path(a.init) if a.init else out / "init.safetensors"
         init_sha = T.save_tensors(T.lora_to_tensors(lora), init_path)
         Path(str(init_path) + ".json").write_text(json.dumps({"seed": a.seed, "rank": a.rank, "sites": list(sites),
                                                               "sha256": init_sha, "drawn_by": "stqtrain.init_lora"}))
     scale = a.alpha / a.rank
+    a._xsel = xsel
     opt = T.new_opt(T.lora_to_tensors(lora))
     # every LoRA B == 0 at the start -> the model IS the reference; round 0b's step-1 sanity requires c_r == 0.0 exactly
     init_b_zero = all(not np.any(v) for k, v in T.lora_to_tensors(lora).items() if k.endswith("lora_b"))
     meta = {"env": env, "tier": tier, "args": vars(a), "init_sha256": init_sha, "entries": receipt,
             "groups": len(groups), "rows": len(rows),
-            "val_groups": len(val_groups), "val_guard": vguard, "attempt": a.attempt,
+            "val_groups": len(val_groups), "val_guard": vguard, "attempt": a.attempt, "expert_select": xsel_rec,
             "mlx_cache_limit": cache_rec, "judged_epoch": a.judged_epoch, "offline": off_rec,
             "t_load_s": time.perf_counter() - t0}
     (out / "run.json").write_text(json.dumps(meta, indent=1, default=str))
@@ -870,6 +927,7 @@ def main():
                     stop = f"divergence: {e}"
                     break
                 upd = update_ratio(params, new_params, a.lr)
+                xdose = xexp_dose(params, new_params, info.get("xexp_counts")) if xsel is not None else None
                 lora = T.tensors_to_lora(new_params, model.layers, sites)
                 step += 1
                 rec = {"event": "step", "step": step, "epoch": epoch, "loss": info["loss"] / len(chunk),
@@ -878,7 +936,7 @@ def main():
                        "route_flips_recompute": 0, "h_mean": info["h_mean"], "pairs": info["pairs"],
                        "c_pos_mean": info["c_pos_mean"], "c_neg_mean": info["c_neg_mean"],
                        "anchor_rows_active": info["anchor_on"], "coupled_rows": info["coupled"],
-                       "update_over_lr": upd, "producer_mix": info["mix"],
+                       "update_over_lr": upd, "producer_mix": info["mix"], "xexp_dose": xdose,
                        "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
                        "t_expert_read_s": block.STATS["t_read"] - st0["t_read"],
                        "t_expert_decode_s": block.STATS["t_decode"] - st0["t_decode"],

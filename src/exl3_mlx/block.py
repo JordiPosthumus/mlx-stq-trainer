@@ -73,13 +73,19 @@ def lora_apply(base: STQ, x, a, b, scale):
 A1_SITES, A2_SITES, SH_SITES = ("wq_a", "wq_b", "wkv"), ("wo_a", "wo_b"), ("w1", "w3", "w2")
 SITES = A1_SITES + A2_SITES + SH_SITES
 LEGACY = ("wq_a", "wo_b")
+XEXP = "xexp"  # per-expert LoRA on a listed subset of routed experts: {expert id: {"w1"|"w3"|"w2": (a, b)}}
+XPROJ = ("w1", "w3", "w2")
 
 
 def as_lora(lora):
-    """Accept the legacy (aq, bq, ao, bo) tuple or a site dict; return (dict, legacy?)."""
+    """Accept the legacy (aq, bq, ao, bo) tuple or a site dict; return (dict, legacy?). A site dict holds wq_a + wo_b
+    (the sushi wide1 contract) plus any of SITES, OR is an xexp-only / MLP-only training tree (DESIGN_CAPACITY_RUN_v2
+    1.4: c1 adapts only routed experts); sites outside SITES + {xexp} are refused."""
     if isinstance(lora, dict):
-        if not {"wq_a", "wo_b"} <= set(lora) or set(lora) - set(SITES):
-            raise ValueError(f"LoRA sites must include wq_a, wo_b and be within {SITES}: {sorted(lora)}")
+        if set(lora) - set(SITES) - {XEXP}:
+            raise ValueError(f"LoRA sites must be within {SITES} + ({XEXP},): {sorted(lora)}")
+        if not {"wq_a", "wo_b"} <= set(lora) and set(lora) & set(A1_SITES + A2_SITES):
+            raise ValueError(f"an attention-adapted LoRA must include wq_a and wo_b: {sorted(lora)}")
         return lora, False
     aq, bq, ao, bo = lora
     return {"wq_a": (aq, bq), "wo_b": (ao, bo)}, True
@@ -273,7 +279,7 @@ class Layer:
             xfs.append(xf); mids.append((h_mid, post2, comb2, ffn_pre, attn_pre)); idxs.append(idx); wts.append(w)
         slots = [expert_slots(np.array(i), self.n_exp) for i in idxs]
         t0 = time.perf_counter()
-        routed = self._moe_forward(slots, xfs, wts)
+        routed = self._moe_forward(slots, xfs, wts, lora.get(XEXP))
         t0 = _tick("fwd_moe_routed", t0)
         outs, moe_outs = [], []
         for r in range(n):
@@ -288,19 +294,23 @@ class Layer:
             store["ffn_side"] = [(m[4], m[0], xfs[r], m[1], m[2]) for r, m in enumerate(mids)]
         return outs, [m[3] for m in mids], store
 
-    def _moe_forward(self, slots, xs, ws):
+    def _moe_forward(self, slots, xs, ws, xlora=None):
+        """xlora: {expert id: {w1, w3, w2: (a, b)}} - those experts run the spec LoRALinear on each projection (the
+        down delta sees the route-weighted hidden, as the base w2 does); every other expert is unchanged."""
         outs = [mx.zeros((x.shape[0], x.shape[1]), dtype=mx.float32) for x in xs]
         for k in range(self.n_exp):
             if not any(len(sl[k][0]) for sl in slots):
                 continue
             ms = self.W.expert(k)
+            xl = xlora.get(k) if xlora else None
             for r, sl in enumerate(slots):
                 tok, slot = sl[k]
                 if len(tok):
                     ti = mx.array(tok.astype(np.int32))
                     wk = ws[r][ti, mx.array(slot.astype(np.int32))][:, None]
-                    outs[r] = outs[r].at[ti].add(swiglu_expert(mx.take(xs[r], ti, axis=0), wk, ms,
-                                                               self.W.limit).astype(mx.float32))
+                    y = (swiglu_expert(mx.take(xs[r], ti, axis=0), wk, ms, self.W.limit) if xl is None else
+                         swiglu_expert(mx.take(xs[r], ti, axis=0), wk, ms, self.W.limit, xl, self.scale))
+                    outs[r] = outs[r].at[ti].add(y.astype(mx.float32))
             if k % self.ec == self.ec - 1:
                 ev(*outs)
         ev(*outs)
@@ -356,7 +366,9 @@ class Layer:
             t0 = _tick("bwd_recompute_ffn_side", t0)
         # MoE backward (spec _backward): dx_f32 = routed + shared + gate path, rounded once
         t0 = time.perf_counter()
-        dx_routed, dws = self._moe_backward(store["slots"], [f[2] for f in ffn], store["w"], [p[0] for p in part])
+        xlora = lora.get(XEXP)
+        dx_routed, dws, xg = self._moe_backward(store["slots"], [f[2] for f in ffn], store["w"], [p[0] for p in part],
+                                                xlora)
         t0 = _tick("bwd_moe_routed", t0)
         g1 = [mx.zeros(a.shape, dtype=mx.float32) for a in p1]
         g2 = [mx.zeros(a.shape, dtype=mx.float32) for a in p2]
@@ -400,7 +412,7 @@ class Layer:
             dpre_in.append(dpre_lag)
             if per_row:
                 rows_g.append({**unflat(list(d1), lora, A1_SITES), **unflat(list(d2), lora, A2_SITES),
-                               **unflat(list(dsh), lora, SH_SITES)})
+                               **unflat(list(dsh), lora, SH_SITES), **({XEXP: xg[r]} if xlora else {})})
                 ev(*d1, *d2, *dsh, dh_in[-1], dpre_in[-1])
             else:
                 g1 = [a + b for a, b in zip(g1, d1)]
@@ -413,27 +425,49 @@ class Layer:
                 raise ValueError("per_row needs a site-dict lora")
             return dh_in, dpre_in, rows_g
         grads = {**unflat(g1, lora, A1_SITES), **unflat(g2, lora, A2_SITES), **unflat(g3, lora, SH_SITES)}
+        if xlora:  # summed over rows in row order (the per-row fold is the caller's when per_row)
+            grads[XEXP] = {e: {p: tuple(sum((xg[r][e][p][i] for r in range(1, n)), xg[0][e][p][i]) for i in (0, 1))
+                               for p in XPROJ} for e in xlora}
         if legacy:
             return dh_in, dpre_in, [*grads["wq_a"], *grads["wo_b"]]
         return dh_in, dpre_in, grads
 
-    def _moe_backward(self, slots, xs, ws, cots):
+    def _moe_backward(self, slots, xs, ws, cots, xlora=None):
+        """Returns (dx per row, d route-weight per row, xexp grads per row). For an adapted expert the per-expert VJP
+        also returns dA/dB of its three projections; they go to that expert's slot of THIS row's grads, so the
+        caller's per-row fold stays in row order (bitwise rpp-2 equivalence). An expert a row never routes to gets
+        exact zeros in that row's grads."""
         dxs = [mx.zeros(x.shape, dtype=mx.float32) for x in xs]
         dws = [mx.zeros(w.shape, dtype=mx.float32) for w in ws]
+        xg = [{e: {p: (mx.zeros(xlora[e][p][0].shape, dtype=mx.float32), mx.zeros(xlora[e][p][1].shape,
+                                                                                    dtype=mx.float32))
+                   for p in XPROJ} for e in xlora} for _ in xs] if xlora else None
         for k in range(self.n_exp):
             if not any(len(sl[k][0]) for sl in slots):
                 continue
             ms = self.W.expert(k)
+            xl = xlora.get(k) if xlora else None
             for r, sl in enumerate(slots):
                 tok, slot = sl[k]
                 if len(tok):
                     ti, si = mx.array(tok.astype(np.int32)), mx.array(slot.astype(np.int32))
                     wk = ws[r][ti, si][:, None]
-                    _, (di, dr) = mx.vjp(lambda z, w_: swiglu_expert(z, w_, ms, self.W.limit),
-                                         [mx.take(xs[r], ti, axis=0), wk], [mx.take(cots[r], ti, axis=0)])
+                    if xl is None:
+                        _, (di, dr) = mx.vjp(lambda z, w_: swiglu_expert(z, w_, ms, self.W.limit),
+                                             [mx.take(xs[r], ti, axis=0), wk], [mx.take(cots[r], ti, axis=0)])
+                    else:
+                        ps = [t for p in XPROJ for t in xl[p]]
+                        _, gr = mx.vjp(
+                            lambda z, w_, *pp: swiglu_expert(
+                                z, w_, ms, self.W.limit, {p: (pp[2 * i], pp[2 * i + 1]) for i, p in enumerate(XPROJ)},
+                                self.scale),
+                            [mx.take(xs[r], ti, axis=0), wk, *ps], [mx.take(cots[r], ti, axis=0)])
+                        di, dr = gr[0], gr[1]
+                        xg[r][k] = {p: (gr[2 + 2 * i].astype(mx.float32), gr[3 + 2 * i].astype(mx.float32))
+                                    for i, p in enumerate(XPROJ)}
                     dxs[r] = dxs[r].at[ti].add(di.astype(mx.float32))
                     dws[r] = dws[r].at[ti, si].add(dr[:, 0].astype(mx.float32))
             if k % self.ec == self.ec - 1:
-                ev(*dxs, *dws)
-        ev(*dxs, *dws)
-        return dxs, dws
+                ev(*dxs, *dws, *([t for g in xg for d in g.values() for ab in d.values() for t in ab] if xg else []))
+        ev(*dxs, *dws, *([t for g in xg for d in g.values() for ab in d.values() for t in ab] if xg else []))
+        return dxs, dws, xg
