@@ -25,6 +25,16 @@ from pathlib import Path
 import numpy as np
 
 
+def pending_keys(keys, rows, out: Path, entry_name) -> list:
+    """Keys still to produce: no local entry AND not listed in <out>/.moved_elsewhere (entries moved off this host
+    after verified copies, tools/prefix/mini_move.py). The done-set must include moved-away entries, or a producer
+    that only sees its local dir recomputes them (2026-10-31 mini incident)."""
+    moved_file = out / ".moved_elsewhere"
+    moved = set(moved_file.read_text().split()) if moved_file.exists() else set()
+    return [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists()
+            and entry_name(rows[k]) not in moved]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--spec", required=True)
@@ -113,10 +123,7 @@ def main():
 
     # entries produced here but moved off this host after verified copies (tools/prefix/mini_move.py) are listed in
     # <out>/.moved_elsewhere; without this the producer would recompute them (it only sees its local out dir)
-    moved_file = out / ".moved_elsewhere"
-    moved = set(moved_file.read_text().split()) if moved_file.exists() else set()
-    todo = [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists()
-            and entry_name(rows[k]) not in moved]
+    todo = pending_keys(keys, rows, out, entry_name)
     log(f"{len(keys)} rows, {len(todo)} to produce, group {a.group}, threads {a.threads}, binding producer dsv41-cpu, class {producer_class}")
     if not todo:
         log("nothing to produce")
