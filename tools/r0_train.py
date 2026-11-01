@@ -37,6 +37,7 @@ sys.path.insert(0, str(TREE / "bench"))
 sys.path.insert(0, str(TREE / "tools"))
 import benchlib  # noqa: E402
 import power  # noqa: E402
+import r0b_objective as OB  # noqa: E402
 from exl3_mlx import block  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 from exl3_mlx.precision import require_tier_a  # noqa: E402
@@ -47,6 +48,15 @@ ROUND0_DATA = __import__("re").compile(r"^round0(-val)?\.rows\.jsonl$")
 ROUND0_PREREG = {"groups_per_step": 4, "neg_row_hinge": 0.025, "pos_anchor": 0.01, "pos_anchor_weight": 1.0,
                  "neg_code_span": True, "neg_mask_spans": True, "delivery_pos_min": 0.02, "delivery_neg_max": -0.015,
                  "undosed_max": 0.005, "displacement_every": 8}  # 8: PLAN_ROUND0 section 3 AMENDMENT (coordinator)
+# PLAN_ROUND0B_v2 section 6.1 (6) + REVIEW_ROUND0B_v2 N4: --round0b fills these and refuses any other value
+ROUND0B_PREREG = {"objective": "ipo_code", "ipo_tau": 0.05, "ipo_anchor_lambda": 1.0, "lr": 1e-4, "groups_per_step": 4,
+                  "max_epochs": 2, "judged_epoch": 2, "rows_per_pass": 2, "displacement_every": 8,
+                  "mlx_cache_limit_gb": 8, "data_seed": 1031, "seed": 1031}
+ROUND0B_SHA = {"init": "b6fc5e65695c2bfeff289474ef4cce81f2f54274b81c06fd7456532c71bc8298",
+               "perm": "e1e98c394eeb3ef34b9e0d5df0509231f159ce3070ebc99d4196f911b10318f7",
+               "val_guard": "e6c527be2083900395ff3dfccd3dbb23605cef21d7b2a8068aecb02f3eedf1fd"}
+ROUND0B_THRESHOLDS = {"d_min": 0.025, "d_incorrect_min": 0.0125, "p_min": -0.005, "dval_min": 0.0, "pval_min": -0.02,
+                      "undosed_max": 0.005}
 EOS = 1
 
 
@@ -214,14 +224,18 @@ def _guard_groups(val_groups, guard):
     return [g for g in val_groups if g[0]["task"] in guard]
 
 
-def val_eval(model, val_groups, lora, scale, guard=None):
+def val_eval(model, val_groups, lora, scale, guard=None, keep=None):
     """Every solve x fail combination within each val task: own-pair accuracy and mean margin of mean-token lbar.
     guard (a set of val task names, --val-guard-tasks): the same statistics again on those tasks only, as <key>_guard
-    (each row's lbar is computed once and shared)."""
+    (each row's lbar is computed once and shared). keep (a dict): receives row_id -> per-token log-probs (round 0b's
+    code-span val contrast reuses this forward)."""
     lbar = {}
     for g in val_groups:
         for r in g:
-            lbar[row_id(r)] = float(np.mean(model.logprob(r, lora, scale), dtype=np.float64))
+            lp = model.logprob(r, lora, scale)
+            if keep is not None:
+                keep[row_id(r)] = lp
+            lbar[row_id(r)] = float(np.mean(lp, dtype=np.float64))
     res = _val_stats(val_groups, lbar)
     if guard is not None:
         res.update({f"{k}_guard": v for k, v in _val_stats(_guard_groups(val_groups, guard), lbar).items()})
@@ -333,6 +347,104 @@ def delivery_pass(model, groups, lora, scale, ref, *, pos_min, neg_max, undosed_
             "undosed_max": undosed_max}, "groups": len(use), "rows": per}
 
 
+def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False):
+    """Round 0b, design (a) (PLAN_ROUND0B_v2 6.1(1), REVIEW_ROUND0B_v2 NS3):
+      1. coefficient pass: forward-only Model.logprob of every row of the step -> c_r on its code span;
+      2. per group: dL/dc (r0b_objective.group_terms; the step divides by its groups in clip_and_adam, D19);
+      3. grad pass: Model.rows_grads (rows-per-pass sub-batches, the round-0 path) with the token cotangent
+         -(dL/dc_r)/|C_r| on C_r; each row's c_r is recomputed from the grad pass's own NLL and must EQUAL the
+         coefficient pass bitwise (free runtime coupling check; a mismatch is an infrastructure stop).
+    On the run's first step, every c_r must be exactly 0.0 (LoRA B = 0 at init, refs reused from the dcdd272 pass:
+    PLAN 6.4(ii), narrowed to the step-1 rows per REVIEW NS6). Returns (grads sum, tokens, info, stop)."""
+    rows = [r for g in chunk for r in g]
+    c = {}
+    for r in rows:  # 1. coefficient pass
+        c[row_id(r)] = OB.code_c(model.logprob(r, lora, scale), ref[row_id(r)], r["code_span"])
+    if first_step:
+        bad = [r["i"] for r in rows if c[row_id(r)] != 0.0]
+        if bad:
+            return None, 0, None, (f"infra: reference provenance: c_r != 0.0 at step 1 for rows {bad[:8]} "
+                                   f"(refs do not match this pin's scale-0 forward; recompute them)")
+    dldc, info = {}, {"loss": 0.0, "ipo": 0.0, "anchor": 0.0, "anchor_on": 0, "hs": [], "coupled": 0, "mix": {}}
+    for g in chunk:  # 2. coefficients
+        p, ns = g[0], g[1:]
+        gt = OB.group_terms(c[row_id(p)], [c[row_id(n)] for n in ns], tau=a.ipo_tau, lam=a.ipo_anchor_lambda)
+        dldc[row_id(p)] = gt["dL_dc_p"]
+        for n, d in zip(ns, gt["dL_dc_n"]):
+            dldc[row_id(n)] = d
+        info["loss"] += gt["loss"]
+        info["ipo"] += gt["ipo"]
+        info["anchor"] += gt["anchor"]
+        info["anchor_on"] += int(gt["anchor_on"])
+        info["hs"] += gt["h"]
+    fns = [OB.IPOTokenScale(dldc[row_id(r)], r["code_span"], ref[row_id(r)], c[row_id(r)]) for r in rows]
+    acc, toks = None, 0
+    rpp = max(1, a.rows_per_pass)
+    for b0 in range(0, len(rows), rpp):  # 3. grad pass (same batching as round 0)
+        sub, subf = rows[b0:b0 + rpp], fns[b0:b0 + rpp]
+        res = ([model.row_grads(sub[0], lora, scale, subf[0])] if rpp == 1 else model.rows_grads(sub, lora, scale, subf))
+        for r, fn, (grads, ginfo) in zip(sub, subf, res):
+            if ginfo["route_flips_recompute"]:
+                return None, 0, None, f"router/replay mismatch on recompute (row {r['i']}: {ginfo['route_flips_recompute']} flips)"
+            if not fn.info.get("coupled"):
+                return None, 0, None, (f"infra: coupling mismatch: row {r['i']} c_r coefficient pass {fn.info.get('c_coef')!r} "
+                                       f"!= grad pass {fn.info.get('c_grad')!r}")
+            info["coupled"] += 1
+            bk = bind_of.get(str(r["entry"]), "unverified")
+            info["mix"][bk] = info["mix"].get(bk, 0) + 1
+            gt_ = T.lora_to_tensors(grads)
+            acc = gt_ if acc is None else {k: (acc[k] + gt_[k]).astype(np.float32) for k in acc}  # left fold
+            toks += len(r["input_ids"]) - r["loss_start"]
+    info["pairs"] = len(info["hs"])
+    info["h_mean"] = float(np.mean(info.pop("hs"))) if info["pairs"] else None
+    pc = [c[row_id(g[0])] for g in chunk]
+    nc = [c[row_id(n)] for g in chunk for n in g[1:]]
+    info["c_pos_mean"], info["c_neg_mean"] = float(np.mean(pc)), float(np.mean(nc))
+    return acc, toks, info, None
+
+
+def update_ratio(old, new, lr):
+    """median over tensors of median_elements |new - old| / lr (PLAN_ROUND0B_v2 2.2 / S5), plus min / max."""
+    vals = [float(np.median(np.abs(new[k].astype(np.float64) - old[k].astype(np.float64)))) / lr for k in sorted(old)]
+    return {"median": float(np.median(vals)), "min": float(np.min(vals)), "max": float(np.max(vals))}
+
+
+def _code_rows(rows, logps, ref):
+    """Per-row dicts for the r0b aggregators from per-row log-probs (row_id -> array)."""
+    out = []
+    for r in rows:
+        lp = logps[row_id(r)]
+        out.append({"task": r["task"], "role": r["role"], "neg_class": r.get("neg_class"),
+                    "format_clean": r.get("format_clean"), "i": r["i"],
+                    "c": OB.code_c(lp, ref[row_id(r)], r["code_span"]),
+                    "c_full": float(np.mean(np.asarray(lp, np.float64) - ref[row_id(r)].astype(np.float64))),
+                    "code_len": int(r["code_span"][1] - r["code_span"][0]),
+                    "len": len(r["input_ids"]) - r["loss_start"]})
+    return out
+
+
+def ipo_val_code(val_groups, val_logps, ref, guard):
+    """Code-span held-out contrast at a full eval: D_val / P_val / f+_val on the --val-guard-tasks (twin-free-12, the
+    deciding set) and on all val tasks (reported)."""
+    vrows = _code_rows([r for g in val_groups for r in g], val_logps, ref)
+    return {"twinfree": OB.val_aggregate(vrows, guard) if guard is not None else None,
+            "all": OB.val_aggregate(vrows, None), "rows": vrows}
+
+
+def ipo_delivery(model, groups, val_groups, lora, scale, ref, guard, val_logps):
+    """PLAN_ROUND0B_v2 section 3: ONE forward pass over the training rows at these weights (the val rows' log-probs
+    come from the full eval just run at the same weights), the written aggregates and the fail-closed state."""
+    trows = [r for g in groups for r in g]
+    tl = {row_id(r): model.logprob(r, lora, scale) for r in trows}
+    tr_rows = _code_rows(trows, tl, ref)
+    tr = OB.train_aggregate(tr_rows)
+    va = ipo_val_code(val_groups, val_logps, ref, guard)
+    deciding = va["twinfree"] if va["twinfree"] is not None else {}
+    state = OB.delivery_state(tr, deciding)
+    return {"state": state, "train": tr, "val_twinfree": va["twinfree"], "val_all": va["all"],
+            "thresholds": OB.DELIVERY_THRESHOLDS, "rows": tr_rows, "val_rows": va["rows"]}
+
+
 def save_ckpt(out, step, lora, opt, state, args, base_identity):
     d = out / "ckpt" / f"step-{step:06d}"
     d.mkdir(parents=True, exist_ok=False)
@@ -354,7 +466,18 @@ def main():
     ap.add_argument("--init", help="content-addressed LoRA init (safetensors); created if missing (--seed)")
     ap.add_argument("--base-identity", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--objective", choices=("gaw", "sft"), default="gaw")
+    ap.add_argument("--objective", choices=("gaw", "sft", "ipo_code"), default="gaw",
+                    help="ipo_code: round-0b pairwise code-span IPO + eps=0 code-span anchor (tools/r0b_objective.py)")
+    ap.add_argument("--ipo-tau", type=float, default=None, help="ipo_code margin target tau (default 0.05)")
+    ap.add_argument("--ipo-anchor-lambda", type=float, default=None, help="ipo_code anchor weight (default 1.0)")
+    ap.add_argument("--judged-epoch", type=int, default=None,
+                    help="1-based epoch whose END is the judged checkpoint (default 1; --round0b asserts 2)")
+    ap.add_argument("--round0b", action="store_true",
+                    help="fail-closed round-0b preset (PLAN_ROUND0B_v2 section 6.1): asserts the pre-registered values "
+                         "and shas; mutually exclusive with --round0")
+    ap.add_argument("--mlx-cache-limit-gb", type=int, default=None,
+                    help="mx.set_cache_limit(N GiB) before the first allocation (round-0 main run: the default cache "
+                         "= the working set filled the machine); logged in run.json; --round0b requires 8")
     ap.add_argument("--sft-weight", type=float, default=1.0)
     ap.add_argument("--neg-row-hinge", type=float, default=None)
     ap.add_argument("--pos-anchor", type=float, default=None)
@@ -408,8 +531,34 @@ def main():
                          "default: training rows must match the val producer and binding")
     ap.add_argument("--no-entry-sha", action="store_true", help="skip the state.safetensors sha check (not for runs)")
     a = ap.parse_args()
-    if not a.round0 and a.data and ROUND0_DATA.search(Path(a.data).name):
-        raise SystemExit(f"{a.data} is round-0 data: it trains only under --round0 (REVIEW_ROUND0_DELTA N3)")
+    if a.round0 and a.round0b:
+        raise SystemExit("--round0 and --round0b are mutually exclusive")
+    if not (a.round0 or a.round0b) and a.data and ROUND0_DATA.search(Path(a.data).name):
+        raise SystemExit(f"{a.data} is round-0 data: it trains only under --round0 or --round0b (REVIEW_ROUND0_DELTA N3)")
+    if a.round0b:
+        missing = [n for n, v in (("--summary", a.summary), ("--val-binding", a.val_binding),
+                                  ("--val-guard-tasks", a.val_guard_tasks), ("--init", a.init)) if v is None]
+        gaw_flags = [n for n, v in (("--neg-row-hinge", a.neg_row_hinge is not None),
+                                    ("--pos-anchor", a.pos_anchor is not None), ("--neg-code-span", a.neg_code_span),
+                                    ("--neg-mask-spans", a.neg_mask_spans), ("--delivery-span", a.delivery_span is not None))
+                     if v]
+        if missing or gaw_flags or a.producer != "dsv41-cpu" or a.smoke_cache:
+            raise SystemExit(f"--round0b refuses: missing {missing}, GAW-only flags {gaw_flags} (spans = code_span, masks "
+                             f"OFF), producer {a.producer!r} (need dsv41-cpu), smoke {a.smoke_cache}")
+        for k, want in ROUND0B_PREREG.items():  # fill when unset, refuse any other value (never override)
+            have = getattr(a, k)
+            if have is None:
+                setattr(a, k, want)
+            elif have != want:
+                raise SystemExit(f"--round0b refuses {k}={have!r}: pre-registered value is {want!r}")
+        if OB.DELIVERY_THRESHOLDS != ROUND0B_THRESHOLDS:
+            raise SystemExit(f"--round0b refuses delivery thresholds {OB.DELIVERY_THRESHOLDS}: pre-registered "
+                             f"{ROUND0B_THRESHOLDS}")
+        if not Path(a.init).exists() or T.file_sha256(a.init) != ROUND0B_SHA["init"]:
+            raise SystemExit(f"--round0b refuses --init {a.init}: sha256 must be {ROUND0B_SHA['init']}")
+        if T.file_sha256(a.val_guard_tasks) != ROUND0B_SHA["val_guard"]:
+            raise SystemExit(f"--round0b refuses --val-guard-tasks {a.val_guard_tasks}: sha256 must be "
+                             f"{ROUND0B_SHA['val_guard']} (it is also the D_val task file)")
     if a.round0:
         missing = [n for n, v in (("--summary", a.summary), ("--val-binding", a.val_binding),
                                   ("--delivery-span", a.delivery_span),
@@ -435,6 +584,21 @@ def main():
     flags_on = a.neg_row_hinge is not None or a.pos_anchor is not None or a.neg_code_span or a.neg_mask_spans
     if flags_on and a.objective != "gaw":
         raise SystemExit("--neg-row-hinge / --pos-anchor / --neg-code-span apply to --objective gaw only")
+    if a.judged_epoch is None:
+        a.judged_epoch = 1
+    if not 1 <= a.judged_epoch <= a.max_epochs:
+        raise SystemExit(f"--judged-epoch {a.judged_epoch} outside 1..--max-epochs {a.max_epochs}")
+    if a.objective == "ipo_code":
+        a.ipo_tau = OB.TAU if a.ipo_tau is None else a.ipo_tau
+        a.ipo_anchor_lambda = OB.ANCHOR_LAMBDA if a.ipo_anchor_lambda is None else a.ipo_anchor_lambda
+    elif a.ipo_tau is not None or a.ipo_anchor_lambda is not None:
+        raise SystemExit("--ipo-tau / --ipo-anchor-lambda apply to --objective ipo_code only")
+    cache_rec = None
+    if a.mlx_cache_limit_gb is not None:  # before ANY MLX allocation (require_tier_a, the model, the entries)
+        if a.mlx_cache_limit_gb < 0:
+            raise SystemExit("--mlx-cache-limit-gb must be >= 0")
+        prev = mx.set_cache_limit(int(a.mlx_cache_limit_gb) << 30)
+        cache_rec = {"limit_bytes": int(a.mlx_cache_limit_gb) << 30, "previous_limit_bytes": int(prev)}
     tier = require_tier_a()
     if not a.no_power_check:
         why = power.preflight()
@@ -462,6 +626,10 @@ def main():
             if nospan:
                 raise SystemExit(f"--round0: {len(nospan)} training rows lack a code_span (delivery needs the same span "
                                  f"for positives and negatives; first {nospan[:8]})")
+    if a.objective == "ipo_code" and not a.smoke_cache:
+        nospan = [r["i"] for g in groups + val_groups for r in g if not r.get("code_span")]
+        if nospan:
+            raise SystemExit(f"--objective ipo_code: {len(nospan)} train/val rows lack a code_span (first {nospan[:8]})")
     vguard = load_val_guard(a.val_guard_tasks, val_groups) if a.val_guard_tasks else None
     guard = set(vguard["tasks"]) if vguard else None
     perm_info = None
@@ -470,6 +638,9 @@ def main():
         groups = [groups[int(k)] for k in perm]
         perm_info = {"data_seed": a.data_seed, "perm_sha256": hashlib.sha256(perm.astype("<i8").tobytes()).hexdigest(),
                      "first_tasks": [g[0]["task"] for g in groups[:5]]}
+    if a.round0b and (perm_info or {}).get("perm_sha256") != ROUND0B_SHA["perm"]:
+        raise SystemExit(f"--round0b refuses data order perm_sha256 {(perm_info or {}).get('perm_sha256')}: "
+                         f"pre-registered {ROUND0B_SHA['perm']}")
     rows = [r for g in groups for r in g]
     train_used = sorted({str(r["entry"]) for g in groups for r in g})
     val_used = sorted({str(r["entry"]) for g in val_groups for r in g})
@@ -504,9 +675,12 @@ def main():
                                                               "sha256": init_sha, "drawn_by": "stqtrain.init_lora"}))
     scale = a.alpha / a.rank
     opt = T.new_opt(T.lora_to_tensors(lora))
+    # every LoRA B == 0 at the start -> the model IS the reference; round 0b's step-1 sanity requires c_r == 0.0 exactly
+    init_b_zero = all(not np.any(v) for k, v in T.lora_to_tensors(lora).items() if k.endswith("lora_b"))
     meta = {"env": env, "tier": tier, "args": vars(a), "init_sha256": init_sha, "entries": receipt,
             "groups": len(groups), "rows": len(rows),
             "val_groups": len(val_groups), "val_guard": vguard, "attempt": a.attempt,
+            "mlx_cache_limit": cache_rec, "judged_epoch": a.judged_epoch,
             "t_load_s": time.perf_counter() - t0}
     (out / "run.json").write_text(json.dumps(meta, indent=1, default=str))
     log(out, {"event": "start", "groups": len(groups), "rows": len(rows), "val_groups": len(val_groups), "entries": receipt,
@@ -515,13 +689,25 @@ def main():
               "init_sha256": init_sha, "sites": sites, "flags": {"neg_row_hinge": a.neg_row_hinge,
               "pos_anchor": a.pos_anchor, "pos_anchor_weight": a.pos_anchor_weight, "neg_code_span": a.neg_code_span,
               "neg_mask_spans": a.neg_mask_spans, "groups_per_step": a.groups_per_step, "round0": a.round0,
+              "round0b": a.round0b, "objective": a.objective, "ipo_tau": a.ipo_tau,
+              "ipo_anchor_lambda": a.ipo_anchor_lambda, "judged_epoch": a.judged_epoch,
+              "mlx_cache_limit": cache_rec, "init_b_zero": init_b_zero,
               "delivery": {"pos_min": a.delivery_pos_min, "neg_max": a.delivery_neg_max, "undosed_max": a.undosed_max}},
               "os_build": env.get("os_build"), "arch": env.get("MLX_METAL_GPU_ARCH")})
     chip = (env.get("device") or {}).get("device_name")
-    ref = reference_cache(model, rows, lora, out, a.ref_dir, chip) if a.objective == "gaw" else {"__reused__": 0}
+    if a.objective == "gaw":
+        ref = reference_cache(model, rows, lora, out, a.ref_dir, chip)
+    elif a.objective == "ipo_code":  # train AND val rows (the held-out code contrast needs val refs too)
+        ref = reference_cache(model, rows + [r for g in val_groups for r in g], lora, out, a.ref_dir, chip)
+    else:
+        ref = {"__reused__": 0}
     reused = ref.pop("__reused__")
     log(out, {"event": "reference_cached", "rows": len(ref), "reused_from_ref_dir": reused, "chip": chip})
-    v0 = val_eval(model, val_groups, lora, scale, guard)
+    vl0 = {} if a.objective == "ipo_code" else None
+    v0 = val_eval(model, val_groups, lora, scale, guard, keep=vl0)
+    if a.objective == "ipo_code":
+        cv = ipo_val_code(val_groups, vl0, ref, guard)
+        v0["code_val"] = {"twinfree": cv["twinfree"], "all": cv["all"]}
     log(out, {"event": "eval", "step": 0, **v0})
     pos0, pos0_guard = v0["val_pos_lbar"], v0.get("val_pos_lbar_guard")
     step, stop, judged, delivery = 0, None, None, None
@@ -531,112 +717,140 @@ def main():
             chunk = groups[s0:s0 + a.groups_per_step]
             t_step = time.perf_counter()
             st0, pr0 = dict(block.STATS), dict(block.PROF)
-            acc, toks = None, 0
-            terms = {"pos": 0.0, "neg": 0.0, "anchor": 0.0}
-            sat = {"pos": [0, 0], "neg": [0, 0]}
-            hinge_off = anchor_on = 0
-            per_class = {}  # neg_class -> [rows hinged off, rows, masked tokens, span tokens]
-            mix = {}
-            pos_dbar = []
-            step_rows = [x for g in chunk for x in g]
-            fns = []
-            for r in step_rows:
-                n = len(r["input_ids"]) - r["loss_start"]
-                if a.objective == "sft":
-                    fn = T.sft_token_scale(n)
-                elif flags_on:
-                    neg = r["role"] == "neg"
-                    if a.neg_mask_spans and neg and not r.get("mask_spans"):
-                        raise SystemExit(f"--neg-mask-spans: training negative row {r['i']} has no neg_mask_spans")
-                    fn = T.R0TokenScale(r["weight"], ref[row_id(r)],
-                                        code_span=r["code_span"] if (a.neg_code_span and neg) else None,
-                                        spans=r["mask_spans"] if (a.neg_mask_spans and neg) else None,
-                                        neg_row_hinge=a.neg_row_hinge, pos_anchor=a.pos_anchor,
-                                        anchor_w=a.pos_anchor_weight)
-                else:
-                    fn = T.gaw_token_scale(r["weight"], ref[row_id(r)])  # section 2 exactly (defaults)
-                fns.append(fn)
-            rpp = max(1, a.rows_per_pass)
-            done_rows = []
-            for b0 in range(0, len(step_rows), rpp):
-                sub, subf = step_rows[b0:b0 + rpp], fns[b0:b0 + rpp]
-                res = ([model.row_grads(sub[0], lora, scale, subf[0])] if rpp == 1
-                       else model.rows_grads(sub, lora, scale, subf))
-                done_rows += [(r, fn, gi) for r, fn, gi in zip(sub, subf, res)]
-                for r, fn, (grads, info) in done_rows[-len(sub):]:
-                    n = len(r["input_ids"]) - r["loss_start"]
-                    bk = bind_of.get(str(r["entry"]), "unverified")
-                    mix[bk] = mix.get(bk, 0) + 1
-                    if info["route_flips_recompute"]:
-                        stop = f"router/replay mismatch on recompute (row {r['i']}: {info['route_flips_recompute']} flips)"
-                        break
-                    g = T.lora_to_tensors(grads)
-                    if a.objective == "sft":
-                        g = {k: (v * np.float32(a.sft_weight)).astype(np.float32) for k, v in g.items()}
-                    acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in acc}  # left fold
-                    logp = info["logp"]
-                    if a.objective == "gaw":
-                        ref_r = ref[row_id(r)].astype(np.float64)
-                        span = r["code_span"] if (a.neg_code_span and r["role"] == "neg" and r["code_span"]) else (0, n)
-                        m = np.zeros(n, bool)
-                        cot = info["cot"]
-                        if getattr(fn, "info", None):
-                            fi = fn.info
-                            if r["role"] == "neg":
-                                c = per_class.setdefault(str(r.get("neg_class")), [0, 0, 0, 0])
-                                c[0] += int(fi["hinge_off"])
-                                c[1] += 1
-                                c[2] += fi["masked"]
-                                c[3] += fi["size"]
-                            hinge_off += int(fi["hinge_off"])
-                            anchor_on += int(fi["anchor_active"])
-                            terms["anchor"] += fi["anchor_loss"]
-                            sat[r["role"]][0] += fi["masked"]
-                            sat[r["role"]][1] += fi["size"]
-                            m = cot != 0
-                            if fi["anchor_active"]:
-                                m = (cot - np.float32(a.pos_anchor_weight / n)) != 0
-                        else:
-                            m = cot != 0
-                            sat[r["role"]][0] += int((~m).sum())
-                            sat[r["role"]][1] += int(m.size)
-                        terms[r["role"]] += float(-(r["weight"] / T.C_GAW) * np.sum(logp[m], dtype=np.float64))
-                        if r["role"] == "pos":  # pre-update train positive displacement (REVIEW F6)
-                            pos_dbar.append(float(np.mean(logp.astype(np.float64) - ref_r)))
-                    else:
-                        terms[r["role"]] += float(-np.mean(logp, dtype=np.float64)) * a.sft_weight
-                    toks += n
+            if a.objective == "ipo_code":  # round 0b: coefficient pass -> coupled surrogate fwd/bwd (PLAN_ROUND0B_v2 6.1)
+                acc, toks, info, stop = ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of,
+                                                first_step=(step == 0 and init_b_zero))
                 if stop:
                     break
-            if stop:
-                break
-            params = T.lora_to_tensors(lora)
-            try:
-                params, opt, st = T.clip_and_adam(params, acc, len(chunk), opt, lr=a.lr)
-            except FloatingPointError as e:
-                stop = f"divergence: {e}"
-                break
-            lora = T.tensors_to_lora(params, model.layers, sites)
-            step += 1
-            loss = (terms["pos"] + terms["neg"] + terms["anchor"]) / len(chunk)
-            rec = {"event": "step", "step": step, "epoch": epoch, "loss": loss,
-                   **{f"term_{k}": v / len(chunk) for k, v in terms.items()}, "grad_norm": st["grad_norm"],
-                   "clip_scale": st["clip_scale"], "tokens": toks, "route_flips_recompute": 0,
-                   "train_pos_dbar_preupdate": float(np.mean(pos_dbar)) if pos_dbar else None,
-                   "producer_mix": mix,
-                   "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
-                   "t_expert_read_s": block.STATS["t_read"] - st0["t_read"],
-                   "t_expert_decode_s": block.STATS["t_decode"] - st0["t_decode"],
-                   "expert_gb_read": (block.STATS["bytes_read"] - st0["bytes_read"]) / 1e9,
-                   "prof_s": {k: round(v - pr0.get(k, 0.0), 2) for k, v in block.PROF.items()}}
-            if a.objective == "gaw":
-                rec["sat_pos"] = sat["pos"][0] / max(sat["pos"][1], 1)  # positive tokens at ratio 2 (masked out)
-                rec["sat_neg"] = sat["neg"][0] / max(sat["neg"][1], 1)  # negative tokens at 0.8 (masked out)
-                rec["neg_rows_hinged_off"] = hinge_off
-                rec["pos_rows_anchor_active"] = anchor_on
-                rec["neg_by_class"] = {k: {"rows_hinged_off": v[0], "rows": v[1],
-                                           "masked_frac": v[2] / max(v[3], 1)} for k, v in per_class.items()}
-            log(out, rec)
+                params = T.lora_to_tensors(lora)
+                try:
+                    new_params, opt, st = T.clip_and_adam(params, acc, len(chunk), opt, lr=a.lr)
+                except FloatingPointError as e:
+                    stop = f"divergence: {e}"
+                    break
+                upd = update_ratio(params, new_params, a.lr)
+                lora = T.tensors_to_lora(new_params, model.layers, sites)
+                step += 1
+                rec = {"event": "step", "step": step, "epoch": epoch, "loss": info["loss"] / len(chunk),
+                       "term_ipo": info["ipo"] / len(chunk), "term_anchor": info["anchor"] / len(chunk),
+                       "grad_norm": st["grad_norm"], "clip_scale": st["clip_scale"], "tokens": toks,
+                       "route_flips_recompute": 0, "h_mean": info["h_mean"], "pairs": info["pairs"],
+                       "c_pos_mean": info["c_pos_mean"], "c_neg_mean": info["c_neg_mean"],
+                       "anchor_rows_active": info["anchor_on"], "coupled_rows": info["coupled"],
+                       "update_over_lr": upd, "producer_mix": info["mix"],
+                       "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
+                       "t_expert_read_s": block.STATS["t_read"] - st0["t_read"],
+                       "t_expert_decode_s": block.STATS["t_decode"] - st0["t_decode"],
+                       "expert_gb_read": (block.STATS["bytes_read"] - st0["bytes_read"]) / 1e9,
+                       "prof_s": {k: round(v - pr0.get(k, 0.0), 2) for k, v in block.PROF.items()}}
+                log(out, rec)
+            else:
+                acc, toks = None, 0
+                terms = {"pos": 0.0, "neg": 0.0, "anchor": 0.0}
+                sat = {"pos": [0, 0], "neg": [0, 0]}
+                hinge_off = anchor_on = 0
+                per_class = {}  # neg_class -> [rows hinged off, rows, masked tokens, span tokens]
+                mix = {}
+                pos_dbar = []
+                step_rows = [x for g in chunk for x in g]
+                fns = []
+                for r in step_rows:
+                    n = len(r["input_ids"]) - r["loss_start"]
+                    if a.objective == "sft":
+                        fn = T.sft_token_scale(n)
+                    elif flags_on:
+                        neg = r["role"] == "neg"
+                        if a.neg_mask_spans and neg and not r.get("mask_spans"):
+                            raise SystemExit(f"--neg-mask-spans: training negative row {r['i']} has no neg_mask_spans")
+                        fn = T.R0TokenScale(r["weight"], ref[row_id(r)],
+                                            code_span=r["code_span"] if (a.neg_code_span and neg) else None,
+                                            spans=r["mask_spans"] if (a.neg_mask_spans and neg) else None,
+                                            neg_row_hinge=a.neg_row_hinge, pos_anchor=a.pos_anchor,
+                                            anchor_w=a.pos_anchor_weight)
+                    else:
+                        fn = T.gaw_token_scale(r["weight"], ref[row_id(r)])  # section 2 exactly (defaults)
+                    fns.append(fn)
+                rpp = max(1, a.rows_per_pass)
+                done_rows = []
+                for b0 in range(0, len(step_rows), rpp):
+                    sub, subf = step_rows[b0:b0 + rpp], fns[b0:b0 + rpp]
+                    res = ([model.row_grads(sub[0], lora, scale, subf[0])] if rpp == 1
+                           else model.rows_grads(sub, lora, scale, subf))
+                    done_rows += [(r, fn, gi) for r, fn, gi in zip(sub, subf, res)]
+                    for r, fn, (grads, info) in done_rows[-len(sub):]:
+                        n = len(r["input_ids"]) - r["loss_start"]
+                        bk = bind_of.get(str(r["entry"]), "unverified")
+                        mix[bk] = mix.get(bk, 0) + 1
+                        if info["route_flips_recompute"]:
+                            stop = f"router/replay mismatch on recompute (row {r['i']}: {info['route_flips_recompute']} flips)"
+                            break
+                        g = T.lora_to_tensors(grads)
+                        if a.objective == "sft":
+                            g = {k: (v * np.float32(a.sft_weight)).astype(np.float32) for k, v in g.items()}
+                        acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in acc}  # left fold
+                        logp = info["logp"]
+                        if a.objective == "gaw":
+                            ref_r = ref[row_id(r)].astype(np.float64)
+                            span = r["code_span"] if (a.neg_code_span and r["role"] == "neg" and r["code_span"]) else (0, n)
+                            m = np.zeros(n, bool)
+                            cot = info["cot"]
+                            if getattr(fn, "info", None):
+                                fi = fn.info
+                                if r["role"] == "neg":
+                                    c = per_class.setdefault(str(r.get("neg_class")), [0, 0, 0, 0])
+                                    c[0] += int(fi["hinge_off"])
+                                    c[1] += 1
+                                    c[2] += fi["masked"]
+                                    c[3] += fi["size"]
+                                hinge_off += int(fi["hinge_off"])
+                                anchor_on += int(fi["anchor_active"])
+                                terms["anchor"] += fi["anchor_loss"]
+                                sat[r["role"]][0] += fi["masked"]
+                                sat[r["role"]][1] += fi["size"]
+                                m = cot != 0
+                                if fi["anchor_active"]:
+                                    m = (cot - np.float32(a.pos_anchor_weight / n)) != 0
+                            else:
+                                m = cot != 0
+                                sat[r["role"]][0] += int((~m).sum())
+                                sat[r["role"]][1] += int(m.size)
+                            terms[r["role"]] += float(-(r["weight"] / T.C_GAW) * np.sum(logp[m], dtype=np.float64))
+                            if r["role"] == "pos":  # pre-update train positive displacement (REVIEW F6)
+                                pos_dbar.append(float(np.mean(logp.astype(np.float64) - ref_r)))
+                        else:
+                            terms[r["role"]] += float(-np.mean(logp, dtype=np.float64)) * a.sft_weight
+                        toks += n
+                    if stop:
+                        break
+                if stop:
+                    break
+                params = T.lora_to_tensors(lora)
+                try:
+                    params, opt, st = T.clip_and_adam(params, acc, len(chunk), opt, lr=a.lr)
+                except FloatingPointError as e:
+                    stop = f"divergence: {e}"
+                    break
+                lora = T.tensors_to_lora(params, model.layers, sites)
+                step += 1
+                loss = (terms["pos"] + terms["neg"] + terms["anchor"]) / len(chunk)
+                rec = {"event": "step", "step": step, "epoch": epoch, "loss": loss,
+                       **{f"term_{k}": v / len(chunk) for k, v in terms.items()}, "grad_norm": st["grad_norm"],
+                       "clip_scale": st["clip_scale"], "tokens": toks, "route_flips_recompute": 0,
+                       "train_pos_dbar_preupdate": float(np.mean(pos_dbar)) if pos_dbar else None,
+                       "producer_mix": mix,
+                       "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
+                       "t_expert_read_s": block.STATS["t_read"] - st0["t_read"],
+                       "t_expert_decode_s": block.STATS["t_decode"] - st0["t_decode"],
+                       "expert_gb_read": (block.STATS["bytes_read"] - st0["bytes_read"]) / 1e9,
+                       "prof_s": {k: round(v - pr0.get(k, 0.0), 2) for k, v in block.PROF.items()}}
+                if a.objective == "gaw":
+                    rec["sat_pos"] = sat["pos"][0] / max(sat["pos"][1], 1)  # positive tokens at ratio 2 (masked out)
+                    rec["sat_neg"] = sat["neg"][0] / max(sat["neg"][1], 1)  # negative tokens at 0.8 (masked out)
+                    rec["neg_rows_hinged_off"] = hinge_off
+                    rec["pos_rows_anchor_active"] = anchor_on
+                    rec["neg_by_class"] = {k: {"rows_hinged_off": v[0], "rows": v[1],
+                                               "masked_frac": v[2] / max(v[3], 1)} for k, v in per_class.items()}
+                log(out, rec)
             pwr = None if a.no_power_check else power.midrun()
             if pwr:  # stop cleanly with a checkpoint instead of dying on a flat battery
                 d = save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "cursor": s0 + len(chunk),
@@ -657,15 +871,19 @@ def main():
                 log(out, rec)
                 stop = displacement_stop(vp, vg, pos0, pos0_guard)
             if full_eval and not stop:
-                v = val_eval(model, val_groups, lora, scale, guard)
+                vl = {} if a.objective == "ipo_code" else None
+                v = val_eval(model, val_groups, lora, scale, guard, keep=vl)
+                if a.objective == "ipo_code":
+                    cv = ipo_val_code(val_groups, vl, ref, guard)
+                    v["code_val"] = {"twinfree": cv["twinfree"], "all": cv["all"]}
                 # guards FIRST: a tripped checkpoint is never judged (N2)
                 stop = displacement_stop(v["val_pos_lbar"], v.get("val_pos_lbar_guard"), pos0, pos0_guard)
                 d = save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "cursor": s0 + len(chunk),
                                                      "end_of_epoch": end_of_epoch, "init_sha256": init_sha,
                                                      "attempt": a.attempt, "guard_tripped": stop}, a, base_identity)
-                is_judged = bool(end_of_epoch and epoch == 0 and not stop)
+                is_judged = bool(end_of_epoch and epoch == a.judged_epoch - 1 and not stop)
                 if is_judged:
-                    judged = d  # JUDGED = end of epoch 1, fixed in advance
+                    judged = d  # JUDGED = end of the pre-registered epoch (round 0: 1; round 0b: 2), fixed in advance
                 log(out, {"event": "eval", "step": step, "epoch": epoch, **v, "ckpt": str(d), "judged": is_judged,
                           "guard_tripped": stop, "pmset": None if a.no_power_check else power.record()})
                 if is_judged and a.objective == "gaw":
@@ -675,6 +893,15 @@ def main():
                                              neg_code_span=a.neg_code_span, neg_mask_spans=a.neg_mask_spans)
                     (out / "delivery.json").write_text(json.dumps(delivery, indent=1))
                     log(out, {"event": "delivery", "step": step, **{k: x for k, x in delivery.items() if k != "rows"}})
+                if end_of_epoch and not stop and a.objective == "ipo_code":  # every epoch end measured; judged only at
+                    dlv = ipo_delivery(model, groups, val_groups, lora, scale, ref, guard, vl)  # the judged epoch
+                    dlv.update(step=step, epoch=epoch, judged=is_judged)
+                    (out / f"delivery-step{step:06d}.json").write_text(json.dumps(dlv, indent=1))
+                    if is_judged:
+                        delivery = dlv
+                        (out / "delivery.json").write_text(json.dumps(dlv, indent=1))
+                    log(out, {"event": "delivery", "step": step, "judged": is_judged, "state": dlv["state"],
+                              "train": dlv["train"], "val_twinfree": dlv["val_twinfree"], "val_all": dlv["val_all"]})
             if stop or last:
                 break
         if stop or (a.max_steps and step >= a.max_steps):
@@ -686,7 +913,10 @@ def main():
     if judged is None and step > 0 and not stop and a.smoke_cache:
         judged = final  # smoke runs shorter than one epoch: their last checkpoint
     if stop and judged is None:  # N2: an aborted run judges nothing and exports nothing
-        (out / "ABORTED").write_text(json.dumps({"stop": stop, "step": step}) + "\n")
+        if stop.startswith("infra:"):  # infrastructure stop (not a guard): re-run from scratch, same rules
+            (out / "INFRA_STOP.json").write_text(json.dumps({"stop": stop, "step": step}) + "\n")
+        else:
+            (out / "ABORTED").write_text(json.dumps({"stop": stop, "step": step}) + "\n")
     if judged is not None:
         (out / "JUDGED").write_text(str(judged) + "\n")
         exp = out / "export"
