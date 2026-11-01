@@ -22,6 +22,7 @@ sys.path.insert(0, str(TREE / "tools"))
 import benchlib  # noqa: E402
 from exl3_mlx import block  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
+from exl3_mlx.memguard import MemGuard  # noqa: E402
 from exl3_mlx.precision import require_tier_a  # noqa: E402
 import r0_train as R0  # noqa: E402
 
@@ -54,6 +55,7 @@ def main():
     print(json.dumps({"rows_with_entries": len(rows), "todo": len(todo)}), flush=True)
     if not todo:
         return
+    guard = MemGuard(log=lambda m: print(m, flush=True)).start()  # continuous, not start-only (2026-10-31 incident)
     model = T.Model(a.pack)
     zero = T.init_lora(model.weights, model.layers, block.SITES, 1, 0)
     zero = {L: {s: (x * 0, y) for s, (x, y) in d.items()} for L, d in zero.items()}  # A = 0, B = 0
@@ -73,6 +75,7 @@ def main():
             "seconds": time.perf_counter() - t0, "tier": tier}))
         print(json.dumps({"row": r["i"], "val": r["val"], "tokens": int(lp.size), "s": round(time.perf_counter() - t0, 1)}),
               flush=True)
+    guard.stop()
 
 
 if __name__ == "__main__":
