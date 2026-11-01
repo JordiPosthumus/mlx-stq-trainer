@@ -27,6 +27,8 @@ MINI = "opentestimony-mini.local"
 VEJAS = "Vejas-MacBook.local"
 MINI_OUT = "/Users/jasontitus/kforge-prefix/round0/out_train"
 VEJAS_MANIFEST = "~/kforge-prefix-cache/round0/apple-m4-pro/MANIFEST.sha256"
+M5 = "jason-m5-MacBook.local"
+M5_MANIFEST = "/Volumes/Mover/model-work/kforge-prefix-cache/round0/apple-m4-pro/MANIFEST.sha256"
 STUDIO_COPIES = Path("~/experiments/mlx-stq-trainer-cache/prefix-work/round0/mini_copies").expanduser()
 LOG = Path("~/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge/LOG.md").expanduser()
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -78,6 +80,13 @@ def main():
         if line.strip():
             s, path = line.split()
             vman[path.split("/")[0]] = s
+    # 1b. stricter than approved (coordinator 19:30: the M5 Max copy is a third, not a substitute): also wait until
+    #     the M5 Max manifest has it, so a moved entry can never be missing from the M5 Max cache
+    m5man = {}
+    for line in sh(M5, f"cat {M5_MANIFEST}").split("\n"):
+        if line.strip():
+            s_, path = line.split()
+            m5man[path.split("/")[0]] = s_
     # 2. Studio copies (copy what is missing; recompute on the Studio)
     STUDIO_COPIES.mkdir(parents=True, exist_ok=True)
     sman_path = STUDIO_COPIES / "MANIFEST.sha256"
@@ -105,11 +114,11 @@ def main():
     # candidates: both copies verified and equal to production
     cand, skipped = [], []
     for n, (s, size) in sorted(prod.items()):
-        if vman.get(n) == s and sman.get(n) == s:
+        if vman.get(n) == s and sman.get(n) == s and m5man.get(n) == s:
             cand.append((n, size))
         else:
-            skipped.append((n, "vejas" if vman.get(n) != s else "studio"))
-    bad = [n for n, (s, _) in prod.items() if n in vman and vman[n] != s]
+            skipped.append((n, "vejas" if vman.get(n) != s else ("studio" if sman.get(n) != s else "m5")))
+    bad = [n for n, (s, _) in prod.items() if (n in vman and vman[n] != s) or (n in m5man and m5man[n] != s)]
     if bad:
         raise SystemExit(f"ABORT: Vejas manifest sha differs from production for {bad[:3]}")
     cand = cand[: a.max]
@@ -128,8 +137,8 @@ def main():
         return
     with LOG.open("a") as f:
         f.write(f"\n- {stamp} [mlx-prefix] mini move batch: deleting {len(cand)} mini out_train entries "
-                f"({total / 1e9:.2f} GB) after BOTH copies verified (Vejas manifest + Studio mini_copies, sha == "
-                f"production sha): {', '.join(n[:12] for n, _ in cand)}\n")
+                f"({total / 1e9:.2f} GB) after the copies were verified (Vejas manifest + Studio mini_copies, plus "
+                f"M5 Max manifest; sha == production sha): {', '.join(n[:12] for n, _ in cand)}\n")
     names = " ".join(n for n, _ in cand)
     out = sh(MINI, f"cd {MINI_OUT} && n=0; for d in {names}; do case \"$d\" in "
                    f"[0-9a-f]*) ;; *) echo BAD; exit 9;; esac; [ ${{#d}} -eq 64 ] || exit 9; "
