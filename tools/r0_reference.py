@@ -34,9 +34,11 @@ def main():
         ap.add_argument("--" + k.replace("_", "-"), required=True)
     ap.add_argument("--val")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--no-power-check", action="store_true",
+                    help="short checks only (coordinator: battery is acceptable for a few rows); never for full passes")
     a = ap.parse_args()
     tier = require_tier_a()
-    why = power.preflight()
+    why = None if a.no_power_check else power.preflight()
     if why:
         raise SystemExit(f"power preflight refuses: {why}")
     env = benchlib.environment(TREE)
@@ -65,7 +67,7 @@ def main():
     zero = {L: {s: (x * 0, y) for s, (x, y) in d.items()} for L, d in zero.items()}  # A = 0, B = 0
     chip = (env.get("device") or {}).get("device_name")
     for r in todo:
-        why = power.midrun()
+        why = None if a.no_power_check else power.midrun()
         if why:  # rows already written survive; rerun when power is back
             print(json.dumps({"power_stop": why, "pmset": power.record()}), flush=True)
             break
