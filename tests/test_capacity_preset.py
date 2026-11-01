@@ -97,10 +97,11 @@ def test_capacity_refuses_until_select_and_init_are_preregistered(tmp_path, monk
         R0.capacity_preset(a)
 
 
-def test_shipped_pin_pins_s_off_and_refuses_until_init():
-    """The committed pin holds the S-off sha (the trainer-consumed file, 88 ids == cf4c9ab5's) and no init sha yet."""
+def test_shipped_pin_pins_s_off_and_init():
+    """The committed pin holds the S-off sha (the trainer-consumed file, 88 ids == cf4c9ab5's) and the init drawn by
+    tools/make_xexp_init.py (stqtrain.init_lora, PCG64(1031), r16, B = 0) for that selection."""
     assert R0.CAPACITY_SHA["select"] == "310866d494738b6258adceb4a52401dee5a4f449f576aff354406e308a45a373"
-    assert R0.CAPACITY_SHA["init"] is None
+    assert R0.CAPACITY_SHA["init"] == "98b3bb4d3a707a6bd3b1c3d304395fa34aa3b425bbb939fe3772c7eae64d3f8b"
 
 
 @pytest.mark.parametrize("refused", sorted(R0.CAPACITY_REFUSED_SELECT))

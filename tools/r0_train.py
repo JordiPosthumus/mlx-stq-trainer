@@ -67,7 +67,7 @@ CAPACITY_SHA = {"perm": "e1e98c394eeb3ef34b9e0d5df0509231f159ce3070ebc99d4196f91
                 "offline_heldout": "56c09bc22ce6064036eab0e57f4f45cfa28128f926df96f19a8923835699091c",
                 "armc": "341afba27123b1f959a23212e1c34c91aa6875b460d4e31dea79db2a2cb2da5b",
                 "select": "310866d494738b6258adceb4a52401dee5a4f449f576aff354406e308a45a373",
-                "init": None}
+                "init": "98b3bb4d3a707a6bd3b1c3d304395fa34aa3b425bbb939fe3772c7eae64d3f8b"}
 # PLAN_C1 v2 G8: the all-134 selections are suite-only / S-full candidates; the screen preset refuses them by sha
 CAPACITY_REFUSED_SELECT = {
     "aa6b39529a1fb0343b66b3bb2f6b27b837b92331d7dae798c7e2d5fa3a76196e": "c1-experts-full-countbased.json (all 134)",
