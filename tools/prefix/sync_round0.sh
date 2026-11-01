@@ -18,6 +18,7 @@ while read -r host dir slug; do
   "$here/sync_entries.sh" "$host" "$dir" "$DST" "$ROOT/$slug" < /dev/null || rc=1
 done <<'EOF'
 opentestimony-mini.local ~/kforge-prefix/round0/out_val apple-m4-pro
+opentestimony-mini.local ~/kforge-prefix/round0/out_train apple-m4-pro
 Vejas-MacBook.local ~/kforge-prefix/round0/out_train apple-m5-pro
 local ~/experiments/mlx-stq-trainer-cache/prefix-work/round0/out_train apple-m1-ultra
 EOF
