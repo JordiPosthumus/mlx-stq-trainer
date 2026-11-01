@@ -61,7 +61,10 @@ def main():
     print(json.dumps({"rows_with_entries": len(rows), "todo": len(todo)}), flush=True)
     if not todo:
         return
-    guard = MemGuard(log=lambda m: print(m, flush=True)).start()  # continuous, not start-only (2026-10-31 incident)
+    # continuous, not start-only (2026-10-31 Vejas incident); the swap-surge rule arms at loaded() below, i.e. once the
+    # model is resident AND the first row's forward has allocated its buffers (vakarismb 19:53: load-time swap burst on
+    # an idle host), or after 5 min regardless; the low-free rule is on throughout
+    guard = MemGuard(log=lambda m: print(m, flush=True), swap_armed=False, arm_cap_s=300.0).start()
     model = T.Model(a.pack)
     zero = T.init_lora(model.weights, model.layers, block.SITES, 1, 0)
     zero = {L: {s: (x * 0, y) for s, (x, y) in d.items()} for L, d in zero.items()}  # A = 0, B = 0
@@ -85,6 +88,7 @@ def main():
             "seconds": time.perf_counter() - t0, "tier": tier}))
         print(json.dumps({"row": r["i"], "val": r["val"], "tokens": int(lp.size), "s": round(time.perf_counter() - t0, 1)}),
               flush=True)
+        guard.loaded()  # explicit signal: model resident + first forward done (idempotent)
     guard.stop()
 
 
