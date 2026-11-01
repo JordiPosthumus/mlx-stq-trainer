@@ -11,6 +11,7 @@ Outputs in --out:
   gate_mass.json   {layer: {"code": [384], "answer": [...], "prose": [...], "code_pos", "code_neg", "val_code",
                    "val_answer", "code_w", "answer_w"}}  - the input tools/select_experts.py reads
   task_code.json   {layer: {task: [384]}} train code counts per task (split-half stability)
+  task_code_w.json the same with route-weight mass (PLAN_C1 S-off: select_experts --task-code task_code_w.json)
   report.json      per layer: n/% of experts covering 50/80/90/95/99% of code and answer mass, experts ever routed,
                    top-N selection (train code) with each expert's bit group, val (held-out) coverage, split-half
                    Jaccard, overlap with the pack's generic expert_usage.json, bit-group mix of selected vs all
@@ -206,6 +207,7 @@ def merge_routes(routes_dir, row_map, layers, n_exp):
     keys = ("code", "code_pos", "code_neg", "answer", "prose", "val_code", "val_answer")
     acc = {L: {k: np.zeros(n_exp) for k in keys + tuple(k + "_w" for k in keys)} for L in layers}
     task_code = {L: {} for L in layers}
+    task_code_w = {L: {} for L in layers}
     for key, m in sorted(row_map.items()):
         z = np.load(Path(routes_dir) / f"routes_{key}.npz")
         S = int(m["S"])
@@ -224,12 +226,16 @@ def merge_routes(routes_dir, row_map, layers, n_exp):
                 accumulate(A, "prose", ix, w, chi, ahi, n_exp)
                 tc = task_code[L].setdefault(str(m["task"]), np.zeros(n_exp))
                 tc += np.bincount(np.asarray(ix[clo:chi]).ravel().astype(np.int64), minlength=n_exp)[:n_exp]
+                tw = task_code_w[L].setdefault(str(m["task"]), np.zeros(n_exp))
+                tw += np.bincount(np.asarray(ix[clo:chi]).ravel().astype(np.int64),
+                                  weights=np.asarray(w[clo:chi], np.float64).ravel(), minlength=n_exp)[:n_exp]
             else:
                 accumulate(A, "val_code", ix, w, clo, chi, n_exp)
                 accumulate(A, "val_answer", ix, w, alo, ahi, n_exp)
     gm = {str(L): {k: v.tolist() for k, v in acc[L].items()} for L in layers}
     tc = {str(L): {t: v.tolist() for t, v in task_code[L].items()} for L in layers}
-    return gm, tc
+    tcw = {str(L): {t: v.tolist() for t, v in task_code_w[L].items()} for L in layers}
+    return gm, tc, tcw
 
 
 def pack_group_info(pack, layers):
@@ -305,9 +311,10 @@ def main(argv=None):
         rmap = json.loads((out / "row_map.json").read_text())
         meta = json.loads((Path(a.from_routes) / "routes.json").read_text())
         layers = meta["layers"]
-        gm, tc = merge_routes(a.from_routes, rmap, layers, 384)
+        gm, tc, tcw = merge_routes(a.from_routes, rmap, layers, 384)
         (out / "gate_mass.json").write_text(json.dumps(gm))
         (out / "task_code.json").write_text(json.dumps(tc))
+        (out / "task_code_w.json").write_text(json.dumps(tcw))
         gi = pack_group_info(a.pack, layers)
         (out / "group_info.json").write_text(json.dumps(gi, indent=1))
         rep = build_report(gm, tc, a.top_n, gi, a.usage)
@@ -353,6 +360,7 @@ def main(argv=None):
     keys = ("code", "code_pos", "code_neg", "answer", "prose", "val_code", "val_answer")
     acc = {L: {k: np.zeros(n_exp) for k in keys + tuple(k + "_w" for k in keys)} for L in model.layers}
     task_code = {L: {} for L in model.layers}
+    task_code_w = {L: {} for L in model.layers}
     lora = {L: {} for L in model.layers}
     t_start = time.perf_counter()
     with (out / "rows.jsonl").open("w") as rf:
@@ -374,6 +382,9 @@ def main(argv=None):
                         accumulate(A, "prose", ix, w, chi, ahi, n_exp)
                         tc = task_code[L].setdefault(str(r["task"]), np.zeros(n_exp))
                         tc += np.bincount(np.asarray(ix[clo:chi]).ravel().astype(np.int64), minlength=n_exp)[:n_exp]
+                        tw = task_code_w[L].setdefault(str(r["task"]), np.zeros(n_exp))
+                        tw += np.bincount(np.asarray(ix[clo:chi]).ravel().astype(np.int64),
+                                          weights=np.asarray(w[clo:chi], np.float64).ravel(), minlength=n_exp)[:n_exp]
                     else:
                         accumulate(A, "val_code", ix, w, clo, chi, n_exp)
                         accumulate(A, "val_answer", ix, w, alo, ahi, n_exp)
@@ -387,6 +398,8 @@ def main(argv=None):
     tc = {str(L): {t: v.tolist() for t, v in task_code[L].items()} for L in model.layers}
     (out / "gate_mass.json").write_text(json.dumps(gm))
     (out / "task_code.json").write_text(json.dumps(tc))
+    (out / "task_code_w.json").write_text(json.dumps({str(L): {t: v.tolist() for t, v in task_code_w[L].items()}
+                                                      for L in model.layers}))
     rep = build_report(gm, tc, a.top_n, group_info, a.usage)
     rep["inputs"] = {"data": a.data, "val": a.val, "rows_train": len(train), "rows_val": len(val),
                      "gate_mass_sha256": hashlib.sha256((out / "gate_mass.json").read_bytes()).hexdigest(),

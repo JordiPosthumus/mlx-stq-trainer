@@ -111,6 +111,7 @@ def test_merge_routes_matches_direct_accumulation(tmp_path):
         np.savez(tmp_path / f"routes_{key}.npz", L0_idx=ix, L0_w=w, L5_idx=ix, L5_w=w)
         rmap[key] = {"split": split, "task": "a", "role": "pos", "loss_start": 10, "code_span": [3, 12], "S": S}
         direct["code" if split == "t" else "val_code"] += np.bincount(ix[12:21].ravel(), minlength=384)
-    gm, tc = RD.merge_routes(tmp_path, rmap, [0, 5], 384)
+    gm, tc, tcw = RD.merge_routes(tmp_path, rmap, [0, 5], 384)
+    assert np.isclose(sum(tcw["0"]["a"]), sum(np.load(tmp_path / "routes_t0001.npz")["L0_w"][12:21].ravel()))
     assert np.array_equal(gm["0"]["code"], direct["code"]) and np.array_equal(gm["5"]["val_code"], direct["val_code"])
     assert np.array_equal(tc["0"]["a"], direct["code"])
