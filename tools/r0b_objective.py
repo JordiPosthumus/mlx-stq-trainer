@@ -45,6 +45,31 @@ def group_terms(c_p, c_ns, tau=TAU, lam=ANCHOR_LAMBDA):
             "dL_dc_p": d_p, "dL_dc_n": d_ns}
 
 
+def pair_terms(pairs, anchors, c, tau=TAU):
+    """General form of the 0b loss over explicit (winner, loser, weight) pairs and (row, lambda) anchors:
+      L = sum w (c_w - c_l - tau)^2 + sum lambda_a max(0, -c_a)
+    A normal group is pairs (p, n_j, 1/k) + anchor (p, lambda) (== group_terms). Offline arm C (PLAN_ROUND0B_v3.1 4)
+    swaps a group: pairs (n_j, p, 1/k) and a ROLE-following anchor (n_j, lambda/k) on each winner, none on p.
+    Returns {loss, ipo, anchor, anchors_on, h: [..], dL_dc: {row key: value}}."""
+    d = {}
+    ipo = anc = 0.0
+    hs, on = [], 0
+    for w_key, l_key, wt in pairs:
+        h = c[w_key] - c[l_key]
+        hs.append(h)
+        ipo += wt * (h - tau) ** 2
+        d[w_key] = d.get(w_key, 0.0) + 2.0 * wt * (h - tau)
+        d[l_key] = d.get(l_key, 0.0) - 2.0 * wt * (h - tau)
+    for a_key, lam in anchors:
+        if c[a_key] < 0.0:
+            on += 1
+            anc += lam * (-c[a_key])
+            d[a_key] = d.get(a_key, 0.0) - lam
+        else:
+            d.setdefault(a_key, 0.0)
+    return {"loss": ipo + anc, "ipo": ipo, "anchor": anc, "anchors_on": on, "h": hs, "dL_dc": d}
+
+
 class IPOTokenScale:
     """Token cotangent of the coupled surrogate for one row: cot_t = -(dL/dc_r)/|C_r| on C_r, 0 elsewhere. It also
     recomputes c_r from the grad pass's own NLL (the review's free runtime coupling check): .info['c_grad'] must
@@ -66,7 +91,7 @@ class IPOTokenScale:
 
 # ------------------------------------------------------------------------------------------------------------ delivery
 DELIVERY_THRESHOLDS = {"d_min": 0.025, "d_incorrect_min": 0.0125, "p_min": -0.005, "dval_min": 0.0,
-                       "pval_min": -0.02, "undosed_max": 0.005}
+                       "pval_min": -0.02, "undosed_max": 0.005, "p_val_max": 0.10, "ub_max": 0.005}
 
 
 def _mean(v):
@@ -119,29 +144,130 @@ def train_aggregate(rows):
             "multi_neg_groups": {k: _mean(v) for k, v in multi.items()} | {"groups": len(multi["D"])}}
 
 
+def _betacf(a, b, x):
+    """Continued fraction for the regularized incomplete beta (Numerical Recipes 6.4)."""
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > 1e-300 else 1e-300)
+    h = d
+    for m in range(1, 300):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > 1e-300 else 1e-300)
+        c = 1.0 + aa / c if abs(1.0 + aa / c) > 1e-300 else 1e-300
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > 1e-300 else 1e-300)
+        c = 1.0 + aa / c if abs(1.0 + aa / c) > 1e-300 else 1e-300
+        de = d * c
+        h *= de
+        if abs(de - 1.0) < 1e-15:
+            break
+    return h
+
+
+def _betainc(a, b, x):
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    lbt = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return math.exp(lbt) * _betacf(a, b, x) / a
+    return 1.0 - math.exp(lbt) * _betacf(b, a, 1.0 - x) / b
+
+
+def t_cdf(t, df):
+    x = df / (df + t * t)
+    tail = 0.5 * _betainc(df / 2.0, 0.5, x)
+    return 1.0 - tail if t >= 0 else tail
+
+
+def t_quantile(q, df):
+    """Student-t quantile by bisection on t_cdf (no scipy on the training hosts)."""
+    lo, hi = -50.0, 50.0
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        if t_cdf(mid, df) < q:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def sign_flip_p(values):
+    """Exact one-sided sign-flip permutation p (PLAN_ROUND0B_v3.1 3.2): P(mean of sign-flipped values >= observed mean)
+    over all 2^n patterns. Brute force for n <= 20; for larger n (the 40-task offline test) an exact meet-in-the-middle
+    count (the two halves' 2^(n/2) sums, sorted, counted with a merge). Ties count as >= (one-sided, conservative)."""
+    x = np.asarray(values, np.float64)
+    n = len(x)
+    if n == 0 or not np.isfinite(x).all():
+        return float("nan")
+    obs = float(x.sum())
+    tol = 1e-12 * max(1.0, float(np.abs(x).sum()))
+
+    def all_sums(v):
+        s = np.zeros(1)
+        for xi in v:
+            s = np.concatenate([s + xi, s - xi])
+        return s
+    if n <= 20:
+        return float(np.mean(all_sums(x) >= obs - tol))
+    h = n // 2
+    a, b = all_sums(x[:h]), np.sort(all_sums(x[h:]))
+    # count pairs with a_i + b_j >= obs - tol  <=>  b_j >= obs - tol - a_i
+    cnt = len(b) * len(a) - int(np.searchsorted(b, obs - tol - a, side="left").sum())
+    return float(cnt) / float(len(a) * len(b))
+
+
+def upper_bound(values, q=0.90):
+    """One-sided q upper bound: mean + t_{q, n-1} * SE (SE = sd(ddof=1)/sqrt(n))."""
+    x = np.asarray(values, np.float64)
+    n = len(x)
+    if n < 2 or not np.isfinite(x).all():
+        return float("nan"), float("nan")
+    se = float(x.std(ddof=1) / math.sqrt(n))
+    return float(x.mean() + t_quantile(q, n - 1) * se), se
+
+
 def val_aggregate(rows, tasks=None, *, boot=10000, seed=1031, ci=0.90):
-    """rows: dicts {task, role, c, format_clean} for val rows. CLEAN pairs only (pos x format-clean negative), within
-    `tasks` (the twin-free-12 file) or all tasks. Written formulas:
-      D_val = mean over tasks with >= 1 clean pair of [mean over that task's clean pairs (c_p - c_n)]  (task-equal)
-      P_val = mean over those tasks of [mean c_p over the task's positives]
-      f+_val = unweighted share of clean pairs with c_p - c_n > 0
-      ci = 90% percentile bootstrap over tasks (seeded)."""
+    """rows: dicts {task, role, neg_class, c, format_clean, code_len} for held-out rows. CLEAN pairs only (pos x
+    format-clean negative) within `tasks` (the twin-free-12 file) or all tasks. PLAN_ROUND0B_v3.1 3.2, written formulas:
+      D_val           = task-equal mean over tasks with >= 1 clean pair of [mean over that task's clean pairs (c_p - c_n)]
+      P_val           = task-equal mean (same tasks) of [mean c_p over the task's positives]
+      D_val_incorrect = D_val restricted to clean pairs whose negative is 'incorrect' (tasks with >= 1 such pair)
+      p_val           = exact one-sided sign-flip p over the task-level D_val values
+      UB / SE         = mean + t_{.90, n-1} * SE over the task-level D_val values
+      f+_val (unweighted share of clean pairs > 0), D_val within code-length strata, a 90% task bootstrap: reported."""
     by = {}
     for r in rows:
         if tasks is None or r["task"] in tasks:
             by.setdefault(r["task"], []).append(r)
-    per_d, per_p, pairs = [], [], []
+    per_d, per_p, per_inc, pairs = [], [], [], []
+    strata = {"code_len_p_ge_n": [], "code_len_p_lt_n": []}
     for t, rs in sorted(by.items()):
         ps = [r for r in rs if r["role"] == "pos"]
         ns = [r for r in rs if r["role"] == "neg" and bool(r.get("format_clean"))]
-        hs = [p["c"] - n["c"] for p in ps for n in ns]
-        if not hs:
+        hp = [(p, n, p["c"] - n["c"]) for p in ps for n in ns]
+        if not hp:
             continue
-        per_d.append(sum(hs) / len(hs))
+        per_d.append(sum(h for _, _, h in hp) / len(hp))
         per_p.append(sum(p["c"] for p in ps) / len(ps))
-        pairs += hs
-    out = {"D_val": _mean(per_d), "P_val": _mean(per_p), "tasks": len(per_d), "pairs": len(pairs),
-           "f_plus_val": float(np.mean([h > 0 for h in pairs])) if pairs else float("nan"), "ci": None}
+        inc = [h for _, n, h in hp if n.get("neg_class") == "incorrect"]
+        if inc:
+            per_inc.append(sum(inc) / len(inc))
+        pairs += [h for _, _, h in hp]
+        for p, n, h in hp:
+            if "code_len" in p and "code_len" in n:
+                strata["code_len_p_ge_n" if p["code_len"] >= n["code_len"] else "code_len_p_lt_n"].append(h)
+    ub, se = upper_bound(per_d)
+    out = {"D_val": _mean(per_d), "P_val": _mean(per_p), "D_val_incorrect": _mean(per_inc),
+           "tasks": len(per_d), "tasks_incorrect": len(per_inc), "pairs": len(pairs),
+           "p_val": sign_flip_p(per_d) if per_d else float("nan"), "UB": ub, "SE": se, "task_D_val": per_d,
+           "f_plus_val": float(np.mean([h > 0 for h in pairs])) if pairs else float("nan"),
+           "D_val_strata": {k: {"D": _mean(v), "pairs": len(v)} for k, v in strata.items()}, "ci": None}
     if len(per_d) >= 2:
         g = np.random.default_rng(seed)
         arr = np.asarray(per_d, np.float64)
@@ -151,44 +277,48 @@ def val_aggregate(rows, tasks=None, *, boot=10000, seed=1031, ci=0.90):
     return out
 
 
-DELIVERY_STATES = ("unmeasurable", "undosed", "delivered", "U-memorise", "U-displace", "U-incorrect", "U-dose",
-                   "U-wrongsign", "U-none", "unclassified")
+DELIVERY_STATES = ("unmeasurable", "wrong-sign", "undosed", "U-displace", "U-none", "U-dose", "U-incorrect",
+                   "U-memorise", "U-heldout-inconclusive", "delivered", "unclassified")
 
 
 def delivery_state(tr, va, th=None):
-    """PLAN_ROUND0B_v2 section 3, fail-closed, evaluated in THIS precedence (PLAN v3 / REVIEW F1-F2 may re-order or add
-    zones; every state is a separate named branch so an amendment is a one-line change):
-      unmeasurable : any NaN / missing quantity (never delivered)
-      undosed      : max(|D|, |P|, |N|) < undosed_max
-      delivered    : D >= d_min AND D_incorrect >= d_incorrect_min AND P >= p_min AND D_val > dval_min AND P_val >= pval_min
-      U-memorise   : D, D_incorrect, P train criteria met but D_val <= dval_min
-      U-displace   : D >= d_min and (P < p_min or P_val < pval_min)
-      U-incorrect  : D >= d_min, P >= p_min, D_incorrect < d_incorrect_min
-      U-dose       : undosed_max <= D < d_min and P >= p_min
-      U-wrongsign  : D <= -undosed_max (REVIEW NS1: a wrong-sign contrast is its own cell, never 'none')
-      U-none       : |D| < undosed_max while |P| or |N| >= undosed_max
-      unclassified : anything else (never delivered)"""
+    """PLAN_ROUND0B_v3.1 section 3.5: evaluated top-down, the FIRST matching cell wins (exhaustive, exclusive):
+       1 unmeasurable            any NaN / inf / missing D, P, N, D_incorrect, D_val, P_val, p_val, UB
+       2 wrong-sign              D <= -0.005
+       3 undosed                 max(|D|, |P|, |N|) < 0.005 AND P_val >= -0.02
+       4 U-displace              P < -0.005 OR P_val < -0.02
+       5 U-none                  D < 0.005
+       6 U-dose                  0.005 <= D < 0.025
+       7 U-incorrect             D >= 0.025 AND D_incorrect < 0.0125
+       8 U-memorise              (D, D_inc, P ok) AND D_val <= 0 AND UB < 0.005
+       9 U-heldout-inconclusive  (D, D_inc, P ok) AND p_val > 0.10
+      10 delivered               D >= 0.025 AND D_inc >= 0.0125 AND P >= -0.005 AND P_val >= -0.02 AND p_val <= 0.10
+      11 unclassified            anything else"""
     th = dict(DELIVERY_THRESHOLDS, **(th or {}))
-    vals = [tr.get("D"), tr.get("D_incorrect"), tr.get("P"), tr.get("N"), va.get("D_val"), va.get("P_val")]
-    if any(v is None or not isinstance(v, (int, float)) or not math.isfinite(v) for v in vals):
+    names = ("D", "D_incorrect", "P", "N")
+    vnames = ("D_val", "P_val", "p_val", "UB")
+    vals = [tr.get(k) for k in names] + [va.get(k) for k in vnames]
+    if any(v is None or isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in vals):
         return "unmeasurable"
-    D, Di, P, N, Dv, Pv = vals
+    D, Di, P, N, Dv, Pv, pv, ub = vals
     u = th["undosed_max"]
-    if max(abs(D), abs(P), abs(N)) < u:
-        return "undosed"
-    train_ok = D >= th["d_min"] and Di >= th["d_incorrect_min"] and P >= th["p_min"]
-    if train_ok and Dv > th["dval_min"] and Pv >= th["pval_min"]:
-        return "delivered"
-    if train_ok and Dv <= th["dval_min"] and Pv >= th["pval_min"]:
-        return "U-memorise"
-    if D >= th["d_min"] and (P < th["p_min"] or Pv < th["pval_min"]):
-        return "U-displace"
-    if D >= th["d_min"] and P >= th["p_min"] and Di < th["d_incorrect_min"]:
-        return "U-incorrect"
-    if u <= D < th["d_min"] and P >= th["p_min"]:
-        return "U-dose"
     if D <= -u:
-        return "U-wrongsign"
-    if abs(D) < u and (abs(P) >= u or abs(N) >= u):
+        return "wrong-sign"
+    if max(abs(D), abs(P), abs(N)) < u and Pv >= th["pval_min"]:
+        return "undosed"
+    if P < th["p_min"] or Pv < th["pval_min"]:
+        return "U-displace"
+    if D < u:
         return "U-none"
+    if D < th["d_min"]:
+        return "U-dose"
+    if Di < th["d_incorrect_min"]:
+        return "U-incorrect"
+    if Dv <= th["dval_min"] and ub < th["ub_max"]:
+        return "U-memorise"
+    if pv > th["p_val_max"]:
+        return "U-heldout-inconclusive"
+    if D >= th["d_min"] and Di >= th["d_incorrect_min"] and P >= th["p_min"] and Pv >= th["pval_min"] \
+            and pv <= th["p_val_max"]:
+        return "delivered"
     return "unclassified"

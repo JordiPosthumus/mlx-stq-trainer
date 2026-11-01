@@ -105,45 +105,67 @@ def _tr(D, Di, P, N):
     return {"D": D, "D_incorrect": Di, "P": P, "N": N}
 
 
-def _va(Dv, Pv):
-    return {"D_val": Dv, "P_val": Pv}
+def _va(Dv=0.004, Pv=0.0, pv=0.05, ub=0.01):
+    return {"D_val": Dv, "P_val": Pv, "p_val": pv, "UB": ub}
 
 
+GOOD = _tr(0.03, 0.02, 0.01, -0.02)
+# PLAN_ROUND0B_v3.1 3.5: one case per cell, plus every listed precedence edge (6.2 #7)
 CASES = {
-    "delivered": (_tr(0.03, 0.02, 0.01, -0.02), _va(0.004, 0.0)),
-    "undosed": (_tr(0.001, 0.001, 0.002, 0.001), _va(0.001, 0.0)),
-    "U-dose": (_tr(0.01, 0.01, 0.006, -0.004), _va(0.002, 0.0)),
-    "U-incorrect": (_tr(0.03, 0.005, 0.01, -0.02), _va(0.003, 0.0)),
-    "U-displace": (_tr(0.03, 0.02, -0.01, -0.04), _va(0.003, 0.0)),
-    "U-displace-val": (_tr(0.03, 0.02, 0.01, -0.02), _va(0.003, -0.03)),
-    "U-none": (_tr(0.002, 0.001, 0.02, 0.018), _va(0.0, 0.0)),
-    "U-memorise": (_tr(0.03, 0.02, 0.01, -0.02), _va(-0.001, 0.0)),
-    "U-memorise-zero": (_tr(0.03, 0.02, 0.01, -0.02), _va(0.0, 0.0)),
-    "U-wrongsign": (_tr(-0.02, -0.01, 0.01, 0.03), _va(-0.01, 0.0)),
+    "c02 wrong-sign": (_tr(-0.02, -0.01, 0.01, 0.03), _va(), "wrong-sign"),
+    "c03 undosed": (_tr(0.001, 0.001, 0.002, 0.001), _va(), "undosed"),
+    "c04 U-displace (P)": (_tr(0.03, 0.02, -0.01, -0.04), _va(), "U-displace"),
+    "c04 U-displace (P_val)": (GOOD, _va(Pv=-0.03), "U-displace"),
+    "c05 U-none": (_tr(0.002, 0.001, 0.02, 0.018), _va(), "U-none"),
+    "c06 U-dose": (_tr(0.01, 0.01, 0.006, -0.004), _va(), "U-dose"),
+    "c07 U-incorrect": (_tr(0.03, 0.005, 0.01, -0.02), _va(), "U-incorrect"),
+    "c08 U-memorise": (GOOD, _va(Dv=-0.001, pv=0.7, ub=0.004), "U-memorise"),
+    "c09 U-heldout-inconclusive": (GOOD, _va(Dv=0.002, pv=0.3, ub=0.02), "U-heldout-inconclusive"),
+    "c09 D_val<=0 but UB>=0.005": (GOOD, _va(Dv=-0.001, pv=0.6, ub=0.006), "U-heldout-inconclusive"),
+    "c10 delivered": (GOOD, _va(Dv=0.004, pv=0.05), "delivered"),
+    "c10 delivered at p=0.10": (GOOD, _va(Dv=0.004, pv=0.10), "delivered"),
+    "edge gap1: 0.005<=D<0.025 and P<-0.005": (_tr(0.01, 0.01, -0.01, -0.02), _va(), "U-displace"),
+    "edge gap2: D<=-0.005, |P|,|N|<0.005": (_tr(-0.006, -0.006, 0.002, 0.004), _va(), "wrong-sign"),
+    "edge D=-0.03 P=-0.015 is wrong-sign not U-none": (_tr(-0.03, -0.03, -0.015, 0.015), _va(), "wrong-sign"),
+    "edge U-incorrect with P_val<-0.02": (_tr(0.03, 0.005, 0.01, -0.02), _va(Pv=-0.03), "U-displace"),
+    "edge U-memorise with P_val<-0.02": (GOOD, _va(Dv=-0.001, pv=0.7, ub=0.004, Pv=-0.03), "U-displace"),
+    "edge undosed band but P_val<-0.02": (_tr(0.001, 0.001, 0.002, 0.001), _va(Pv=-0.03), "U-displace"),
+    "edge D=-0.005 exactly": (_tr(-0.005, 0.0, 0.0, 0.005), _va(), "wrong-sign"),
+    "edge D=0.005 exactly is U-dose": (_tr(0.005, 0.005, 0.01, 0.005), _va(), "U-dose"),
+    "edge D=0.025 exactly passes the dose": (_tr(0.025, 0.02, 0.01, -0.015), _va(), "delivered"),
+    "edge D_incorrect=0.0125 exactly": (_tr(0.03, 0.0125, 0.01, -0.02), _va(), "delivered"),
+    "edge P=-0.005 exactly is ok": (_tr(0.03, 0.02, -0.005, -0.035), _va(), "delivered"),
+    "edge P_val=-0.02 exactly is ok": (GOOD, _va(Pv=-0.02), "delivered"),
+    "edge p_val just above 0.10": (GOOD, _va(pv=0.1001), "U-heldout-inconclusive"),
+    "edge D_val=0 with UB<0.005 is memorise": (GOOD, _va(Dv=0.0, pv=0.5, ub=0.0049), "U-memorise"),
 }
 
 
 @pytest.mark.parametrize("name", sorted(CASES))
-def test_delivery_state_branches(name):
-    tr, va = CASES[name]
-    want = name.replace("-val", "").replace("-zero", "")
+def test_delivery_state_cells_and_edges(name):
+    tr, va, want = CASES[name]
     assert OB.delivery_state(tr, va) == want
 
 
-@pytest.mark.parametrize("hole", ["D", "D_incorrect", "P", "N", "D_val", "P_val"])
-@pytest.mark.parametrize("bad", [None, float("nan"), float("inf")])
+def test_every_cell_is_covered():
+    seen = {want for _, _, want in CASES.values()} | {"unmeasurable"}
+    assert seen | {"unclassified"} == set(OB.DELIVERY_STATES)
+
+
+def test_unclassified_is_reachable_only_by_a_threshold_amendment():
+    """With the pre-registered thresholds the table is exhaustive above cell 11; an inconsistent amendment (here a
+    p_val_max that a delivered case cannot meet) falls through to 'unclassified', never to delivered."""
+    assert OB.delivery_state(GOOD, _va(pv=0.05), {"p_val_max": float("nan")}) == "unclassified"
+
+
+@pytest.mark.parametrize("hole", ["D", "D_incorrect", "P", "N", "D_val", "P_val", "p_val", "UB"])
+@pytest.mark.parametrize("bad", [None, float("nan"), float("inf"), True])
 def test_unmeasurable_is_never_delivered(hole, bad):
-    tr, va = CASES["delivered"]
-    tr, va = dict(tr), dict(va)
+    tr, va = dict(GOOD), _va()
     (tr if hole in tr else va)[hole] = bad
     assert OB.delivery_state(tr, va) == "unmeasurable"
-    va2 = {k: v for k, v in CASES["delivered"][1].items() if k != "D_val"}
-    assert OB.delivery_state(dict(CASES["delivered"][0]), va2) == "unmeasurable"  # missing D_val
-
-
-def test_every_state_is_reachable_and_named():
-    seen = {OB.delivery_state(*v) for v in CASES.values()}
-    assert seen <= set(OB.DELIVERY_STATES)
+    del (tr if hole in tr else va)[hole]
+    assert OB.delivery_state(tr, va) == "unmeasurable"  # missing
 
 
 def _rows_from_delivery(path):
@@ -153,40 +175,86 @@ def _rows_from_delivery(path):
 
 
 def test_known_null_calibration_on_r0_main_2():
-    """Plan 6.2 #8(a), REVIEW NS4: the written formulas on r0-main-2's judged-weights delivery.json (per-row dbar_code
-    = c_r on the code span). Targets recomputed independently (trainer-core, 2026-11-01): D +0.00116408, P +0.01353469,
-    N +0.01237061, f+ 177/295 = 0.600000, D_incorrect (reading i, 97 tasks) +0.00225602, D_compile (92) +0.00063030."""
+    """6.2 #8(a): the written formulas (3.1) on r0-main-2's judged-weights delivery.json (per-row dbar_code = c_r on the
+    code span) reproduce the 3.6 constants (three independent implementations) to 8 digits, and read U-none (#5)."""
     tr = OB.train_aggregate(_rows_from_delivery(FIX))
     assert tr["groups"] == 134 and tr["pairs"] == 295 and tr["tasks_incorrect"] == 97 and tr["tasks_compile"] == 92
     assert round(tr["D"], 8) == 0.00116408
     assert round(tr["P"], 8) == 0.01353469 and round(tr["N"], 8) == 0.01237061
+    assert abs(tr["D"] - (tr["P"] - tr["N"])) < 1e-15  # D = P - N exactly (3.1)
     assert tr["f_plus"] == 177 / 295
     assert round(tr["D_incorrect"], 8) == 0.00225602 and round(tr["D_compile"], 8) == 0.00063030
-    for va in (_va(0.01, 0.0), _va(-0.01, 0.0), {}):  # whatever the held-out side: NOT delivered
-        assert OB.delivery_state(tr, va) != "delivered"
-    assert OB.delivery_state(tr, _va(0.01, 0.0)) == "U-none"  # |D| < 0.005 while |P|, |N| >= 0.005
+    for va in (_va(), _va(Dv=-0.01, pv=0.9, ub=0.0), _va(Dv=0.01, pv=0.01)):  # whatever the held-out side
+        assert OB.delivery_state(tr, va) == "U-none"
 
 
 def test_val_aggregate_clean_pairs_task_equal():
     rows = [
-        {"task": "a", "role": "pos", "c": 0.03, "format_clean": None},
-        {"task": "a", "role": "neg", "c": 0.01, "format_clean": True},
-        {"task": "a", "role": "neg", "c": 0.05, "format_clean": False},  # dirty: excluded
-        {"task": "b", "role": "pos", "c": 0.00, "format_clean": None},
-        {"task": "b", "role": "pos", "c": 0.02, "format_clean": None},
-        {"task": "b", "role": "neg", "c": 0.04, "format_clean": True},
-        {"task": "c", "role": "pos", "c": 0.10, "format_clean": None},
-        {"task": "c", "role": "neg", "c": 0.00, "format_clean": False},  # no clean pair: task dropped
+        {"task": "a", "role": "pos", "c": 0.03, "format_clean": True, "code_len": 10},
+        {"task": "a", "role": "neg", "c": 0.01, "format_clean": True, "neg_class": "incorrect", "code_len": 12},
+        {"task": "a", "role": "neg", "c": 0.05, "format_clean": False, "neg_class": "incorrect", "code_len": 8},
+        {"task": "b", "role": "pos", "c": 0.00, "format_clean": True, "code_len": 9},
+        {"task": "b", "role": "pos", "c": 0.02, "format_clean": True, "code_len": 9},
+        {"task": "b", "role": "neg", "c": 0.04, "format_clean": True, "neg_class": "compile_error", "code_len": 5},
+        {"task": "c", "role": "pos", "c": 0.10, "format_clean": True, "code_len": 9},
+        {"task": "c", "role": "neg", "c": 0.00, "format_clean": False, "neg_class": "compile_error", "code_len": 9},
     ]
     va = OB.val_aggregate(rows, None, boot=200)
     assert va["tasks"] == 2 and va["pairs"] == 3
     assert math.isclose(va["D_val"], ((0.02) + ((-0.04) + (-0.02)) / 2) / 2)
     assert math.isclose(va["P_val"], (0.03 + 0.01) / 2)
+    assert va["tasks_incorrect"] == 1 and math.isclose(va["D_val_incorrect"], 0.02)
     assert va["f_plus_val"] == 1 / 3
+    assert np.allclose(va["task_D_val"], [0.02, -0.03])
+    # 4 sign patterns of (0.02, -0.03), observed sum -0.01: sums -0.01, 0.05, 0.01 reach it, -0.05 does not
+    assert va["p_val"] == 0.75
     sub = OB.val_aggregate(rows, {"a"}, boot=200)
-    assert sub["tasks"] == 1 and math.isclose(sub["D_val"], 0.02) and sub["ci"] is None
+    assert sub["tasks"] == 1 and math.isclose(sub["D_val"], 0.02) and sub["ci"] is None and math.isnan(sub["UB"])
+
+
+def test_sign_flip_p_matches_brute_force_enumeration():
+    """6.2 #14: exact p over 12 task values (4096 patterns) == brute force; the meet-in-the-middle path (n > 20) too."""
+    import itertools
+    g = np.random.default_rng(7)
+    for n in (1, 5, 12, 21):
+        x = g.normal(0.003, 0.01, n)
+        obs = x.sum()
+        tol = 1e-12 * max(1.0, np.abs(x).sum())
+        brute = sum(1 for s in itertools.product((1, -1), repeat=n) if np.dot(s, x) >= obs - tol) / 2 ** n
+        assert OB.sign_flip_p(x) == brute, n
+    assert OB.sign_flip_p([0.01] * 12) == 1 / 4096  # all positive: only the identity pattern reaches the mean
+    assert OB.sign_flip_p([]) != OB.sign_flip_p([])  # nan
+
+
+def test_upper_bound_formula():
+    """UB = mean + t_{.90, n-1} * sd(ddof=1)/sqrt(n); t_{.90,11} = 1.363430 (tables)."""
+    x = np.array([0.004, -0.002, 0.001, 0.003, -0.001, 0.0, 0.002, 0.005, -0.003, 0.001, 0.002, -0.004])
+    ub, se = OB.upper_bound(x)
+    assert abs(OB.t_quantile(0.90, 11) - 1.363430) < 1e-5
+    assert abs(OB.t_quantile(0.90, 39) - 1.303639) < 1e-5
+    assert math.isclose(se, x.std(ddof=1) / math.sqrt(12))
+    assert math.isclose(ub, x.mean() + OB.t_quantile(0.90, 11) * se)
 
 
 def test_code_c_refuses_out_of_range_span():
     with pytest.raises(ValueError):
         OB.code_c(np.zeros(5), np.zeros(5), (2, 6))
+
+
+def test_pair_terms_normal_group_equals_group_terms():
+    c = {"p": 0.03, "n1": 0.01, "n2": -0.02}
+    gt = OB.group_terms(0.03, [0.01, -0.02])
+    pt = OB.pair_terms([("p", "n1", 0.5), ("p", "n2", 0.5)], [("p", 1.0)], c)
+    assert math.isclose(gt["loss"], pt["loss"]) and math.isclose(gt["dL_dc_p"], pt["dL_dc"]["p"])
+    assert np.allclose(gt["dL_dc_n"], [pt["dL_dc"]["n1"], pt["dL_dc"]["n2"]])
+
+
+def test_pair_terms_arm_c_swap_and_role_anchor():
+    """Arm C (PLAN v3.1 4): pairs (n_j > p) at 1/k, anchor lambda/k on each winner (role-following), none on p."""
+    c = {"p": 0.02, "n1": -0.03, "n2": 0.01}
+    pt = OB.pair_terms([("n1", "p", 0.5), ("n2", "p", 0.5)], [("n1", 0.5), ("n2", 0.5)], c)
+    h1, h2 = -0.03 - 0.02, 0.01 - 0.02
+    want = 0.5 * (h1 - 0.05) ** 2 + 0.5 * (h2 - 0.05) ** 2 + 0.5 * 0.03  # anchor only on n1 (c < 0)
+    assert math.isclose(pt["loss"], want) and pt["anchors_on"] == 1
+    assert math.isclose(pt["dL_dc"]["p"], -(h1 - 0.05) - (h2 - 0.05))
+    assert math.isclose(pt["dL_dc"]["n1"], (h1 - 0.05) - 0.5) and math.isclose(pt["dL_dc"]["n2"], h2 - 0.05)

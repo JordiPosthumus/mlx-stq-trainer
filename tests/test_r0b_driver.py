@@ -11,6 +11,7 @@ linear fake model of test_r0_gaw (log pi_rt = base_rt + scale * sum_k <F_rtk, B_
  #10 step-1 sanity: c_r == 0.0 for every step-1 row (B = 0, reused refs), else an infrastructure stop
  plus --mlx-cache-limit-gb (set before the first allocation, logged). CPU, seconds."""
 import hashlib
+import sys
 import json
 import math
 from pathlib import Path
@@ -466,3 +467,203 @@ def test_ipo_code_refuses_rows_without_code_span(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as e:
         _main(monkeypatch, _argv(tmp_path))
     assert "code_span" in str(e.value)
+
+
+# --------------------------------------------------------------------------------------------- #13 val reference
+def test_val_reference_is_step0_logprobs(tmp_path, monkeypatch):
+    """v3.1 3.3 / 6.2 #13: the val reference is this run's step-0 per-token val log-probs (saved, no extra forward), so
+    D_val == (step-t code-span margin) - (step-0 margin); checked against an independent recomputation."""
+    F._write_rows(tmp_path, n_groups=6, negs=(1, 2, 3), pos_spans=True)
+    init = _nonzero_init(tmp_path)  # nonzero init: the step-0 log-probs differ from the base, so this is a real test
+    _main(monkeypatch, _argv(tmp_path, ["--init", str(init), "--max-steps", "2", "--eval-every", "2"], epochs=2))
+    out = tmp_path / "run"
+    ev = [e for e in _log(out) if e["event"] == "eval"]
+    assert ev[0]["code_val"]["all"]["D_val"] == 0.0  # step 0 against itself
+    rows = [json.loads(x) for x in (tmp_path / "val.rows.jsonl").read_text().splitlines()]
+    meta = json.loads((tmp_path / "val.rows.jsonl.meta.json").read_text())
+    fm = G.FakeModel("x")
+    l0 = T.tensors_to_lora(T.load_tensors(init), G.LAYERS, G.SITES)
+    l2 = T.tensors_to_lora(T.load_tensors(out / "ckpt" / "step-000002" / "adapter" / "adapter.safetensors"),
+                           G.LAYERS, G.SITES)
+    def cm(i, r, m, lo):
+        a, b = m["code_span"]
+        return float(np.asarray(fm.logprob({"i": i, **r}, lo, 2.0), np.float64)[a:b].mean())
+    per = {}
+    for i, (r, m) in enumerate(zip(rows, meta)):
+        per.setdefault(m["task"], []).append((m["role"], cm(i, r, m, l2) - cm(i, r, m, l0)))
+    tvals = []
+    for t, xs in per.items():
+        ps = [x for role, x in xs if role == "pos"]
+        ns = [x for role, x in xs if role == "neg"]
+        tvals.append(np.mean([p - n for p in ps for n in ns]))
+    assert abs(ev[-1]["code_val"]["all"]["D_val"] - float(np.mean(tvals))) < 1e-9
+    assert len(list((out / "val_ref").glob("*.npy"))) == len(rows)
+
+
+# --------------------------------------------------------------------------------------------- #10 extra rows
+def test_step0_extra_rows_sanity(tmp_path, monkeypatch):
+    F._write_rows(tmp_path, n_groups=8, negs=(1, 2, 3), pos_spans=True)
+    _main(monkeypatch, _argv(tmp_path, out="ok"))
+    san = [e for e in _log(tmp_path / "ok") if e["event"] == "step0_sanity"][0]
+    assert all(len(v) == 3 for v in san["rows"].values()) and all(c == 0.0 for v in san["c"].values() for c in v)
+    step1 = {r for r in range(0)}  # extra rows are outside step 1 (groups 0-1 at gps 2)
+    orig = R0.reference_cache
+
+    def bad_ref(model, rows, lora, out, ref_dir=None, chip=None):
+        ref = orig(model, rows, lora, out, ref_dir, chip)
+        r = [x for x in rows if x["group"] >= 4 and x["role"] == "pos"][0]  # an extra-check row, not in step 1
+        ref[R0.row_id(r)] = ref[R0.row_id(r)].copy()
+        ref[R0.row_id(r)][r["code_span"][0]] += np.float32(1e-6)
+        return ref
+    with pytest.raises(SystemExit) as e:
+        _main(monkeypatch, _argv(tmp_path, out="bad"), patch=lambda mp: mp.setattr(R0, "reference_cache", bad_ref))
+    assert "extra rows" in str(e.value) and (tmp_path / "bad" / "INFRA_STOP.json").exists()
+    assert not [x for x in _log(tmp_path / "bad") if x["event"] == "step"]  # stopped before any update
+
+
+def test_per_tensor_update_over_lr_logged(tmp_path, monkeypatch):
+    F._write_rows(tmp_path, n_groups=4, pos_spans=True)
+    _main(monkeypatch, _argv(tmp_path, ["--init", str(_nonzero_init(tmp_path))]))
+    st = [e for e in _log(tmp_path / "run") if e["event"] == "step"][0]
+    per = st["update_over_lr"]["per_tensor"]
+    assert len(per) == len(T.load_tensors(tmp_path / "init.safetensors"))
+    assert math.isclose(st["update_over_lr"]["median"], float(np.median(list(per.values()))))
+    assert st["grad_norm"] > 0
+
+
+# --------------------------------------------------------------------------------------------- offline gate (4)
+def _offline_files(tmp, train_ids, ho_ids, swap=None):
+    meta = json.loads((tmp / "train.rows.jsonl.meta.json").read_text())
+    task = {m["group"]: m["task"] for m in meta}
+    (tmp / "og.txt").write_text("# offline\n" + "".join(f"{g}\t{task[g]}\tk=?\n" for g in train_ids))
+    (tmp / "oh.txt").write_text("# heldout\n" + "".join(f"{g}\t{task[g]}\n" for g in ho_ids))
+    extra = ["--offline-groups", str(tmp / "og.txt"), "--offline-heldout", str(tmp / "oh.txt")]
+    if swap is not None:
+        (tmp / "oc.txt").write_text("# swap\n" + "".join(f"{g}\n" for g in swap))
+        extra += ["--offline-armc", str(tmp / "oc.txt")]
+    return extra
+
+
+def test_offline_gate_trimmed_reads_never_judged(tmp_path, monkeypatch):
+    F._write_rows(tmp_path, n_groups=10, negs=(1, 2, 3), pos_spans=True)
+    extra = _offline_files(tmp_path, [0, 2, 3, 5, 6, 8], [1, 4, 7, 9])
+    _main(monkeypatch, _argv(tmp_path, extra + ["--judged-epoch", "2"], gps=2, epochs=2, lr="1e-1"))
+    out = tmp_path / "run"
+    log = _log(out)
+    assert [e["step"] for e in log if e["event"] == "eval"] == [0, 6]  # trimmed: step 0 and the last step only
+    assert all("code_val" not in e for e in log if e["event"] == "eval")  # twin-free-12 is never read offline
+    st = [e for e in log if e["event"] == "step"]
+    assert len(st) == 6
+    rd = json.loads((out / "offline.json").read_text())
+    assert rd["train_true"]["groups"] == 6 and rd["heldout"]["groups"] == 4 and len(rd["heldout"]["task_D"]) == 4
+    assert rd["train_labels"]["D"] == rd["train_true"]["D"]  # no swap: training labels == true labels
+    assert 0.0 < rd["heldout"]["p_signflip"] <= 1.0
+    assert not (out / "JUDGED").exists() and not (out / "export").exists() and not (out / "ABORTED").exists()
+    run = json.loads((out / "run.json").read_text())
+    assert run["offline"]["groups"]["n"] == 6 and run["offline"]["heldout"]["n"] == 4
+
+
+def test_offline_arm_c_trains_its_labels(tmp_path, monkeypatch):
+    """Arm C with EVERY group swapped: it learns its (reversed) labels, so the training-label D rises and the
+    true-label D falls; training-label D is exactly -true D (same pairs, reversed)."""
+    F._write_rows(tmp_path, n_groups=10, negs=(1, 2, 3), pos_spans=True)
+    tr = [0, 2, 3, 5, 6, 8]
+    extra = _offline_files(tmp_path, tr, [1, 4, 7, 9], swap=tr)
+    _main(monkeypatch, _argv(tmp_path, extra, gps=2, epochs=2, lr="1e-1"))
+    rd = json.loads((tmp_path / "run" / "offline.json").read_text())
+    assert rd["train_labels"]["swapped_groups"] == 6
+    assert math.isclose(rd["train_labels"]["D"], -rd["train_true"]["D"], rel_tol=1e-9, abs_tol=1e-12)
+    assert rd["train_labels"]["D"] > 0 > rd["train_true"]["D"]
+
+
+@pytest.mark.parametrize("bad", ["overlap", "wrong_task", "swap_not_subset", "heldout_missing", "armc_on_gaw"])
+def test_offline_inputs_fail_closed(tmp_path, monkeypatch, bad):
+    F._write_rows(tmp_path, n_groups=10, negs=(1, 2, 3), pos_spans=True)
+    tr, ho = [0, 2, 3, 5], [1, 4, 7]
+    if bad == "overlap":
+        extra = _offline_files(tmp_path, tr, ho + [0])
+    elif bad == "wrong_task":
+        extra = _offline_files(tmp_path, tr, ho)
+        (tmp_path / "og.txt").write_text("0\tnot_this_task\n")
+    elif bad == "swap_not_subset":
+        extra = _offline_files(tmp_path, tr, ho, swap=[1])
+    elif bad == "heldout_missing":
+        extra = _offline_files(tmp_path, tr, ho)[:2]
+    else:
+        extra = _offline_files(tmp_path, tr, ho, swap=[0])
+    argv = _argv(tmp_path, extra)
+    if bad == "armc_on_gaw":
+        argv[argv.index("ipo_code")] = "gaw"
+    with pytest.raises(SystemExit):
+        _main(monkeypatch, argv)
+
+
+def test_batched_coefficient_fallback_is_equivalent(tmp_path, monkeypatch):
+    """The pre-registered fallback (identical rpp-2 batching for the coefficient pass) gives the same trajectory."""
+    F._write_rows(tmp_path, n_groups=6, negs=(1, 2, 3), pos_spans=True)
+    init = _nonzero_init(tmp_path)
+    base = ["--init", str(init), "--max-steps", "3", "--eval-every", "100", "--rows-per-pass", "2"]
+    _main(monkeypatch, _argv(tmp_path, base, out="single"))
+    _main(monkeypatch, _argv(tmp_path, base + ["--ipo-coef-pass", "batched"], out="batched"))
+    a = T.load_tensors(tmp_path / "single" / "ckpt" / "step-000003" / "adapter" / "adapter.safetensors")
+    b = T.load_tensors(tmp_path / "batched" / "ckpt" / "step-000003" / "adapter" / "adapter.safetensors")
+    assert sorted(a) == sorted(b) and all(a[k].tobytes() == b[k].tobytes() for k in a)
+
+
+def test_calibration_script_on_fixture(tmp_path, monkeypatch):
+    """tools/r0b_calibrate.py (3.4): step-0 val reference at B = 0, per-ckpt twin-free / all-15 aggregates, the stop
+    rule (p_val <= 0.10 at either ckpt), refusing a nonzero-B init."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("r0b_calibrate", R0.TREE / "tools" / "r0b_calibrate.py")
+    CAL = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(CAL)
+    F._write_rows(tmp_path, n_groups=8, negs=(1, 2, 3), pos_spans=True)
+    (tmp_path / "guard.txt").write_text("t0\nt1\nt2\nt3\nt4\nt5\n")
+    T.save_tensors(T.load_tensors(_nonzero_init(tmp_path, sd=0.0)), tmp_path / "init0.safetensors")  # B = 0
+    ck = tmp_path / "ck" / "adapter"
+    ck.mkdir(parents=True)
+    T.save_tensors(T.load_tensors(_nonzero_init(tmp_path, sd=0.3)), ck / "adapter.safetensors")
+    monkeypatch.setattr(T, "Model", G.FakeModel)
+    monkeypatch.setattr(CAL, "require_tier_a", lambda: {"fake": True})
+    monkeypatch.setattr(CAL.benchlib, "environment", lambda tree: {})
+    args = ["--pack", "x", "--entries", str(tmp_path / "entries"), "--val", str(tmp_path / "val.rows.jsonl"),
+            "--val-guard-tasks", str(tmp_path / "guard.txt"), "--init", str(tmp_path / "init0.safetensors"),
+            "--ckpt", str(tmp_path / "ck"), "--rank", str(G.RANK), "--alpha", str(2 * G.RANK),
+            "--out", str(tmp_path / "cal.json"), "--mlx-cache-limit-gb", "0", "--sites", ",".join(G.SITES)]
+    CAL.main(args)
+    res = json.loads((tmp_path / "cal.json").read_text())
+    c = res["ckpts"][str(tmp_path / "ck")]
+    assert c["twinfree"]["tasks"] == 6 and c["all"]["tasks"] == 8
+    assert res["stops_0b"] == (c["twinfree"]["p_val"] <= 0.10)
+    with pytest.raises(SystemExit):
+        CAL.main(args[:args.index("--init") + 1] + [str(ck / "adapter.safetensors")] + args[args.index("--init") + 2:])
+
+
+def _armc_loss(fm, groups, lora, scale, ref, swapped, lam=1.0):
+    """Arm C's written loss (PLAN v3.1 4), independent: swapped groups use (n_j > p) at 1/k with lambda/k anchors on
+    the winners; other groups the normal 0b loss."""
+    tot = 0.0
+    for g in groups:
+        cs = [OB.code_c(fm.logprob(r, lora, scale), ref[R0.row_id(r)], r["code_span"]) for r in g]
+        k = len(g) - 1
+        if g[0]["task"] in swapped:
+            tot += sum(((c - cs[0]) - 0.05) ** 2 for c in cs[1:]) / k + sum(lam / k * max(0.0, -c) for c in cs[1:])
+        else:
+            tot += sum(((cs[0] - c) - 0.05) ** 2 for c in cs[1:]) / k + lam * max(0.0, -cs[0])
+    return tot
+
+
+def test_arm_c_gradient_matches_its_written_loss(tmp_path, monkeypatch):
+    groups, fm, lora, ref = _setup_fd(tmp_path)
+    P = T.lora_to_tensors(lora)  # flip B so some winners (negatives) sit below 0 and their role anchors engage
+    lora = T.tensors_to_lora({k: (-v if k.endswith("lora_b") else v) for k, v in P.items()}, G.LAYERS, G.SITES)
+    a = _A()
+    a._armc_swap = {groups[0][0]["task"], groups[2][0]["task"]}
+    cs = {R0.row_id(r): OB.code_c(fm.logprob(r, lora, 2.0), ref[R0.row_id(r)], r["code_span"]) for g in groups for r in g}
+    assert any(cs[R0.row_id(n)] < -1e-3 for g in groups if g[0]["task"] in a._armc_swap for n in g[1:])
+    acc, _, info, stop = R0.ipo_step_grads(fm, groups, lora, 2.0, ref, a, {})
+    assert stop is None
+    assert abs(info["loss"] - _armc_loss(fm, groups, lora, 2.0, ref, a._armc_swap)) < 1e-12
+    monkeypatch.setattr(sys.modules[__name__], "_total_loss",
+                        lambda fm_, gs, lo, sc, rf, lam=1.0: _armc_loss(fm_, gs, lo, sc, rf, a._armc_swap, lam))
+    assert _fd_check(groups, fm, lora, ref, acc) <= 1e-3

@@ -56,7 +56,7 @@ ROUND0B_SHA = {"init": "b6fc5e65695c2bfeff289474ef4cce81f2f54274b81c06fd7456532c
                "perm": "e1e98c394eeb3ef34b9e0d5df0509231f159ce3070ebc99d4196f911b10318f7",
                "val_guard": "e6c527be2083900395ff3dfccd3dbb23605cef21d7b2a8068aecb02f3eedf1fd"}
 ROUND0B_THRESHOLDS = {"d_min": 0.025, "d_incorrect_min": 0.0125, "p_min": -0.005, "dval_min": 0.0, "pval_min": -0.02,
-                      "undosed_max": 0.005}
+                      "undosed_max": 0.005, "p_val_max": 0.10, "ub_max": 0.005}  # PLAN_ROUND0B_v3.1 section 3.5
 EOS = 1
 
 
@@ -358,20 +358,39 @@ def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False)
     PLAN 6.4(ii), narrowed to the step-1 rows per REVIEW NS6). Returns (grads sum, tokens, info, stop)."""
     rows = [r for g in chunk for r in g]
     c = {}
-    for r in rows:  # 1. coefficient pass
-        c[row_id(r)] = OB.code_c(model.logprob(r, lora, scale), ref[row_id(r)], r["code_span"])
+    if getattr(a, "ipo_coef_pass", "single") == "batched":  # PLAN v3.1 6.1 fallback: the grad pass's own batching
+        rpp0 = max(1, a.rows_per_pass)
+        zero = lambda nll: np.zeros(nll.shape, np.float32)  # noqa: E731
+        for b0 in range(0, len(rows), rpp0):
+            sub = rows[b0:b0 + rpp0]
+            res0 = ([model.row_grads(sub[0], lora, scale, zero)] if rpp0 == 1
+                    else model.rows_grads(sub, lora, scale, [zero] * len(sub)))
+            for r, (_, gi) in zip(sub, res0):
+                c[row_id(r)] = OB.code_c(gi["logp"], ref[row_id(r)], r["code_span"])
+    else:
+        for r in rows:  # 1. coefficient pass (forward only)
+            c[row_id(r)] = OB.code_c(model.logprob(r, lora, scale), ref[row_id(r)], r["code_span"])
     if first_step:
         bad = [r["i"] for r in rows if c[row_id(r)] != 0.0]
         if bad:
             return None, 0, None, (f"infra: reference provenance: c_r != 0.0 at step 1 for rows {bad[:8]} "
                                    f"(refs do not match this pin's scale-0 forward; recompute them)")
     dldc, info = {}, {"loss": 0.0, "ipo": 0.0, "anchor": 0.0, "anchor_on": 0, "hs": [], "coupled": 0, "mix": {}}
+    swapped = getattr(a, "_armc_swap", None) or set()
     for g in chunk:  # 2. coefficients
         p, ns = g[0], g[1:]
-        gt = OB.group_terms(c[row_id(p)], [c[row_id(n)] for n in ns], tau=a.ipo_tau, lam=a.ipo_anchor_lambda)
-        dldc[row_id(p)] = gt["dL_dc_p"]
-        for n, d in zip(ns, gt["dL_dc_n"]):
-            dldc[row_id(n)] = d
+        if p["task"] in swapped:  # offline arm C: (n_j > p) pairs, 1/k each, role-following anchor lambda/k
+            k = len(ns)
+            pt = OB.pair_terms([(row_id(n), row_id(p), 1.0 / k) for n in ns],
+                               [(row_id(n), a.ipo_anchor_lambda / k) for n in ns], c, tau=a.ipo_tau)
+            dldc.update({key: pt["dL_dc"].get(key, 0.0) for key in [row_id(r) for r in g]})
+            gt = {"loss": pt["loss"], "ipo": pt["ipo"], "anchor": pt["anchor"], "anchor_on": pt["anchors_on"],
+                  "h": pt["h"]}
+        else:
+            gt = OB.group_terms(c[row_id(p)], [c[row_id(n)] for n in ns], tau=a.ipo_tau, lam=a.ipo_anchor_lambda)
+            dldc[row_id(p)] = gt["dL_dc_p"]
+            for n, d in zip(ns, gt["dL_dc_n"]):
+                dldc[row_id(n)] = d
         info["loss"] += gt["loss"]
         info["ipo"] += gt["ipo"]
         info["anchor"] += gt["anchor"]
@@ -404,9 +423,85 @@ def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False)
 
 
 def update_ratio(old, new, lr):
-    """median over tensors of median_elements |new - old| / lr (PLAN_ROUND0B_v2 2.2 / S5), plus min / max."""
-    vals = [float(np.median(np.abs(new[k].astype(np.float64) - old[k].astype(np.float64)))) / lr for k in sorted(old)]
-    return {"median": float(np.median(vals)), "min": float(np.min(vals)), "max": float(np.max(vals))}
+    """PLAN_ROUND0B_v3.1 6.1 #6b: per-tensor median_elements |new - old| / lr, plus the median / min / max over
+    tensors (offline criterion 3 compares the median at steps 1-2 between arms A and B)."""
+    per = {k: float(np.median(np.abs(new[k].astype(np.float64) - old[k].astype(np.float64)))) / lr for k in sorted(old)}
+    vals = list(per.values())
+    return {"median": float(np.median(vals)), "min": float(np.min(vals)), "max": float(np.max(vals)), "per_tensor": per}
+
+
+def read_group_file(path, groups, tasks_required=True):
+    """Offline-gate group files: '<group id>[\\t<task>...]' per line, '#' comments. Every id must be a frozen group and,
+    when a task column is present, name that group's task. Returns ({ids}, {path, sha256, n})."""
+    raw = Path(path).read_bytes()
+    by_id = {g[0]["group"]: g[0]["task"] for g in groups}
+    ids = set()
+    for line in raw.decode().splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        gid = int(parts[0])
+        if gid not in by_id:
+            raise SystemExit(f"{path}: group {gid} is not a frozen group")
+        if len(parts) > 1 and parts[1].strip() and parts[1].strip() != by_id[gid]:
+            raise SystemExit(f"{path}: group {gid} is {by_id[gid]!r}, file says {parts[1].strip()!r}")
+        if tasks_required and len(parts) < 2:
+            raise SystemExit(f"{path}: line without a task column: {line!r}")
+        ids.add(gid)
+    return ids, {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "n": len(ids)}
+
+
+def offline_reads(model, groups, heldout, lora, scale, ref, swapped):
+    """PLAN_ROUND0B_v3.1 4 end-of-run reads: train D under the arm's TRAINING labels (arm C swapped groups:
+    m_g = mean_j (c_nj - c_p)) and under true labels (full 3.1 aggregate); held-out D under TRUE labels with the exact
+    one-sided sign-flip p over the task-level held-out values."""
+    def rows_of(gs):
+        rr = [r for g in gs for r in g]
+        return _code_rows(rr, {row_id(r): model.logprob(r, lora, scale) for r in rr}, ref)
+    tr_rows, ho_rows = rows_of(groups), rows_of(heldout)
+    by = {}
+    for r in tr_rows:
+        by.setdefault(r["task"], []).append(r)
+    m_lab, pairs_lab = [], []
+    for t, rs in by.items():
+        p = [r for r in rs if r["role"] == "pos"][0]
+        hs = [(n["c"] - p["c"]) if t in swapped else (p["c"] - n["c"]) for n in rs if n["role"] == "neg"]
+        m_lab.append(sum(hs) / len(hs))
+        pairs_lab += hs
+    ho = OB.train_aggregate(ho_rows)
+    hby = {}
+    for r in ho_rows:
+        hby.setdefault(r["task"], []).append(r)
+    task_d = []
+    for t, rs in sorted(hby.items()):
+        p = [r for r in rs if r["role"] == "pos"][0]
+        ns = [r for r in rs if r["role"] == "neg"]
+        task_d.append(sum(p["c"] - n["c"] for n in ns) / len(ns))
+    ub, se = OB.upper_bound(task_d)
+    return {"train_true": OB.train_aggregate(tr_rows),
+            "train_labels": {"D": float(np.mean(m_lab)), "f_plus": float(np.mean([h > 0 for h in pairs_lab])),
+                             "swapped_groups": len(swapped)},
+            "heldout": dict(ho, task_D=task_d, p_signflip=OB.sign_flip_p(task_d), UB=ub, SE=se),
+            "train_rows": tr_rows, "heldout_rows": ho_rows}
+
+
+def step0_extra_check(model, groups, lora, scale, ref, exclude, per_class=3):
+    """v3.1 6.2 #10: with B = 0, c_r == 0.0 EXACTLY for 3 extra rows per class (positive / incorrect / compile
+    negative) outside the step-1 groups (one forward each), so D = P = N = 0.0 on them; else an infrastructure stop."""
+    skip = {row_id(r) for g in exclude for r in g}
+    picked = {"pos": [], "incorrect": [], "compile_error": []}
+    for g in groups:
+        for r in g:
+            cls = "pos" if r["role"] == "pos" else r.get("neg_class")
+            if cls in picked and len(picked[cls]) < per_class and row_id(r) not in skip:
+                picked[cls].append(r)
+    cs = {cls: [OB.code_c(model.logprob(r, lora, scale), ref[row_id(r)], r["code_span"]) for r in rs]
+          for cls, rs in picked.items()}
+    bad = {cls: [r["i"] for r, c in zip(picked[cls], v) if c != 0.0] for cls, v in cs.items()}
+    stop = None
+    if any(bad.values()):
+        stop = f"infra: reference provenance: step-0 c_r != 0.0 on extra rows {bad}"
+    return {"rows": {k: [r["i"] for r in v] for k, v in picked.items()}, "c": cs, "stop": stop}
 
 
 def _code_rows(rows, logps, ref):
@@ -431,14 +526,14 @@ def ipo_val_code(val_groups, val_logps, ref, guard):
             "all": OB.val_aggregate(vrows, None), "rows": vrows}
 
 
-def ipo_delivery(model, groups, val_groups, lora, scale, ref, guard, val_logps):
+def ipo_delivery(model, groups, val_groups, lora, scale, ref, val_ref, guard, val_logps):
     """PLAN_ROUND0B_v2 section 3: ONE forward pass over the training rows at these weights (the val rows' log-probs
     come from the full eval just run at the same weights), the written aggregates and the fail-closed state."""
     trows = [r for g in groups for r in g]
     tl = {row_id(r): model.logprob(r, lora, scale) for r in trows}
     tr_rows = _code_rows(trows, tl, ref)
     tr = OB.train_aggregate(tr_rows)
-    va = ipo_val_code(val_groups, val_logps, ref, guard)
+    va = ipo_val_code(val_groups, val_logps, val_ref, guard)
     deciding = va["twinfree"] if va["twinfree"] is not None else {}
     state = OB.delivery_state(tr, deciding)
     return {"state": state, "train": tr, "val_twinfree": va["twinfree"], "val_all": va["all"],
@@ -470,6 +565,10 @@ def main():
                     help="ipo_code: round-0b pairwise code-span IPO + eps=0 code-span anchor (tools/r0b_objective.py)")
     ap.add_argument("--ipo-tau", type=float, default=None, help="ipo_code margin target tau (default 0.05)")
     ap.add_argument("--ipo-anchor-lambda", type=float, default=None, help="ipo_code anchor weight (default 1.0)")
+    ap.add_argument("--ipo-coef-pass", choices=("single", "batched"), default="single",
+                    help="ipo_code coefficient pass: 'single' = forward-only Model.logprob per row (design a); "
+                         "'batched' = the PRE-REGISTERED FALLBACK if the GPU bitwise coupling test fails: the grad "
+                         "pass's own rows-per-pass batching (a zero-cotangent rows_grads; ~2x the coefficient cost)")
     ap.add_argument("--judged-epoch", type=int, default=None,
                     help="1-based epoch whose END is the judged checkpoint (default 1; --round0b asserts 2)")
     ap.add_argument("--round0b", action="store_true",
@@ -530,6 +629,14 @@ def main():
                     help="JSON list of {producer, binding_sha256, ...} allowed for TRAINING rows (several hosts); "
                          "default: training rows must match the val producer and binding")
     ap.add_argument("--no-entry-sha", action="store_true", help="skip the state.safetensors sha check (not for runs)")
+    ap.add_argument("--offline-groups", default=None,
+                    help="round-0b offline gate (PLAN_ROUND0B_v3.1 section 4): train only these frozen groups (lines "
+                         "'<group id>\\t<task>...'; the --data-seed order restricted to them); TRIMMED evals (step 0 and "
+                         "the last step only); end-of-run train + held-out reads in offline.json; never judged/exported")
+    ap.add_argument("--offline-heldout", default=None, help="the offline held-out-train groups file (required with "
+                                                            "--offline-groups); read under TRUE labels")
+    ap.add_argument("--offline-armc", default=None, help="arm C swap file (group ids): those groups train (n_j > p) "
+                                                         "with a role-following anchor (ipo_code only)")
     a = ap.parse_args()
     if a.round0 and a.round0b:
         raise SystemExit("--round0 and --round0b are mutually exclusive")
@@ -584,6 +691,13 @@ def main():
     flags_on = a.neg_row_hinge is not None or a.pos_anchor is not None or a.neg_code_span or a.neg_mask_spans
     if flags_on and a.objective != "gaw":
         raise SystemExit("--neg-row-hinge / --pos-anchor / --neg-code-span apply to --objective gaw only")
+    offline = a.offline_groups is not None
+    if (a.offline_heldout or a.offline_armc) and not offline:
+        raise SystemExit("--offline-heldout / --offline-armc need --offline-groups")
+    if offline and not a.offline_heldout:
+        raise SystemExit("--offline-groups needs --offline-heldout (the held-out-train read)")
+    if a.offline_armc and a.objective != "ipo_code":
+        raise SystemExit("--offline-armc (arm C) applies to --objective ipo_code only")
     if a.judged_epoch is None:
         a.judged_epoch = 1
     if not 1 <= a.judged_epoch <= a.max_epochs:
@@ -641,8 +755,23 @@ def main():
     if a.round0b and (perm_info or {}).get("perm_sha256") != ROUND0B_SHA["perm"]:
         raise SystemExit(f"--round0b refuses data order perm_sha256 {(perm_info or {}).get('perm_sha256')}: "
                          f"pre-registered {ROUND0B_SHA['perm']}")
+    heldout, off_rec = [], None
+    if offline:
+        sel, sel_rec = read_group_file(a.offline_groups, groups)
+        ho, ho_rec = read_group_file(a.offline_heldout, groups)
+        if sel & ho:
+            raise SystemExit(f"offline: {len(sel & ho)} groups are in both the train and the held-out files")
+        heldout = [g for g in groups if g[0]["group"] in ho]
+        groups = [g for g in groups if g[0]["group"] in sel]  # the pinned (permuted) order restricted to the subset
+        off_rec = {"groups": sel_rec, "heldout": ho_rec, "order_first_tasks": [g[0]["task"] for g in groups[:5]]}
+        if a.offline_armc:
+            sw, sw_rec = read_group_file(a.offline_armc, groups, tasks_required=False)
+            if not sw <= sel:
+                raise SystemExit("offline arm C swap groups must be offline train groups")
+            a._armc_swap = {g[0]["task"] for g in groups if g[0]["group"] in sw}
+            off_rec["armc"] = dict(sw_rec, tasks=sorted(a._armc_swap))
     rows = [r for g in groups for r in g]
-    train_used = sorted({str(r["entry"]) for g in groups for r in g})
+    train_used = sorted({str(r["entry"]) for g in groups + heldout for r in g})
     val_used = sorted({str(r["entry"]) for g in val_groups for r in g})
     if a.producer is None and not a.smoke_cache:
         raise SystemExit("--producer is required for a training run (round 0: dsv41-cpu)")
@@ -680,7 +809,7 @@ def main():
     meta = {"env": env, "tier": tier, "args": vars(a), "init_sha256": init_sha, "entries": receipt,
             "groups": len(groups), "rows": len(rows),
             "val_groups": len(val_groups), "val_guard": vguard, "attempt": a.attempt,
-            "mlx_cache_limit": cache_rec, "judged_epoch": a.judged_epoch,
+            "mlx_cache_limit": cache_rec, "judged_epoch": a.judged_epoch, "offline": off_rec,
             "t_load_s": time.perf_counter() - t0}
     (out / "run.json").write_text(json.dumps(meta, indent=1, default=str))
     log(out, {"event": "start", "groups": len(groups), "rows": len(rows), "val_groups": len(val_groups), "entries": receipt,
@@ -695,24 +824,34 @@ def main():
               "delivery": {"pos_min": a.delivery_pos_min, "neg_max": a.delivery_neg_max, "undosed_max": a.undosed_max}},
               "os_build": env.get("os_build"), "arch": env.get("MLX_METAL_GPU_ARCH")})
     chip = (env.get("device") or {}).get("device_name")
+    hrows = [r for g in heldout for r in g]
     if a.objective == "gaw":
-        ref = reference_cache(model, rows, lora, out, a.ref_dir, chip)
-    elif a.objective == "ipo_code":  # train AND val rows (the held-out code contrast needs val refs too)
-        ref = reference_cache(model, rows + [r for g in val_groups for r in g], lora, out, a.ref_dir, chip)
+        ref = reference_cache(model, rows + hrows, lora, out, a.ref_dir, chip)
+    elif a.objective == "ipo_code":  # train rows; the val reference = this run's step-0 val log-probs (v3.1 3.3)
+        ref = reference_cache(model, rows + hrows, lora, out, a.ref_dir, chip)
     else:
         ref = {"__reused__": 0}
     reused = ref.pop("__reused__")
     log(out, {"event": "reference_cached", "rows": len(ref), "reused_from_ref_dir": reused, "chip": chip})
-    vl0 = {} if a.objective == "ipo_code" else None
+    vl0 = {} if a.objective == "ipo_code" and not offline else None  # offline arms never read twin-free-12
+    val_ref = {}
     v0 = val_eval(model, val_groups, lora, scale, guard, keep=vl0)
-    if a.objective == "ipo_code":
-        cv = ipo_val_code(val_groups, vl0, ref, guard)
+    if vl0 is not None:
+        (out / "val_ref").mkdir(exist_ok=True)
+        for k, lp in vl0.items():  # PLAN_ROUND0B_v3.1 3.3: step-0 per-token val log-probs ARE the val reference
+            val_ref[k] = np.asarray(lp, np.float32)  # (a separate dict: train refs are never overwritten)
+            np.save(out / "val_ref" / f"{k}.npy", val_ref[k])
+        cv = ipo_val_code(val_groups, vl0, val_ref, guard)
         v0["code_val"] = {"twinfree": cv["twinfree"], "all": cv["all"]}
     log(out, {"event": "eval", "step": 0, **v0})
     pos0, pos0_guard = v0["val_pos_lbar"], v0.get("val_pos_lbar_guard")
     step, stop, judged, delivery = 0, None, None, None
     steps_per_epoch = math.ceil(len(groups) / a.groups_per_step)
-    for epoch in range(a.max_epochs):
+    if a.objective == "ipo_code" and init_b_zero:  # v3.1 6.2 #10: + 3 rows per class beyond step 1, c_r == 0.0
+        san = step0_extra_check(model, groups, lora, scale, ref, exclude=groups[:a.groups_per_step])
+        log(out, {"event": "step0_sanity", **{k: v for k, v in san.items() if k != "stop"}})
+        stop = san["stop"]
+    for epoch in range(a.max_epochs if not stop else 0):
         for s0 in range(0, len(groups), a.groups_per_step):
             chunk = groups[s0:s0 + a.groups_per_step]
             t_step = time.perf_counter()
@@ -863,6 +1002,8 @@ def main():
             last = bool(a.max_steps and step >= a.max_steps)
             mid_epoch = (s0 // a.groups_per_step + 1) == max(1, steps_per_epoch // 2)
             full_eval = (a.eval_every and step % a.eval_every == 0) or mid_epoch or end_of_epoch or last
+            if offline:  # PLAN_ROUND0B_v3.1 4: TRIMMED schedule, full evals at step 0 and the last step only
+                full_eval = last or (end_of_epoch and epoch == a.max_epochs - 1)
             if not full_eval and a.displacement_every and step % a.displacement_every == 0:
                 vp, vg = val_pos_lbar(model, val_groups, lora, scale, guard)
                 rec = {"event": "displacement_check", "step": step, "val_pos_lbar": vp, "step0": pos0}
@@ -871,17 +1012,17 @@ def main():
                 log(out, rec)
                 stop = displacement_stop(vp, vg, pos0, pos0_guard)
             if full_eval and not stop:
-                vl = {} if a.objective == "ipo_code" else None
+                vl = {} if a.objective == "ipo_code" and not offline else None
                 v = val_eval(model, val_groups, lora, scale, guard, keep=vl)
-                if a.objective == "ipo_code":
-                    cv = ipo_val_code(val_groups, vl, ref, guard)
+                if vl is not None:
+                    cv = ipo_val_code(val_groups, vl, val_ref, guard)
                     v["code_val"] = {"twinfree": cv["twinfree"], "all": cv["all"]}
                 # guards FIRST: a tripped checkpoint is never judged (N2)
                 stop = displacement_stop(v["val_pos_lbar"], v.get("val_pos_lbar_guard"), pos0, pos0_guard)
                 d = save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "cursor": s0 + len(chunk),
                                                      "end_of_epoch": end_of_epoch, "init_sha256": init_sha,
                                                      "attempt": a.attempt, "guard_tripped": stop}, a, base_identity)
-                is_judged = bool(end_of_epoch and epoch == a.judged_epoch - 1 and not stop)
+                is_judged = bool(end_of_epoch and epoch == a.judged_epoch - 1 and not stop and not offline)
                 if is_judged:
                     judged = d  # JUDGED = end of the pre-registered epoch (round 0: 1; round 0b: 2), fixed in advance
                 log(out, {"event": "eval", "step": step, "epoch": epoch, **v, "ckpt": str(d), "judged": is_judged,
@@ -893,8 +1034,14 @@ def main():
                                              neg_code_span=a.neg_code_span, neg_mask_spans=a.neg_mask_spans)
                     (out / "delivery.json").write_text(json.dumps(delivery, indent=1))
                     log(out, {"event": "delivery", "step": step, **{k: x for k, x in delivery.items() if k != "rows"}})
-                if end_of_epoch and not stop and a.objective == "ipo_code":  # every epoch end measured; judged only at
-                    dlv = ipo_delivery(model, groups, val_groups, lora, scale, ref, guard, vl)  # the judged epoch
+                if offline and not stop:  # end-of-run train + held-out reads (offline gate)
+                    rd = offline_reads(model, groups, heldout, lora, scale, ref, getattr(a, "_armc_swap", None) or set())
+                    rd.update(step=step, objective=a.objective)
+                    (out / "offline.json").write_text(json.dumps(rd, indent=1))
+                    log(out, {"event": "offline_read", "step": step, **{k: v for k, v in rd.items()
+                                                                        if k not in ("train_rows", "heldout_rows")}})
+                if end_of_epoch and not stop and a.objective == "ipo_code" and not offline:  # every epoch end measured; judged only at
+                    dlv = ipo_delivery(model, groups, val_groups, lora, scale, ref, val_ref, guard, vl)
                     dlv.update(step=step, epoch=epoch, judged=is_judged)
                     (out / f"delivery-step{step:06d}.json").write_text(json.dumps(dlv, indent=1))
                     if is_judged:
