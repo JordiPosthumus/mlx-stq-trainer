@@ -140,6 +140,8 @@ def main():
                 f"({total / 1e9:.2f} GB) after the copies were verified (Vejas manifest + Studio mini_copies, plus "
                 f"M5 Max manifest; sha == production sha): {', '.join(n[:12] for n, _ in cand)}\n")
     names = " ".join(n for n, _ in cand)
+    # record the moves FIRST so the producer never recomputes a moved entry (it only sees its local out dir)
+    sh(MINI, f"cd {MINI_OUT} && printf '%s\\n' {names} >> .moved_elsewhere && sort -u -o .moved_elsewhere .moved_elsewhere")
     out = sh(MINI, f"cd {MINI_OUT} && n=0; for d in {names}; do case \"$d\" in "
                    f"[0-9a-f]*) ;; *) echo BAD; exit 9;; esac; [ ${{#d}} -eq 64 ] || exit 9; "
                    f"rm \"$d/entry.json\" \"$d/state.safetensors\" && rmdir \"$d\" && n=$((n+1)); done; echo deleted $n; "
