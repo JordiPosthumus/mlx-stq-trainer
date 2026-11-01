@@ -584,7 +584,7 @@ def _code_rows(rows, logps, ref):
     out = []
     for r in rows:
         lp = logps[row_id(r)]
-        out.append({"task": r["task"], "role": r["role"], "neg_class": r.get("neg_class"),
+        out.append({"task": r["task"], "group": r.get("group", r["task"]), "role": r["role"], "neg_class": r.get("neg_class"),
                     "format_clean": r.get("format_clean"), "i": r["i"],
                     "c": OB.code_c(lp, ref[row_id(r)], c_spans(r)),
                     "c_full": float(np.mean(np.asarray(lp, np.float64) - ref[row_id(r)].astype(np.float64))),

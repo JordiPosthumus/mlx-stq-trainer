@@ -143,6 +143,23 @@ def _mean(v):
     return float(np.mean(v)) if len(v) else float("nan")
 
 
+def pair_breakdown(groups, key, clean_only=False):
+    """Reported only (DATA_ROUND1 v2 4.8): the pair-mean contrast (c_p - c_n) by the NEGATIVE's `key` (pair_kind /
+    neg_class), over every (positive, negative) pair of each group; pair-weighted, not task-equal."""
+    out = {}
+    for rs in groups:
+        ps = [r for r in rs if r["role"] == "pos"]
+        ns = [r for r in rs if r["role"] == "neg" and (not clean_only or bool(r.get("format_clean")))]
+        for p in ps:
+            for n in ns:
+                k = str(n.get(key))
+                d = out.setdefault(k, {"h": [], "tasks": set()})
+                d["h"].append(p["c"] - n["c"])
+                d["tasks"].add(p["task"])
+    return {k: {"D_pairs": _mean(v["h"]), "pairs": len(v["h"]), "tasks": len(v["tasks"]),
+                "f_plus": float(np.mean([h > 0 for h in v["h"]]))} for k, v in sorted(out.items())}
+
+
 def train_aggregate(rows):
     """rows: dicts {task, role, neg_class, c, code_len, len} for the training rows (one group per task, one positive).
     Written formulas (NS4; the targets of test 8a):
@@ -151,21 +168,22 @@ def train_aggregate(rows):
       P  = mean_g c_p ;  N = mean_g mean_j c_nj ;  f+ = unweighted share of all pairs with c_p - c_n > 0
       f+ strata: by code-span length (|C_p| >= |C_n| vs <) and by full supervised length (L_p >= L_n vs <)."""
     groups = {}
-    for r in rows:
-        groups.setdefault(r["task"], []).append(r)
+    for r in rows:  # round 1 (--fu3): a task may hold 2 groups; per-group terms are averaged within the task
+        groups.setdefault((r["task"], r.get("group", r["task"])), []).append(r)
+    gD, gP, gN, ginc, gcom = {}, {}, {}, {}, {}
     D, P, N, pairs, inc, com = [], [], [], [], [], []
     strata = {"code_len_p_ge_n": [], "code_len_p_lt_n": [], "len_p_ge_n": [], "len_p_lt_n": []}
     one, multi = {"D": [], "P": [], "N": []}, {"D": [], "P": [], "N": []}
-    for t, rs in groups.items():
+    for (t, _gk), rs in groups.items():
         ps = [r for r in rs if r["role"] == "pos"]
         ns = [r for r in rs if r["role"] == "neg"]
         if len(ps) != 1 or not ns:
             raise ValueError(f"train group {t}: {len(ps)} positives, {len(ns)} negatives")
         p = ps[0]
         hs = [p["c"] - n["c"] for n in ns]
-        D.append(sum(hs) / len(ns))
-        P.append(p["c"])
-        N.append(sum(n["c"] for n in ns) / len(ns))
+        gD.setdefault(t, []).append(sum(hs) / len(ns))
+        gP.setdefault(t, []).append(p["c"])
+        gN.setdefault(t, []).append(sum(n["c"] for n in ns) / len(ns))
         pairs += hs
         for n, h in zip(ns, hs):
             strata["code_len_p_ge_n" if p["code_len"] >= n["code_len"] else "code_len_p_lt_n"].append(h > 0)
@@ -173,14 +191,19 @@ def train_aggregate(rows):
         hi = [h for n, h in zip(ns, hs) if n.get("neg_class") == "incorrect"]
         hc = [h for n, h in zip(ns, hs) if n.get("neg_class") == "compile_error"]
         if hi:
-            inc.append(sum(hi) / len(hi))
+            ginc.setdefault(t, []).append(sum(hi) / len(hi))
         if hc:
-            com.append(sum(hc) / len(hc))
+            gcom.setdefault(t, []).append(sum(hc) / len(hc))
         bucket = one if len(ns) == 1 else multi
-        bucket["D"].append(D[-1])
-        bucket["P"].append(P[-1])
-        bucket["N"].append(N[-1])
-    return {"D": _mean(D), "D_incorrect": _mean(inc), "D_compile": _mean(com), "P": _mean(P), "N": _mean(N),
+        bucket["D"].append(gD[t][-1])
+        bucket["P"].append(gP[t][-1])
+        bucket["N"].append(gN[t][-1])
+    tmean = lambda v: v[0] if len(v) == 1 else sum(v) / len(v)  # noqa: E731  (one group: the value itself)
+    D, P, N = [tmean(v) for v in gD.values()], [tmean(v) for v in gP.values()], [tmean(v) for v in gN.values()]
+    inc, com = [tmean(v) for v in ginc.values()], [tmean(v) for v in gcom.values()]
+    return {"by_pair_kind": pair_breakdown(groups.values(), "pair_kind"),
+            "by_neg_class": pair_breakdown(groups.values(), "neg_class"),
+            "D": _mean(D), "D_incorrect": _mean(inc), "D_compile": _mean(com), "P": _mean(P), "N": _mean(N),
             "f_plus": float(np.mean([h > 0 for h in pairs])) if pairs else float("nan"),
             "groups": len(D), "pairs": len(pairs), "tasks_incorrect": len(inc), "tasks_compile": len(com),
             "f_plus_strata": {k: {"f_plus": float(np.mean(v)) if v else None, "pairs": len(v)}
@@ -312,7 +335,9 @@ def val_aggregate(rows, tasks=None, *, boot=10000, seed=1031, ci=0.90):
            "tasks": len(per_d), "tasks_incorrect": len(per_inc), "pairs": len(pairs),
            "p_val": sign_flip_p(per_d) if per_d else float("nan"), "UB": ub, "SE": se, "task_D_val": per_d,
            "f_plus_val": float(np.mean([h > 0 for h in pairs])) if pairs else float("nan"),
-           "D_val_strata": {k: {"D": _mean(v), "pairs": len(v)} for k, v in strata.items()}, "ci": None}
+           "D_val_strata": {k: {"D": _mean(v), "pairs": len(v)} for k, v in strata.items()}, "ci": None,
+           "by_pair_kind": pair_breakdown(by.values(), "pair_kind", clean_only=True),
+           "by_neg_class": pair_breakdown(by.values(), "neg_class", clean_only=True)}
     if len(per_d) >= 2:
         g = np.random.default_rng(seed)
         arr = np.asarray(per_d, np.float64)

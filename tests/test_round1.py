@@ -180,3 +180,30 @@ def test_loader_refuses_spans_outside_code_span(tmp_path):
             return "e"
     g = R0.load_groups(p, _Any(), 4096, val=True)
     assert g[0][0]["code_spans_nocomment"] == [(5, 9), (12, 20)] and g[0][0]["c_spans"] == (5, 20)
+
+
+# ------------------------------------------------------------------------------------------------ delivery reporting
+def _r(task, group, role, c, kind=None, cls=None, clean=True):
+    return {"task": task, "group": group, "role": role, "c": c, "pair_kind": kind, "neg_class": cls,
+            "format_clean": clean, "code_len": 10, "len": 20}
+
+
+def test_train_aggregate_two_groups_per_task_are_task_equal():
+    rows = [_r("A", 0, "pos", 0.2), _r("A", 0, "neg", 0.0, "di06:H:L2", "incorrect"),
+            _r("A", 1, "pos", 0.1), _r("A", 1, "neg", 0.05, "sushi:O:h0", "compile_error"),
+            _r("B", 2, "pos", 0.0), _r("B", 2, "neg", 0.3, "sushi:O:h0", "incorrect")]
+    tr = OB.train_aggregate(rows)
+    assert abs(tr["D"] - (((0.2 + 0.05) / 2) + (-0.3)) / 2) < 1e-15  # task A = mean of its 2 groups
+    assert tr["groups"] == 2 and tr["pairs"] == 3
+    bk = tr["by_pair_kind"]
+    assert bk["sushi:O:h0"]["pairs"] == 2 and abs(bk["sushi:O:h0"]["D_pairs"] - (0.05 - 0.3) / 2) < 1e-15
+    assert tr["by_neg_class"]["incorrect"]["tasks"] == 2
+    one = OB.train_aggregate([_r("A", 0, "pos", 0.2), _r("A", 0, "neg", 0.0)])
+    assert one["D"] == 0.2  # one group per task: the round-0b value exactly
+
+
+def test_val_breakdown_counts_clean_pairs_only():
+    rows = [_r("A", "A", "pos", 0.1), _r("A", "A", "neg", 0.0, "di06t:T:think", "incorrect"),
+            _r("A", "A", "neg", -0.2, "di06t:T:think", "incorrect", clean=False)]
+    va = OB.val_aggregate(rows, None, boot=10)
+    assert va["by_pair_kind"]["di06t:T:think"]["pairs"] == 1
