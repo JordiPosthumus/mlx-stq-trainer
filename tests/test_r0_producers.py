@@ -48,11 +48,13 @@ def _run(tmp, mp, extra=()):
     mp.setattr(R0, "require_tier_a", lambda: {"fake": True})
     mp.setattr(R0.benchlib, "environment", lambda tree: {})
     out = tmp / "run"
+    (tmp / "guard.txt").write_text("v0\n")  # --val-guard-tasks (S1), required under --round0
     mp.setattr(R0.sys, "argv", ["r0_train.py", "--pack", "x", "--entries", str(tmp / "entries"), "--data",
                                 str(tmp / "round0.rows.jsonl"), "--val", str(tmp / "round0-val.rows.jsonl"),
                                 "--summary", str(tmp / "summary.json"), "--base-identity", str(tmp / "bi.json"),
                                 "--out", str(out), "--sites", ",".join(G.SITES), "--rank", str(G.RANK),
                                 "--max-epochs", "1", "--producer", "dsv41-cpu", "--round0", "--delivery-span", "code",
+                                "--val-guard-tasks", str(tmp / "guard.txt"),
                                 *(["--val-binding", A] if "--val-binding" not in extra else []), *extra])
     R0.main()
     return out
