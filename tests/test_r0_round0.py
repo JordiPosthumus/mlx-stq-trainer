@@ -85,6 +85,8 @@ def test_round0_preset_valid_run(tmp_path, monkeypatch):
     assert start["flags"]["groups_per_step"] == 4 and start["flags"]["neg_mask_spans"] and start["flags"]["round0"]
     assert (tmp_path / "r" / "JUDGED").exists() and (tmp_path / "r" / "delivery.json").exists()
     assert json.loads((tmp_path / "r" / "delivery.json").read_text())["decided_on"] == "trained"
+    args = json.loads((tmp_path / "r" / "run.json").read_text())["args"]
+    assert args["displacement_every"] == 8  # PLAN_ROUND0 section 3 AMENDMENT: filled by --round0 when not given
 
 
 MUTATIONS = {
@@ -94,6 +96,7 @@ MUTATIONS = {
     "anchor_0.02": ("add", ["--pos-anchor", "0.02"]), "anchor_w_2": ("add", ["--pos-anchor-weight", "2.0"]),
     "pos_min": ("add", ["--delivery-pos-min", "0.03"]), "neg_max": ("add", ["--delivery-neg-max", "-0.01"]),
     "undosed": ("add", ["--undosed-max", "0.01"]), "displacement_2": ("add", ["--displacement-every", "2"]),
+    "displacement_4": ("add", ["--displacement-every", "4"]),  # the old value is refused after the amendment
     "wrong_val_binding": ("val", "f" * 64),
 }
 
