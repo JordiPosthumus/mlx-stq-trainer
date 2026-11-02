@@ -60,6 +60,9 @@ CAPACITY_PREREG = {"objective": "ipo_code", "ipo_tau": 0.05, "ipo_anchor_lambda"
                    "max_epochs": 2, "judged_epoch": 2, "rows_per_pass": 2, "displacement_every": 8,
                    "mlx_cache_limit_gb": 8, "data_seed": 1031, "seed": 1031, "rank": 16, "alpha": 32.0}
 CAPACITY_SITES = "xexp"
+# PLAN_C1_DOSE GP1: the only allowed override of CAPACITY_PREREG is lr, and only to this logged calibrated value
+# (None until the calibration is logged); --calibrate-dose runs may use any lr (that is the calibration)
+CAPACITY_LR_CAL = None
 # select (S-off) and init are drawn/frozen later: None = not yet pre-registered -> --capacity refuses to run
 CAPACITY_SHA = {"perm": "e1e98c394eeb3ef34b9e0d5df0509231f159ce3070ebc99d4196f911b10318f7",
                 "val_guard": "e6c527be2083900395ff3dfccd3dbb23605cef21d7b2a8068aecb02f3eedf1fd",
@@ -386,6 +389,12 @@ def capacity_preset(a):
         have = getattr(a, k)
         if have is None:
             setattr(a, k, want)
+        elif k == "lr" and have != want:
+            if getattr(a, "calibrate_dose", None):
+                continue  # a calibration step at a candidate lr
+            if CAPACITY_LR_CAL is None or have != CAPACITY_LR_CAL:
+                raise SystemExit(f"--capacity refuses lr={have!r}: only the logged calibrated lr "
+                                 f"({CAPACITY_LR_CAL!r}) may override {want!r}")
         elif have != want:
             raise SystemExit(f"--capacity refuses {k}={have!r}: pre-registered value is {want!r}")
     if OB.DELIVERY_THRESHOLDS != ROUND0B_THRESHOLDS:
@@ -492,6 +501,7 @@ def ipo_step_grads(model, chunk, lora, scale, ref, a, bind_of, first_step=False)
     pc = [c[row_id(g[0])] for g in chunk]
     nc = [c[row_id(n)] for g in chunk for n in g[1:]]
     info["c_pos_mean"], info["c_neg_mean"] = float(np.mean(pc)), float(np.mean(nc))
+    info["c"] = dict(c)  # the coefficient pass's c_r per row (GC1: calibrate-mode c_r must equal these bitwise)
     return acc, toks, info, None
 
 
@@ -527,6 +537,49 @@ def xexp_dose(old, new, counts):
             v["dB"] = float(np.sqrt(v["dB"]))
             v["code_tokens"] = int(((counts or {}).get(L) or {}).get(e, 0))
     return out
+
+
+def rcal_rows(rc_rows, train_groups, heldout_groups, val_groups, gps, need=8):
+    """PLAN_C1_DOSE GC1: R_cal = the given rows that are TRAIN rows of the offline groups. Any row of a held-out group or
+    of val is refused (SystemExit); rows outside the offline train groups do not qualify. Fewer than `need` qualifying
+    -> the first `need` rows of the steps 1-2 batches. Returns (rows, record)."""
+    tr = {row_id(r) for g in train_groups for r in g}
+    ho = {row_id(r) for g in heldout_groups for r in g}
+    va = {row_id(r) for g in val_groups for r in g}
+    refused = [row_id(r) for r in rc_rows if row_id(r) in ho or row_id(r) in va]  # never enter R_cal
+    q = [r for r in rc_rows if row_id(r) in tr and row_id(r) not in ho and row_id(r) not in va]
+    src = "given rows inside the offline train groups"
+    if len(q) < need:
+        nq = len(q)
+        q = [r for g in train_groups[:2 * gps] for r in g][:need]
+        src = f"fallback: first {need} rows of the steps 1-2 batches ({nq} given rows qualified < {need})"
+    ids = {row_id(r) for r in q}
+    if ids & ho or ids & va or not ids <= tr:  # the final set, asserted
+        raise SystemExit("R_cal assertion failed: a held-out / val / non-train row in the final set")
+    return q, {"rows": [row_id(r) for r in q], "n": len(q), "source": src, "refused_heldout_or_val": refused}
+
+
+def dose_m(model, rows, lora, scale, ref):
+    """M = mean over R_cal of |c_r| (code-span mean log-ratio vs the scale-0 reference)."""
+    cs = [OB.code_c(model.logprob(r, lora, scale), ref[row_id(r)], r["code_span"]) for r in rows]
+    return float(np.mean(np.abs(cs))), cs
+
+
+def stab_stats(old, new):
+    """PLAN_C1_DOSE S2/S3 inputs: max|B| per B tensor after the step, and per-site ||dB||_F (xexp: per projection)."""
+    bmax, fro, bfro, numel = {}, {}, {}, {}
+    for k in sorted(new):
+        if not k.endswith("lora_b"):
+            continue
+        bmax[k] = float(np.abs(new[k]).max())
+        bfro[k] = float(np.sqrt(np.sum(new[k].astype(np.float64) ** 2)))  # = ||B_t - B_0||_F (B_0 = 0, enforced)
+        numel[k] = int(new[k].size)
+        p_ = k.split(".")
+        site = p_[5] if len(p_) == 7 and p_[3] == "experts" else p_[-2]
+        d = new[k].astype(np.float64) - old[k].astype(np.float64)
+        fro[site] = fro.get(site, 0.0) + float(np.sum(d * d))
+    return {"b_maxabs": bmax, "b_maxabs_max": max(bmax.values()) if bmax else None, "b_fro": bfro, "b_numel": numel,
+            "dB_fro_by_site": {s_: float(np.sqrt(v)) for s_, v in sorted(fro.items())}}
 
 
 def b_step_mean(old, new, grads, lr):
@@ -684,7 +737,7 @@ def main():
     ap.add_argument("--init", help="content-addressed LoRA init (safetensors); created if missing (--seed)")
     ap.add_argument("--base-identity", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--objective", choices=("gaw", "sft", "ipo_code"), default="gaw",
+    ap.add_argument("--objective", choices=("gaw", "sft", "ipo_code"), default=None,
                     help="ipo_code: round-0b pairwise code-span IPO + eps=0 code-span anchor (tools/r0b_objective.py)")
     ap.add_argument("--ipo-tau", type=float, default=None, help="ipo_code margin target tau (default 0.05)")
     ap.add_argument("--ipo-anchor-lambda", type=float, default=None, help="ipo_code anchor weight (default 1.0)")
@@ -713,6 +766,10 @@ def main():
                     help="xexp: JSON {layer: [expert ids]} (tools/select_experts.py); its sha256 goes in run.json")
     ap.add_argument("--rank", type=int, default=None, help="LoRA rank (default 64)")
     ap.add_argument("--alpha", type=float, default=None, help="LoRA alpha (default 128)")
+    ap.add_argument("--calibrate-dose", "--capacity-calibrate", dest="calibrate_dose", default=None,
+                    help="PLAN_C1_DOSE GC1: R_cal rows file; after ONE step from the init write calibrate.json with "
+                         "M = mean over R_cal of |c_r|; take step 2 (the 3'(i) 2-step reference) and exit; no "
+                         "checkpoint (with --capacity or --round0b offline)")
     ap.add_argument("--capacity", action="store_true",
                     help="fail-closed c1 screen preset (PLAN_C1 sections 2-3, 6 #6): ipo_code at xexp sites only, r16/a32, "
                          "the 0b offline schedule; asserts the S-off selection, init, perm, guard and offline files' shas")
@@ -720,7 +777,7 @@ def main():
     ap.add_argument("--data-seed", type=int, default=None,
                     help="permute the TASK GROUPS once before epoch 1 (np.random.default_rng(N).permutation); row "
                          "order inside a group is kept; absent = file order (byte-identical)")
-    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--lr", type=float, default=None, help="default 1e-4")
     ap.add_argument("--groups-per-step", "--pairs-per-step", dest="groups_per_step", type=int, default=None,
                     help="default 8; --round0 requires it explicitly (pre-registered; REVIEW F2 suggests 4)")
     ap.add_argument("--round0", action="store_true",
@@ -735,13 +792,13 @@ def main():
     ap.add_argument("--delivery-groups", type=int, default=0, help="0 = every training group")
     ap.add_argument("--delivery-span", choices=("code", "trained"), default=None,
                     help="which span decides delivery (both are reported); pre-registered under --round0")
-    ap.add_argument("--max-epochs", type=int, default=1)
+    ap.add_argument("--max-epochs", type=int, default=None, help="default 1")
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--eval-every", type=int, default=0,
                     help="0 (default, round-0 14:45): eval at step 0, mid-epoch and end of each epoch only")
     ap.add_argument("--row-cap", type=int, default=6144)
     ap.add_argument("--smoke-cache", type=int, default=0)
-    ap.add_argument("--rows-per-pass", type=int, default=1,
+    ap.add_argument("--rows-per-pass", type=int, default=None,
                     help="layer-major sub-batch size inside a step (shares expert reads; per-row grads, same fold)")
     ap.add_argument("--attempt", default=os.environ.get("KFORGE_ATTEMPT", "0"))
     ap.add_argument("--ref-dir", default=None, help="precomputed scale-0 references (tools/r0_reference.py)")
@@ -798,6 +855,8 @@ def main():
         if T.file_sha256(a.val_guard_tasks) != ROUND0B_SHA["val_guard"]:
             raise SystemExit(f"--round0b refuses --val-guard-tasks {a.val_guard_tasks}: sha256 must be "
                              f"{ROUND0B_SHA['val_guard']} (it is also the D_val task file)")
+    if a.round0 and a.objective is None:
+        a.objective = "gaw"
     if a.round0:
         missing = [n for n, v in (("--summary", a.summary), ("--val-binding", a.val_binding),
                                   ("--delivery-span", a.delivery_span),
@@ -811,6 +870,13 @@ def main():
                 setattr(a, k, want)
             elif have != want:
                 raise SystemExit(f"--round0 refuses {k}={have!r}: pre-registered value is {want!r}")
+    for k, v in (("objective", "gaw"), ("lr", 1e-4), ("max_epochs", 1), ("rows_per_pass", 1)):
+        if getattr(a, k) is None:
+            setattr(a, k, v)  # the historical argparse defaults, applied AFTER the presets (GP1)
+    if a.calibrate_dose and not (a.capacity or a.round0b) :
+        raise SystemExit("--calibrate-dose applies with --capacity (A'') or --round0b (the arm-A reference) only")
+    if a.calibrate_dose and not a.offline_groups:
+        raise SystemExit("--calibrate-dose needs the offline groups (R_cal must lie inside them)")
     if a.rank is None:
         a.rank = 64
     if a.alpha is None:
@@ -917,6 +983,9 @@ def main():
         heldout = [g for g in groups if g[0]["group"] in ho]
         groups = [g for g in groups if g[0]["group"] in sel]  # the pinned (permuted) order restricted to the subset
         off_rec = {"groups": sel_rec, "heldout": ho_rec, "order_first_tasks": [g[0]["task"] for g in groups[:5]]}
+        if a.calibrate_dose:
+            rc_rows = [r for g in load_groups(a.calibrate_dose, idx, a.row_cap) for r in g]
+            a._rcal, off_rec["calibrate"] = rcal_rows(rc_rows, groups, heldout, val_groups, a.groups_per_step)
         if a.offline_armc:
             sw, sw_rec = read_group_file(a.offline_armc, groups, tasks_required=False)
             if not sw <= sel:
@@ -1029,6 +1098,7 @@ def main():
                     break
                 upd = update_ratio(params, new_params, a.lr)
                 bstep = b_step_mean(params, new_params, acc, a.lr) if step < 2 else None
+                stab = stab_stats(params, new_params)
                 xdose = xexp_dose(params, new_params, info.get("xexp_counts")) if xsel is not None else None
                 lora = T.tensors_to_lora(new_params, model.layers, sites)
                 step += 1
@@ -1039,13 +1109,23 @@ def main():
                        "route_flips_recompute": 0, "h_mean": info["h_mean"], "pairs": info["pairs"],
                        "c_pos_mean": info["c_pos_mean"], "c_neg_mean": info["c_neg_mean"],
                        "anchor_rows_active": info["anchor_on"], "coupled_rows": info["coupled"],
-                       "update_over_lr": upd, "b_step_mean_over_lr": bstep, "producer_mix": info["mix"], "xexp_dose": xdose,
+                       "update_over_lr": upd, "b_step_mean_over_lr": bstep, **stab, "producer_mix": info["mix"], "xexp_dose": xdose,
                        "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
                        "t_expert_read_s": block.STATS["t_read"] - st0["t_read"],
                        "t_expert_decode_s": block.STATS["t_decode"] - st0["t_decode"],
                        "expert_gb_read": (block.STATS["bytes_read"] - st0["bytes_read"]) / 1e9,
                        "prof_s": {k: round(v - pr0.get(k, 0.0), 2) for k, v in block.PROF.items()}}
                 log(out, rec)
+                if a.calibrate_dose and step == 2:  # 3'(i) reference: the 2-step update ratio is logged; no ckpt
+                    log(out, {"event": "calibrate_done", "steps": 2})
+                    return
+                if a.calibrate_dose and step == 1:  # GC1: M on R_cal after ONE step from the init
+                    m, cs = dose_m(model, a._rcal, lora, scale, ref)
+                    cal = {"M": m, "c": cs, "lr": a.lr, "step": step, "preset": "capacity" if a.capacity else "round0b",
+                           "rcal": [row_id(r) for r in a._rcal], "grad_norm": st["grad_norm"],
+                           "b_step_mean_over_lr": bstep, "dB_fro_by_site": stab["dB_fro_by_site"]}
+                    (out / "calibrate.json").write_text(json.dumps(cal, indent=1))
+                    log(out, {"event": "calibrate", **{k: v for k, v in cal.items() if k != "c"}})
             else:
                 acc, toks = None, 0
                 terms = {"pos": 0.0, "neg": 0.0, "anchor": 0.0}

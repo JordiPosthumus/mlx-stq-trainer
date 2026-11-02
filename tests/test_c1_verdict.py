@@ -132,3 +132,60 @@ def test_g9_sig8():
     spec2.loader.exec_module(G9)
     assert G9.sig8(0.011824465766393972, 0.011824466)
     assert not G9.sig8(0.0118245, 0.011824466)
+
+
+# ------------------------------------------------------------------ PLAN_C1_DOSE v2 table
+def dose(**over):
+    x = base(cal_stop=False, stab_a2=True, stab_c2=True, s4_ratio=1.0)
+    x.update(over)
+    return V.evaluate_dose(x)["row"]
+
+
+def test_dose_default_row7():
+    assert dose() == 7
+
+
+def test_dose_row0_first():
+    assert dose(cal_stop=True, health_a1=False) == 0
+    assert dose(cal_stop=None) == "UNDECIDABLE"
+
+
+def test_dose_order_health_update_stability_s4():
+    assert dose(health_a1=False, stab_a2=False) == 1
+    assert dose(bstep1_a1=2.0, stab_a2=False) == 2
+    assert dose(stab_c2=False, s4_ratio=5.0) == "2b"
+    assert dose(s4_ratio=0.49, D_a1=-1.0) == "2c" and dose(s4_ratio=2.01) == "2c"
+    assert dose(s4_ratio=0.5) == 7 and dose(s4_ratio=2.0) == 7
+    assert dose(stab_a2=None) == "UNDECIDABLE" and dose(s4_ratio=None) == "UNDECIDABLE"
+
+
+def test_dose_ws_then_ud_contradiction():
+    assert dose(D_a1=-0.006) == 3
+    assert dose(D_a1=0.001, P_a1=0.001, N_a1=0.0) == "UNDECIDABLE"  # UD with S4 in range (B4)
+    assert dose(Down_c1=0.01) == "UNDECIDABLE"
+
+
+def test_dose_v4b_2prime_1prime():
+    assert dose(p_ho_c1=0.05) == 5
+    assert dose(p_ho_a1=0.05, Dho_a1=0.01) == 6
+    assert dose(D_a1=0.02, p_paired_train=0.01) == 8 and dose(D_a1=0.02, p_paired_train=0.5) == 9
+
+
+def _slog(lr=1e-3, n=14, grads=None, clip=None, bf=None, bm=None):
+    out = []
+    for t in range(1, n + 1):
+        out.append({"event": "step", "step": t, "loss": 0.01, "grad_norm": (grads or {}).get(t, 1.0),
+                    "clip_fired": t in (clip or ()), "b_numel": {"k": 100},
+                    "b_fro": {"k": (bf or {}).get(t, 2.0 * t * lr * 10)}, "b_maxabs": {"k": (bm or {}).get(t, t * lr)}})
+    return out
+
+
+def test_stability_rules():
+    assert V.stability(_slog(), 1e-3)[0] is True
+    assert V.stability(_slog(grads={5: 21.0}), 1e-3)[0] is False
+    assert V.stability(_slog(grads={1: float("nan")}), 1e-3)[0] is False
+    assert V.stability(_slog(grads={1: float("inf"), 2: float("nan")}, n=3), 1e-3)[0] is False
+    assert V.stability(_slog(clip=set(range(1, 9))), 1e-3)[0] is False and V.stability(_slog(clip=set(range(1, 8))), 1e-3)[0]
+    assert V.stability(_slog(bf={3: 3 * 3 * 1e-3 * 10 * 1.01}), 1e-3)[0] is False
+    assert V.stability(_slog(bm={4: 3 * 4 * 1e-3 * 1.01}), 1e-3)[0] is False
+    assert V.stability([], 1e-3)[0] is None

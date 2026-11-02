@@ -147,6 +147,92 @@ def evaluate(x):
     return {"criteria": cr, "row": row}
 
 
+def stability(log, lr):
+    """PLAN_C1_DOSE v2 4 (+B3) S1-S3 on one run's step records -> (TRUE ok / FALSE violated / None missing, detail).
+    S1 every loss / grad finite; S2 grad_t <= 20 x median of the FINITE grad norms of steps 1-3 (< 2 finite -> S1
+    fails), > 50% of steps clipped -> fail; S3 per B tensor and step t: ||B_t - B_0||_F <= 3 t lr sqrt(numel) and
+    max|B_t| <= 3 t lr."""
+    steps = [e for e in (log or []) if e.get("event") == "step"]
+    if not steps or not fin(lr):
+        return None, "no steps / lr"
+    for e in steps:
+        if not fin(e.get("loss"), e.get("grad_norm")):
+            return False, f"S1: step {e.get('step')} non-finite loss/grad"
+    g13 = [e["grad_norm"] for e in steps if e.get("step") in (1, 2, 3) and fin(e.get("grad_norm"))]
+    if len(g13) < 2:
+        return False, "S1: < 2 finite grad norms in steps 1-3"
+    ref = sorted(g13)[len(g13) // 2] if len(g13) % 2 else sum(sorted(g13)[len(g13) // 2 - 1:len(g13) // 2 + 1]) / 2
+    for e in steps:
+        if e["grad_norm"] > 20.0 * ref:
+            return False, f"S2: step {e['step']} grad {e['grad_norm']:.3g} > 20 x {ref:.3g}"
+    clipped = sum(bool(e.get("clip_fired")) for e in steps)
+    if clipped * 2 > len(steps):
+        return False, f"S2: {clipped}/{len(steps)} steps clipped (> 50%)"
+    numel = {}
+    for e in steps:
+        numel.update(e.get("b_numel") or {})
+    for e in steps:
+        t = e["step"]
+        bf, bm = e.get("b_fro"), e.get("b_maxabs")
+        if bf is None or bm is None:
+            return None, f"S3: step {t} lacks b_fro / b_maxabs"
+        for k, v in bf.items():
+            if k not in numel or not v <= 3.0 * t * lr * math.sqrt(numel[k]):
+                return False, f"S3: step {t} {k} ||B||_F {v:.3g} > 3 t lr sqrt(n)"
+        for k, v in bm.items():
+            if not v <= 3.0 * t * lr:
+                return False, f"S3: step {t} {k} max|B| {v:.3g} > 3 t lr"
+    return True, f"ok (S2 ref {ref:.3g}, clipped {clipped}/{len(steps)})"
+
+
+S4_RANGE = (0.5, 2.0)
+
+
+def evaluate_dose(x):
+    """PLAN_C1_DOSE v2 table: #0 calibration STOP -> 4' -> 3' -> #2b stability -> #2c S4 dose gate -> WS -> UD (with S4 in
+    range a UD fire is a contradiction -> UNDECIDABLE, B4) -> V4b' -> 2' -> 1'."""
+    base = evaluate(x)
+    cr = dict(base["criteria"])
+    cr["cal_stop"] = x.get("cal_stop")
+    sa, sc = x.get("stab_a2"), x.get("stab_c2")
+    cr["2b"] = None if sa is None or sc is None else bool(sa and sc)
+    s4 = x.get("s4_ratio")
+    cr["S4"] = (S4_RANGE[0] <= s4 <= S4_RANGE[1]) if fin(s4) else None
+    if cr["cal_stop"] is None:
+        row = "UNDECIDABLE"
+    elif cr["cal_stop"]:
+        row = 0
+    elif cr["4"] is not True:
+        row = 1
+    elif cr["3"] is not True:
+        row = 2
+    elif cr["2b"] is None or cr["S4"] is None:
+        row = "UNDECIDABLE"
+    elif not cr["2b"]:
+        row = "2b"
+    elif not cr["S4"]:
+        row = "2c"
+    elif cr["WS"] is None:
+        row = "UNDECIDABLE"
+    elif cr["WS"]:
+        row = 3
+    elif cr["UD"] is None or cr["UD"]:
+        row = "UNDECIDABLE"  # B4: UD with S4 >= 0.5 is contradictory; None is undecidable
+    elif cr["V4b"] is None:
+        row = "UNDECIDABLE"
+    elif cr["V4b"]:
+        row = 5
+    elif cr["2"] is None:
+        row = "UNDECIDABLE"
+    elif cr["2"]:
+        row = 6
+    elif cr["1"] is None:
+        row = "UNDECIDABLE"
+    else:
+        row = {"FALSE": 7, "TRUE": 8, "INCONCLUSIVE": 9}[cr["1"]]
+    return {"criteria": cr, "row": row}
+
+
 READING = {1: "4' FALSE/None: fix and re-run the screen; no reading", 2: "3' FALSE/None: update path suspect; no reading",
            3: "WS: implementation suspect; no reading", 4: "UD: dose-limited; no placement reading",
            5: "V4b': held-out test non-discriminating at these sites; STOP, re-specify (Jason)",
@@ -154,7 +240,10 @@ READING = {1: "4' FALSE/None: fix and re-run the screen; no reading", 2: "3' FAL
            7: "1' FALSE, 2' FALSE: placement creates neither more train nor held-out contrast",
            8: "1' TRUE, 2' FALSE: train contrast up, no held-out contrast (memorisation-only)",
            9: "1' INCONCLUSIVE, 2' FALSE: no held-out contrast; train difference within task noise",
-           "UNDECIDABLE": "an input a deciding criterion needs is missing or non-finite: no reading"}
+           "UNDECIDABLE": "an input a deciding criterion needs is missing or non-finite (or UD fired with S4 in range, "
+                          "B4): no reading",
+           0: "calibration STOP: no screen", "2b": "unstable at matched dose: no reading",
+           "2c": "dose not matched at step 14 (S4 outside [0.5, 2]): no reading"}
 
 
 def load_run(d, swapped=None):
@@ -217,10 +306,20 @@ def main():
     for k in ("a1", "c1", "a", "c", "suite", "armc", "data"):
         ap.add_argument(f"--{k}", required=True)
     ap.add_argument("--b", default=None)
+    ap.add_argument("--calibration", default=None, help="PLAN_C1_DOSE: c1_dose_calibrate output -> the dose table")
     a = ap.parse_args()
     import c1_reproduce_0b_offline as G9
     x, rep = gather(a.a1, a.c1, a.a, a.c, a.suite, G9.swapped_tasks(a.armc, a.data), a.b)
-    ev = evaluate(x)
+    if a.calibration:
+        cal = json.loads(Path(a.calibration).read_text())
+        x["cal_stop"] = cal.get("decision") != "LR"
+        lr = cal.get("lr")
+        (x["stab_a2"], rep["stab_a2"]), (x["stab_c2"], rep["stab_c2"]) = (stability(read_log(a.a1), lr),
+                                                                          stability(read_log(a.c1), lr))
+        x["s4_ratio"] = rep.get("dose_code_absc_train_A1_over_A")
+        ev = evaluate_dose(x)
+    else:
+        ev = evaluate(x)
     out = {"row": ev["row"], "reading": READING[ev["row"]], "criteria": ev["criteria"], "inputs": x, "report_only": rep,
            "rules": {"WS_D": WS_D, "UD_MAX": UD_MAX, "UD_C_OWN": UD_C_OWN, "P_MAX": P_MAX, "UPD_X": UPD_X, "BSTEP": BSTEP}}
     print(json.dumps(out, indent=1))
