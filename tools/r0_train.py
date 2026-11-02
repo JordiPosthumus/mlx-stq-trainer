@@ -62,7 +62,7 @@ CAPACITY_PREREG = {"objective": "ipo_code", "ipo_tau": 0.05, "ipo_anchor_lambda"
 CAPACITY_SITES = "xexp"
 # PLAN_C1_DOSE GP1: the only allowed override of CAPACITY_PREREG is lr, and only to this logged calibrated value
 # (None until the calibration is logged); --calibrate-dose runs may use any lr (that is the calibration)
-CAPACITY_LR_CAL = None
+CAPACITY_LR_CAL = 0.0010964741278379586  # logged calibration (c1_dose_calibrate)
 # select (S-off) and init are drawn/frozen later: None = not yet pre-registered -> --capacity refuses to run
 CAPACITY_SHA = {"perm": "e1e98c394eeb3ef34b9e0d5df0509231f159ce3070ebc99d4196f911b10318f7",
                 "val_guard": "e6c527be2083900395ff3dfccd3dbb23605cef21d7b2a8068aecb02f3eedf1fd",
