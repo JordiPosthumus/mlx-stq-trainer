@@ -190,7 +190,7 @@ S4_RANGE = (0.5, 2.0)
 
 def evaluate_dose(x):
     """PLAN_C1_DOSE v2 table: #0 calibration STOP -> 4' -> 3' -> #2b stability -> #2c S4 dose gate -> WS -> UD (with S4 in
-    range a UD fire is a contradiction -> UNDECIDABLE, B4) -> V4b' -> 2' -> 1'."""
+    v2.1 a UD fire is row #4: matched |c_r| dose but no class-aligned movement) -> V4b' -> 2' -> 1'."""
     base = evaluate(x)
     cr = dict(base["criteria"])
     cr["cal_stop"] = x.get("cal_stop")
@@ -216,8 +216,10 @@ def evaluate_dose(x):
         row = "UNDECIDABLE"
     elif cr["WS"]:
         row = 3
-    elif cr["UD"] is None or cr["UD"]:
-        row = "UNDECIDABLE"  # B4: UD with S4 >= 0.5 is contradictory; None is undecidable
+    elif cr["UD"] is None:
+        row = "UNDECIDABLE"
+    elif cr["UD"]:
+        row = 4  # v2.1: matched |c_r| dose (S4 passed) but no class-aligned movement
     elif cr["V4b"] is None:
         row = "UNDECIDABLE"
     elif cr["V4b"]:
@@ -240,8 +242,7 @@ READING = {1: "4' FALSE/None: fix and re-run the screen; no reading", 2: "3' FAL
            7: "1' FALSE, 2' FALSE: placement creates neither more train nor held-out contrast",
            8: "1' TRUE, 2' FALSE: train contrast up, no held-out contrast (memorisation-only)",
            9: "1' INCONCLUSIVE, 2' FALSE: no held-out contrast; train difference within task noise",
-           "UNDECIDABLE": "an input a deciding criterion needs is missing or non-finite (or UD fired with S4 in range, "
-                          "B4): no reading",
+           "UNDECIDABLE": "an input a deciding criterion needs is missing or non-finite: no reading",
            0: "calibration STOP: no screen", "2b": "unstable at matched dose: no reading",
            "2c": "dose not matched at step 14 (S4 outside [0.5, 2]): no reading"}
 
@@ -320,7 +321,10 @@ def main():
         ev = evaluate_dose(x)
     else:
         ev = evaluate(x)
-    out = {"row": ev["row"], "reading": READING[ev["row"]], "criteria": ev["criteria"], "inputs": x, "report_only": rep,
+    reading = READING[ev["row"]]
+    if a.calibration and ev["row"] == 4:
+        reading = "UD at matched dose (v2.1): matched |c_r| dose, but no class-aligned movement"
+    out = {"row": ev["row"], "reading": reading, "criteria": ev["criteria"], "inputs": x, "report_only": rep,
            "rules": {"WS_D": WS_D, "UD_MAX": UD_MAX, "UD_C_OWN": UD_C_OWN, "P_MAX": P_MAX, "UPD_X": UPD_X, "BSTEP": BSTEP}}
     print(json.dumps(out, indent=1))
 

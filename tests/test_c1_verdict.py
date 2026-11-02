@@ -161,8 +161,9 @@ def test_dose_order_health_update_stability_s4():
 
 def test_dose_ws_then_ud_contradiction():
     assert dose(D_a1=-0.006) == 3
-    assert dose(D_a1=0.001, P_a1=0.001, N_a1=0.0) == "UNDECIDABLE"  # UD with S4 in range (B4)
-    assert dose(Down_c1=0.01) == "UNDECIDABLE"
+    assert dose(D_a1=0.001, P_a1=0.001, N_a1=0.0) == 4  # v2.1: UD with S4 passing -> row #4
+    assert dose(Down_c1=0.01) == 4
+    assert dose(Down_c1=None) == "UNDECIDABLE"
 
 
 def test_dose_v4b_2prime_1prime():
