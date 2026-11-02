@@ -16,7 +16,7 @@ WRAP="${1:?wrapper pid}"; RUNDIR="${2:?run dir}"; REF="${3:?ref json or -}"
 EXEC="${GUARD_EXEC:-ssh -o BatchMode=yes -o ConnectTimeout=10 jason-m5-MacBook.local}"
 PY="${GUARD_PY:-~/kforge-mlxtrainer/.venv/bin/python}"
 IV="${GUARD_INTERVAL:-30}"; ATTACH_S="${GUARD_ATTACH_S:-300}"
-SWAP_MB="${GUARD_SWAP_MB:-12288}"; FREE_GB="${GUARD_FREE_GB:-20}"
+SWAP_MB="${GUARD_SWAP_MB:-12288}"; FREE_GB="${GUARD_FREE_GB:-20}"; RSS_MB="${GUARD_RSS_MB:-0}"  # 0 = off
 say() { echo "$(date '+%F %T') $*"; }
 term() { $EXEC /bin/bash -s <<EOF >/dev/null 2>&1
 kill -TERM $WRAP 2>/dev/null || true
@@ -110,6 +110,7 @@ EOF
   [ "$pl" = 4 ] && why="${why:+$why; }memory pressure critical"
   [ "$fr" -lt "$FREE_GB" ] 2>/dev/null && why="${why:+$why; }free ${fr}GB < ${FREE_GB}GB"
   [ "$slow" = 1 ] && why="${why:+$why; }step $step took ${ts}s > the step-time limit"
+  [ "$RSS_MB" -gt 0 ] && [ "$rss" -gt "$RSS_MB" ] 2>/dev/null && why="${why:+$why; }trainer rss ${rss}MB > ${RSS_MB}MB"
   if [ -n "$why" ]; then
     term; say "TRIGGER: $why -> SIGTERM wrapper $WRAP"; exit 3
   fi
