@@ -87,6 +87,8 @@ def main():
     def measure(lr):
         tag = "c1d2-cal-" + f"{lr:.6g}".replace(".", "p").replace("-", "m")
         rc = subprocess.run(a.launch.format(lr=repr(lr), tag=tag), shell=True).returncode  # operator template
+        if rc == 5:  # the guard did not attach / took no samples: STOP the whole chain (never an inadmissible point)
+            raise SystemExit(f"STOP: {tag}: the guard did not attach or took no samples")
         if rc != 0:
             return {"rho14": None, "admissible": False, "tag": tag, "launch_rc": rc}
         out = subprocess.run(a.fetch.format(tag=tag), shell=True, capture_output=True, text=True)
