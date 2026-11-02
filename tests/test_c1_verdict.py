@@ -216,3 +216,16 @@ def test_dose2_s4_denominators_pinned_and_train_identity(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "DOSE2_DENOM_SHA", dict(shas, C="0" * 64))
     with pytest.raises(SystemExit, match="denominator C"):
         V.dose2_s4(a1, c1, A, C, {"rho14": rho})
+
+
+def test_stability_reads_the_calibration_log_not_the_eval_dir(tmp_path):
+    """DOSE2 bug (c1d2-verdict.json UNDECIDABLE): A''' stability was read from the eval dir (no steps) -> None."""
+    cal, ev, c1 = tmp_path / "cal", tmp_path / "ev", tmp_path / "c1"
+    for d in (cal, ev, c1):
+        d.mkdir()
+    (cal / "log.jsonl").write_text("\n".join(json.dumps(e) for e in _slog()) + "\n")
+    (c1 / "log.jsonl").write_text("\n".join(json.dumps(e) for e in _slog()) + "\n")
+    (ev / "log.jsonl").write_text(json.dumps({"event": "offline_read", "step": 14}) + "\n")
+    (sa, _), (sc, _) = V.stability_inputs(ev, cal, c1, 1e-3)
+    assert sa is True and sc is True
+    assert V.stability(V.read_log(ev), 1e-3)[0] is None  # the old input: no steps -> None

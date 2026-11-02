@@ -188,6 +188,11 @@ def stability(log, lr):
 S4_RANGE = (0.5, 2.0)
 
 
+def stability_inputs(a1, a1_log, c1, lr):
+    """A3 trains in its calibration run (--a1-log) and is only READ in --a1 (the held-out eval dir, no steps)."""
+    return stability(read_log(a1_log if a1_log else a1), lr), stability(read_log(c1), lr)
+
+
 def evaluate_dose(x):
     """PLAN_C1_DOSE v2 table: #0 calibration STOP -> 4' -> 3' -> #2b stability -> #2c S4 dose gate -> WS -> UD (with S4 in
     v2.1 a UD fire is row #4: matched |c_r| dose but no class-aligned movement) -> V4b' -> 2' -> 1'."""
@@ -348,8 +353,7 @@ def main():
         cal = json.loads(Path(a.calibration).read_text())
         x["cal_stop"] = cal.get("decision") != "LR"
         lr = cal.get("lr")
-        (x["stab_a2"], rep["stab_a2"]), (x["stab_c2"], rep["stab_c2"]) = (stability(read_log(a.a1), lr),
-                                                                          stability(read_log(a.c1), lr))
+        (x["stab_a2"], rep["stab_a2"]), (x["stab_c2"], rep["stab_c2"]) = stability_inputs(a.a1, a.a1_log, a.c1, lr)
         x["s4_ratio"] = rep.get("dose_code_absc_train_A1_over_A")
         if a.dose2_cal14:
             cal14 = json.loads(Path(a.dose2_cal14).read_text())
