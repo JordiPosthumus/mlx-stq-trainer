@@ -267,9 +267,40 @@ def heldout_task_d(off):
     return task_m(off["heldout_rows"])
 
 
-def gather(a1, c1, A, C, suite, swapped, B=None):
+# PLAN_C1_DOSE2 v2 B3: the pinned S4 denominators (the 0b offline arms' saved reads), by file sha
+DOSE2_DENOM_SHA = {"A": "3a459f3ebdbbfe28883d0bcb6700e2d898e183bcc93faa9d02f65a0cadf0b6df",
+                   "C": "afe379d473b942e7f55b5856b9d148e08f095e72260340c3b4004c0107606197"}
+
+
+def absc(rows):
+    # row-mean |c_r|: the SAME expression r0_train.train_only_read uses for rho14
+    import numpy as np
+    return float(np.mean([abs(r["c"]) for r in rows]))
+
+
+def dose2_s4(a1_off, c1_off, A_dir, C_dir, cal14):
+    # S4 on train (== rho14, asserted), held-out (A3 / A) and the C3 own-label proxy (C3 / C), with the pinned
+    # denominators; missing or changed -> SystemExit before any reading
+    import hashlib
+    for k, d in (("A", A_dir), ("C", C_dir)):
+        f = Path(d) / "offline.json"
+        if not f.exists() or hashlib.sha256(f.read_bytes()).hexdigest() != DOSE2_DENOM_SHA[k]:
+            raise SystemExit(f"S4 denominator {k} ({f}) missing or not the pinned sha {DOSE2_DENOM_SHA[k]}")
+    A = json.loads((Path(A_dir) / "offline.json").read_text())
+    C = json.loads((Path(C_dir) / "offline.json").read_text())
+    train = absc(a1_off["train_rows"]) / absc(A["train_rows"])
+    if train != cal14["rho14"]:
+        raise SystemExit(f"S4 train {train!r} != the calibration's rho14 {cal14['rho14']!r} (must be identical)")
+    return {"train": train, "heldout": absc(a1_off["heldout_rows"]) / absc(A["heldout_rows"]),
+            "c_own": absc(c1_off["train_rows"]) / absc(C["train_rows"])}
+
+
+def gather(a1, c1, A, C, suite, swapped, B=None, a1_log=None):
     import r0_train as R0
     ra1, rc1, rA, rC = load_run(a1), load_run(c1), load_run(A), load_run(C)
+    if a1_log is not None:  # DOSE2: A3 trained in the calibration run; its reads come from the held-out eval
+        la = load_run(a1_log)
+        ra1 = {"offline": ra1["offline"], "log": la["log"], "infra_stop": la["infra_stop"] or ra1["infra_stop"]}
     x = {"health_a1": health(ra1), "health_c1": health(rc1), "upd_a1": upd12(ra1["log"]),
          "upd_a1_suite": upd12(read_log(suite)), "bstep1_a1": bstep1(ra1["log"])}
     rep = {}
@@ -308,9 +339,11 @@ def main():
         ap.add_argument(f"--{k}", required=True)
     ap.add_argument("--b", default=None)
     ap.add_argument("--calibration", default=None, help="PLAN_C1_DOSE: c1_dose_calibrate output -> the dose table")
+    ap.add_argument("--dose2-cal14", default=None, help="DOSE2: the chosen run's calibrate14.json")
+    ap.add_argument("--a1-log", default=None, help="DOSE2: the chosen calibration run dir (A3's training log)")
     a = ap.parse_args()
     import c1_reproduce_0b_offline as G9
-    x, rep = gather(a.a1, a.c1, a.a, a.c, a.suite, G9.swapped_tasks(a.armc, a.data), a.b)
+    x, rep = gather(a.a1, a.c1, a.a, a.c, a.suite, G9.swapped_tasks(a.armc, a.data), a.b, a.a1_log)
     if a.calibration:
         cal = json.loads(Path(a.calibration).read_text())
         x["cal_stop"] = cal.get("decision") != "LR"
@@ -318,6 +351,14 @@ def main():
         (x["stab_a2"], rep["stab_a2"]), (x["stab_c2"], rep["stab_c2"]) = (stability(read_log(a.a1), lr),
                                                                           stability(read_log(a.c1), lr))
         x["s4_ratio"] = rep.get("dose_code_absc_train_A1_over_A")
+        if a.dose2_cal14:
+            cal14 = json.loads(Path(a.dose2_cal14).read_text())
+            s4 = dose2_s4(load_run(a.a1)["offline"], load_run(a.c1)["offline"], a.a, a.c, cal14)
+            rep["s4_dose2"] = s4
+            rep["k"] = lr / 1e-4
+            rep["dose_statement"] = ("matched at step 14 on train rows (rho14); 1' is dose-matched by selection "
+                                     "(direction, not magnitude); C3 inherits A3's lr")
+            x["s4_ratio"] = s4["train"] if all(S4_RANGE[0] <= v <= S4_RANGE[1] for v in s4.values()) else -1.0
         ev = evaluate_dose(x)
     else:
         ev = evaluate(x)

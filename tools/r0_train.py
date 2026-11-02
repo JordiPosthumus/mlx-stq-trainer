@@ -390,8 +390,8 @@ def capacity_preset(a):
         if have is None:
             setattr(a, k, want)
         elif k == "lr" and have != want:
-            if getattr(a, "calibrate_dose", None):
-                continue  # a calibration step at a candidate lr
+            if getattr(a, "calibrate_dose", None) or getattr(a, "calibrate_train_only", None):
+                continue  # a calibration run at a candidate lr
             if CAPACITY_LR_CAL is None or have != CAPACITY_LR_CAL:
                 raise SystemExit(f"--capacity refuses lr={have!r}: only the logged calibrated lr "
                                  f"({CAPACITY_LR_CAL!r}) may override {want!r}")
@@ -633,6 +633,34 @@ def offline_reads(model, groups, heldout, lora, scale, ref, swapped):
     return offline_aggregate(rows_of(groups), rows_of(heldout), swapped)
 
 
+def train_only_read(model, groups, lora, scale, ref, arm_a_dir):
+    """DOSE2 rho14: row-mean |c_r| over the trained groups' rows / arm A's same quantity from its saved offline.json."""
+    rr = [r for g in groups for r in g]
+    tr = _code_rows(rr, {row_id(r): model.logprob(r, lora, scale) for r in rr}, ref)
+    a_rows = json.loads((Path(arm_a_dir) / "offline.json").read_text())["train_rows"]
+    if sorted((r["task"], r["role"], r["i"]) for r in a_rows) != sorted((r["task"], r["role"], r["i"]) for r in tr):
+        raise SystemExit("rho14: arm A's saved train rows are not this run's train rows")
+    absc = float(np.mean([abs(r["c"]) for r in tr]))
+    absc_a = float(np.mean([abs(r["c"]) for r in a_rows]))
+    return {"rho14": absc / absc_a, "absc": absc, "absc_arm_a": absc_a, "arm_a_dir": str(arm_a_dir),
+            "train_true": OB.train_aggregate(tr), "train_rows": tr}
+
+
+def heldout_eval_only(a, model, groups, heldout, scale, ref, sites, out):
+    """DOSE2: the chosen calibration run's step-14 checkpoint, sha-checked, read on train + held-out (true labels)."""
+    cal = json.loads(Path(a.heldout_eval_only).read_text())
+    f = Path(cal["ckpt"]) / "adapter" / "adapter.safetensors"
+    got = T.file_sha256(f)
+    if got != cal["adapter_sha256"]:
+        raise SystemExit(f"--heldout-eval-only: adapter sha {got} != calibration record {cal['adapter_sha256']}")
+    lora = T.tensors_to_lora(T.load_tensors(f), model.layers, sites)
+    rd = offline_reads(model, groups, heldout, lora, scale, ref, set())
+    rd.update(step=cal["step"], objective=a.objective, from_calibration=str(a.heldout_eval_only), adapter_sha256=got)
+    (out / "offline.json").write_text(json.dumps(rd, indent=1))
+    log(out, {"event": "offline_read", "step": cal["step"], "heldout_eval_only": True,
+              **{k: v for k, v in rd.items() if k not in ("train_rows", "heldout_rows")}})
+
+
 def offline_aggregate(tr_rows, ho_rows, swapped):
     """The pure aggregation half of offline_reads (PLAN_C1 v2 G9 reproduces the 0b arms' saved reads with it)."""
     by = {}
@@ -770,6 +798,14 @@ def main():
                     help="PLAN_C1_DOSE GC1: R_cal rows file; after ONE step from the init write calibrate.json with "
                          "M = mean over R_cal of |c_r|; take step 2 (the 3'(i) 2-step reference) and exit; no "
                          "checkpoint (with --capacity or --round0b offline)")
+    ap.add_argument("--calibrate-train-only", default=None, metavar="ARM_A_OFFLINE_DIR",
+                    help="PLAN_C1_DOSE2: the full run on the offline TRAIN groups only - no held-out and no val row is "
+                         "ever loaded or forwarded; at the end rho14 = row-mean |c_r| (train) / arm A's from "
+                         "ARM_A_OFFLINE_DIR/offline.json; the final checkpoint is kept and its adapter sha recorded "
+                         "(calibrate14.json)")
+    ap.add_argument("--heldout-eval-only", default=None, metavar="CALIBRATE14_JSON",
+                    help="PLAN_C1_DOSE2: no training; load the step-14 checkpoint named in CALIBRATE14_JSON, assert its "
+                         "adapter sha, and write the offline reads (train + held-out, true labels) to --out")
     ap.add_argument("--capacity", action="store_true",
                     help="fail-closed c1 screen preset (PLAN_C1 sections 2-3, 6 #6): ipo_code at xexp sites only, r16/a32, "
                          "the 0b offline schedule; asserts the S-off selection, init, perm, guard and offline files' shas")
@@ -873,6 +909,14 @@ def main():
     for k, v in (("objective", "gaw"), ("lr", 1e-4), ("max_epochs", 1), ("rows_per_pass", 1)):
         if getattr(a, k) is None:
             setattr(a, k, v)  # the historical argparse defaults, applied AFTER the presets (GP1)
+    if a.calibrate_train_only and not ((a.capacity or a.round0b) and a.offline_groups and a.offline_heldout):
+        raise SystemExit("--calibrate-train-only needs --capacity (or --round0b) with the offline groups")
+    if a.calibrate_train_only and (a.calibrate_dose or a.offline_armc or a.heldout_eval_only):
+        raise SystemExit("--calibrate-train-only excludes --calibrate-dose / --offline-armc / --heldout-eval-only")
+    if a.heldout_eval_only and not ((a.capacity or a.round0b) and a.offline_groups and a.offline_heldout):
+        raise SystemExit("--heldout-eval-only needs --capacity (or --round0b) with the offline groups")
+    if a.calibrate_train_only:
+        a.displacement_every = 0  # no val forward of any kind
     if a.calibrate_dose and not (a.capacity or a.round0b) :
         raise SystemExit("--calibrate-dose applies with --capacity (A'') or --round0b (the arm-A reference) only")
     if a.calibrate_dose and not a.offline_groups:
@@ -950,7 +994,10 @@ def main():
         if a.round0 and Path(a.data).name.endswith(".pairs.jsonl"):
             raise SystemExit("--round0 refuses the legacy pairs format")
         groups = load_groups(a.data, idx, a.row_cap, a.summary)
-        val_groups = load_groups(a.val, idx, a.row_cap, a.summary, val=True)
+        if a.calibrate_train_only:
+            val_groups = []  # DOSE2: the val file is never opened
+        else:
+            val_groups = load_groups(a.val, idx, a.row_cap, a.summary, val=True)
         if a.round0:
             nospan = [r["i"] for g in groups for r in g if not r.get("code_span")]
             if nospan:
@@ -960,7 +1007,7 @@ def main():
         nospan = [r["i"] for g in groups + val_groups for r in g if not r.get("code_span")]
         if nospan:
             raise SystemExit(f"--objective ipo_code: {len(nospan)} train/val rows lack a code_span (first {nospan[:8]})")
-    vguard = load_val_guard(a.val_guard_tasks, val_groups) if a.val_guard_tasks else None
+    vguard = load_val_guard(a.val_guard_tasks, val_groups) if a.val_guard_tasks and not a.calibrate_train_only else None
     guard = set(vguard["tasks"]) if vguard else None
     perm_info = None
     if a.data_seed is not None:
@@ -982,6 +1029,8 @@ def main():
             raise SystemExit(f"offline: {len(sel & ho)} groups are in both the train and the held-out files")
         heldout = [g for g in groups if g[0]["group"] in ho]
         groups = [g for g in groups if g[0]["group"] in sel]  # the pinned (permuted) order restricted to the subset
+        if a.calibrate_train_only:
+            heldout = []  # DOSE2: held-out rows are dropped here, before any entry / reference / forward
         off_rec = {"groups": sel_rec, "heldout": ho_rec, "order_first_tasks": [g[0]["task"] for g in groups[:5]]}
         if a.calibrate_dose:
             rc_rows = [r for g in load_groups(a.calibrate_dose, idx, a.row_cap) for r in g]
@@ -999,7 +1048,8 @@ def main():
         raise SystemExit("--producer is required for a training run (round 0: dsv41-cpu)")
     bind_of = {}
     if a.producer is not None:
-        vrec = T.verify_entries(val_used, a.producer, check_sha=not a.no_entry_sha, binding=a.val_binding)
+        vrec = (T.verify_entries(val_used, a.producer, check_sha=not a.no_entry_sha, binding=a.val_binding)
+                if val_used else {"binding_sha256": a.val_binding, "per_entry": {}, "n": 0, "train_only": True})
         allowed = (json.loads(Path(a.train_bindings).read_text()) if a.train_bindings
                    else [{"producer": a.producer, "binding_sha256": vrec["binding_sha256"]}])
         trec = T.verify_training_entries(train_used, allowed, check_sha=not a.no_entry_sha)
@@ -1064,7 +1114,11 @@ def main():
     log(out, {"event": "reference_cached", "rows": len(ref), "reused_from_ref_dir": reused, "chip": chip})
     vl0 = {} if a.objective == "ipo_code" and not offline else None  # offline arms never read twin-free-12
     val_ref = {}
-    v0 = val_eval(model, val_groups, lora, scale, guard, keep=vl0)
+    if a.calibrate_train_only:
+        vl0 = None
+        v0 = {"train_only": True, "val_pos_lbar": None}
+    else:
+        v0 = val_eval(model, val_groups, lora, scale, guard, keep=vl0)
     if vl0 is not None:
         (out / "val_ref").mkdir(exist_ok=True)
         for k, lp in vl0.items():  # PLAN_ROUND0B_v3.1 3.3: step-0 per-token val log-probs ARE the val reference
@@ -1074,6 +1128,9 @@ def main():
         v0["code_val"] = {"twinfree": cv["twinfree"], "all": cv["all"]}
     log(out, {"event": "eval", "step": 0, **v0})
     pos0, pos0_guard = v0["val_pos_lbar"], v0.get("val_pos_lbar_guard")
+    if a.heldout_eval_only:
+        heldout_eval_only(a, model, groups, heldout, scale, ref, sites, out)
+        return
     step, stop, judged, delivery = 0, None, None, None
     steps_per_epoch = math.ceil(len(groups) / a.groups_per_step)
     if a.objective == "ipo_code" and init_b_zero:  # v3.1 6.2 #10: + 3 rows per class beyond step 1, c_r == 0.0
@@ -1255,7 +1312,15 @@ def main():
                     rec.update(val_pos_lbar_guard=vg, step0_guard=pos0_guard)
                 log(out, rec)
                 stop = displacement_stop(vp, vg, pos0, pos0_guard)
-            if full_eval and not stop:
+            if full_eval and not stop and a.calibrate_train_only:
+                d = save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "cursor": s0 + len(chunk),
+                                                     "end_of_epoch": end_of_epoch, "init_sha256": init_sha,
+                                                     "attempt": a.attempt, "guard_tripped": None}, a, base_identity)
+                cal = train_only_read(model, groups, lora, scale, ref, a.calibrate_train_only)
+                cal.update(step=step, lr=a.lr, ckpt=str(d), adapter_sha256=T.file_sha256(d / "adapter" / "adapter.safetensors"))
+                (out / "calibrate14.json").write_text(json.dumps(cal, indent=1))
+                log(out, {"event": "calibrate14", **{k: v for k, v in cal.items() if k != "train_rows"}})
+            elif full_eval and not stop:
                 vl = {} if a.objective == "ipo_code" and not offline else None
                 v = val_eval(model, val_groups, lora, scale, guard, keep=vl)
                 if vl is not None:

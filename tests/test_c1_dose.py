@@ -99,3 +99,10 @@ def test_stab_stats():
     st = R0.stab_stats(old, new)
     assert st["dB_fro_by_site"] == {"w1": 5.0, "wq_a": 1.0} and st["b_maxabs_max"] == 4.0
     assert st["b_fro"]["blocks.36.ffn.experts.5.w1.lora_b"] == 4.0 and st["b_numel"]["blocks.36.attn.linears.wq_a.lora_b"] == 4
+
+
+def test_train_only_calibration_accepts_a_grid_lr(tmp_path, monkeypatch):
+    a, shas, _ = CP._ns(tmp_path, lr=4.5e-4, calibrate_train_only="armA")
+    monkeypatch.setattr(R0, "CAPACITY_SHA", shas)
+    R0.capacity_preset(a)
+    assert a.lr == 4.5e-4

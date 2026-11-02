@@ -1,6 +1,7 @@
 """PLAN_C1 v2 G10: c1_offline_verdict.evaluate, one test per decision row and per precedence edge; None handling;
 health(); task_m / paired sign-flip; and G9's 8-significant-digit comparator."""
 import importlib.util
+import json
 import math
 from pathlib import Path
 
@@ -190,3 +191,28 @@ def test_stability_rules():
     assert V.stability(_slog(bf={3: 3 * 3 * 1e-3 * 10 * 1.01}), 1e-3)[0] is False
     assert V.stability(_slog(bm={4: 3 * 4 * 1e-3 * 1.01}), 1e-3)[0] is False
     assert V.stability([], 1e-3)[0] is None
+
+
+def _off(tmp, name, tr, ho):
+    d = tmp / name
+    d.mkdir()
+    (d / "offline.json").write_text(json.dumps({"train_rows": [{"c": c} for c in tr], "heldout_rows": [{"c": c} for c in ho]}))
+    return d
+
+
+def test_dose2_s4_denominators_pinned_and_train_identity(tmp_path, monkeypatch):
+    import hashlib
+    A = _off(tmp_path, "A", [0.01, -0.03], [0.02, -0.02])
+    C = _off(tmp_path, "C", [0.04, 0.0], [0.0])
+    shas = {k: hashlib.sha256((d / "offline.json").read_bytes()).hexdigest() for k, d in (("A", A), ("C", C))}
+    monkeypatch.setattr(V, "DOSE2_DENOM_SHA", shas)
+    a1 = {"train_rows": [{"c": 0.02}, {"c": -0.02}], "heldout_rows": [{"c": 0.01}, {"c": 0.01}]}
+    c1 = {"train_rows": [{"c": 0.03}, {"c": -0.01}]}
+    rho = V.absc(a1["train_rows"]) / V.absc([{"c": 0.01}, {"c": -0.03}])
+    s4 = V.dose2_s4(a1, c1, A, C, {"rho14": rho})
+    assert s4["train"] == rho and math.isclose(s4["heldout"], 0.5) and math.isclose(s4["c_own"], 1.0)
+    with pytest.raises(SystemExit, match="identical"):
+        V.dose2_s4(a1, c1, A, C, {"rho14": rho * (1 + 1e-12)})
+    monkeypatch.setattr(V, "DOSE2_DENOM_SHA", dict(shas, C="0" * 64))
+    with pytest.raises(SystemExit, match="denominator C"):
+        V.dose2_s4(a1, c1, A, C, {"rho14": rho})
