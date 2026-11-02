@@ -145,74 +145,111 @@ def main():
             beq &= np.asarray(ip["logp"]).tobytes() == np.asarray(is_["logp"]).tobytes()
         res["batch_equiv_rpp2"] = {"PASS": bool(beq)}
 
-    # autodiff + fd on a real layer's MoE (fp32 expert path); routed inputs from the real gate
+    # G4/G5 probe (test-defect fix 2026-11-01): REAL FFN inputs from an entry row at L36 and L39 (Model.forward keep=True ->
+    # store["ffn_side"] xf, idx, w); experts fixed BEFORE any gradient is seen: the 2 most-routed experts on those
+    # tokens (ties by id); assert ||g_w1||, ||g_w3|| > 0 and g_w1 != g_w3, else fail loudly.
+    _, _, saved_p, _ = model.forward(rows[0], {L_: {} for L_ in model.layers}, SCALE, keep=True)
+    ad_all, pl_swap, pl_nw, fd_rows, probe_rec, ctx = [], [], [], [], [], []
+    g = np.random.default_rng(3)
+    for L in (model.layers[0], model.layers[-1]):
+        W = model.weights[L]
+        st_ = saved_p[L][2]
+        x = st_["ffn_side"][0][2].astype(mx.float32)[:32]
+        idx_np = np.asarray(st_["idx"][0])[:32]
+        w = st_["w"][0].astype(mx.float32)[:32]
+        cnt = np.bincount(idx_np.ravel(), minlength=W.config["n_routed_experts"])
+        chosen = sorted(int(e) for e in np.argsort(-cnt, kind="stable")[:2])
+        xl = xlora_for(W, chosen, 5, 0.05)
+        layer = Layer(W, SCALE)
+        slots = [block.expert_slots(idx_np, W.config["n_routed_experts"])]
+        cot = mx.array(g.standard_normal(x.shape).astype(np.float32))
+        _, _, xg = layer._moe_backward(slots, [x], [w], [cot], xl)
+        for e in chosen:
+            for i in (0, 1):
+                g1, g3 = np.asarray(xg[0][e]["w1"][i]), np.asarray(xg[0][e]["w3"][i])
+                if not (np.abs(g1).max() > 0 and np.abs(g3).max() > 0 and not np.array_equal(g1, g3)):
+                    raise SystemExit(f"probe precondition failed: L{L} expert {e} factor {i}: |g_w1| {np.abs(g1).max()} "
+                                     f"|g_w3| {np.abs(g3).max()} equal {np.array_equal(g1, g3)}")
+        probe_rec.append({"layer": L, "experts": chosen, "routed_counts": [int(cnt[e]) for e in chosen]})
+        keys = [(e, p_, i) for e in xl for p_ in block.XPROJ for i in (0, 1)]
+
+        def f(*ps, keys=keys, layer=layer, slots=slots, x=x, w=w, cot=cot):
+            d = {}
+            for (e, p_, i), v in zip(keys, ps):
+                d.setdefault(e, {}).setdefault(p_, [None, None])[i] = v
+            return (layer._moe_forward(slots, [x], [w], {e: {p_: tuple(ab) for p_, ab in pd.items()}
+                                                          for e, pd in d.items()})[0] * cot).sum()
+        auto = mx.grad(f, argnums=tuple(range(len(keys))))(*[xl[e][p_][i] for e, p_, i in keys])
+        swap = {"w1": "w3", "w3": "w1", "w2": "w2"}
+        _, _, xg_nw = layer._moe_backward(slots, [x], [mx.ones_like(w)], [cot], xl)
+        for (e, p_, i), ga in zip(keys, auto):
+            gref = np.asarray(ga)
+            den = max(np.abs(gref).max(), 1e-30)
+            ad_all.append(float(np.abs(np.asarray(xg[0][e][p_][i]) - gref).max() / den))
+            if p_ != "w2":
+                pl_swap.append(float(np.abs(np.asarray(xg[0][e][swap[p_]][i]) - gref).max() / den))
+            pl_nw.append(float(np.abs(np.asarray(xg_nw[0][e][p_][i]) - gref).max() / den))
+
+        def loss(xl2, layer=layer, slots=slots, x=x, w=w, cot=cot):
+            return float(np.sum(np.asarray(layer._moe_forward(slots, [x], [w], xl2)[0], np.float64)
+                                * np.asarray(cot, np.float64)))
+        dvs = {}
+        for e, p_, i in keys:
+            dv = g.standard_normal(np.asarray(xl[e][p_][i]).shape).astype(np.float32)
+            dvs[(e, p_, i)] = dv / np.linalg.norm(dv)
+        ctx.append((L, xl, keys, dvs, xg, loss))
+    # G5a (pre-registered in LOG): noise floor FIRST. theta' = (theta + h v) - h v in fp32 per direction;
+    # eta_h = max_d |L(theta') - L(theta)| / (2h); atol_h = 10 eta_h. Written before the FD table exists.
+
+    def shifted(xl, key, dv, h, sgn):
+        return {ee: {pp: tuple(mx.array(np.asarray(t, np.float32) + (np.float32(sgn * h) * dv if (ee, pp, ii) == key
+                                                                     else np.float32(0))) for ii, t in enumerate(ab))
+                     for pp, ab in pd.items()} for ee, pd in xl.items()}
+    HS = (3e-3, 1e-2)
+    eta = {}
+    for h in HS:
+        m = 0.0
+        for L_, xl, keys, dvs, xg, loss in ctx:
+            l0 = loss(xl)
+            for key in keys:
+                dv = dvs[key]
+                rt = {ee: {pp: tuple(mx.array((np.asarray(t, np.float32) + np.float32(h) * dv) - np.float32(h) * dv
+                                              if (ee, pp, ii) == key else np.asarray(t, np.float32))
+                                     for ii, t in enumerate(ab)) for pp, ab in pd.items()} for ee, pd in xl.items()}
+                m = max(m, abs(loss(rt) - l0) / (2 * h))
+        eta[h] = m
+    atol = {h: 10.0 * eta[h] for h in HS}
+    res["g5a_noise"] = {"eta": {str(h): eta[h] for h in HS}, "atol": {str(h): atol[h] for h in HS}}
+    Path(a.out).write_text(json.dumps(res, indent=1))
+    print("G5a noise floor:", res["g5a_noise"], flush=True)
+    for L_, xl, keys, dvs, xg, loss in ctx:
+        for key in keys:
+            e, p_, i = key
+            dv = dvs[key]
+            an = float(np.sum(np.asarray(xg[0][e][p_][i], np.float64) * dv))
+            best = None
+            for h in HS:
+                fdv = (loss(shifted(xl, key, dv, h, 1)) - loss(shifted(xl, key, dv, h, -1))) / (2 * h)
+                rel = abs(fdv - an) / max(abs(an), 1e-3)
+                if best is None or rel < best[0]:
+                    best = (rel, fdv, h)
+            ok = abs(best[1] - an) <= 1e-2 * abs(an) + atol[best[2]]
+            fd_rows.append({"layer": L_, "expert": e, "proj": p_, "factor": "AB"[i], "analytic": an, "fd": best[1],
+                            "h": best[2], "rel": best[0], "abs_deriv": abs(an), "atol": atol[best[2]], "pass": bool(ok),
+                            "sign_agree": bool(np.sign(best[1]) == np.sign(an))})
+    res["probe"] = probe_rec
+    res["autodiff"] = {"max_rel": max(ad_all), "PASS": max(ad_all) <= 1e-4,
+                       "planted_w1w3_swap_min_rel": min(pl_swap), "planted_no_route_weight_min_rel": min(pl_nw),
+                       "planted_caught": min(pl_swap) > 1e-2 and min(pl_nw) > 1e-2}
+    rels = [r_["rel"] for r_ in fd_rows]
+    res["fd"] = {"median_rel": float(np.median(rels)), "max_rel": float(max(rels)),
+                 "signs_agree": all(r_["sign_agree"] for r_ in fd_rows), "per_direction": fd_rows,
+                 "rule": "G5a: per direction |fd-ad| <= 1e-2|ad| + 10 eta_h; median rel <= 1e-3; all signs agree",
+                 "PASS": float(np.median(rels)) <= 1e-3 and all(r_["pass"] for r_ in fd_rows)
+                 and all(r_["sign_agree"] for r_ in fd_rows)}
     L = model.layers[0]
     W = model.weights[L]
-    g = np.random.default_rng(3)
-    D = W.config["hidden_size"]
-    x = mx.array((g.standard_normal((32, D)) * 0.5).astype(np.float32))
-    idx_ = W.gate.select(W.gate.scores(x.astype(mx.bfloat16)))
-    w = block.gate_weights(W, x.astype(mx.bfloat16), idx_).astype(mx.float32)
-    routed = sorted(set(np.asarray(idx_).ravel().tolist()))
-    chosen = [e for e in sel.get(L, []) if e in routed][:2] or routed[:2]
-    xl = xlora_for(W, chosen, 5, 0.05)
-    layer = Layer(W, SCALE)
-    slots = [block.expert_slots(np.array(idx_), W.config["n_routed_experts"])]
-    cot = mx.array(g.standard_normal(x.shape).astype(np.float32))
-    _, _, xg = layer._moe_backward(slots, [x], [w], [cot], xl)
-    keys = [(e, p, i) for e in xl for p in block.XPROJ for i in (0, 1)]
-
-    def f(*ps):
-        d = {}
-        for (e, p, i), v in zip(keys, ps):
-            d.setdefault(e, {}).setdefault(p, [None, None])[i] = v
-        return (layer._moe_forward(slots, [x], [w], {e: {p: tuple(ab) for p, ab in pd.items()}
-                                                      for e, pd in d.items()})[0] * cot).sum()
-    auto = mx.grad(f, argnums=tuple(range(len(keys))))(*[xl[e][p][i] for e, p, i in keys])
-    ad = []
-    for (e, p, i), ga in zip(keys, auto):
-        gm, gref = np.asarray(xg[0][e][p][i]), np.asarray(ga)
-        ad.append(float(np.abs(gm - gref).max() / max(np.abs(gref).max(), 1e-12)))
-    swap = {"w1": "w3", "w3": "w1", "w2": "w2"}  # planted defect: w1/w3 grads exchanged
-    planted = []
-    for (e, p, i), ga in zip(keys, auto):
-        gm = np.asarray(xg[0][e][swap[p]][i])
-        gref = np.asarray(ga)
-        if gm.shape == gref.shape:
-            planted.append(float(np.abs(gm - gref).max() / max(np.abs(gref).max(), 1e-12)))
-    _, _, xg_now = layer._moe_backward(slots, [x], [mx.ones_like(w)], [cot], xl)  # planted: route weight dropped
-    nw = [float(np.abs(np.asarray(xg_now[0][e][p][i]) - np.asarray(ga)).max() / max(np.abs(np.asarray(ga)).max(), 1e-12))
-          for (e, p, i), ga in zip(keys, auto)]
-    res["autodiff"] = {"layer": L, "experts": chosen, "max_rel": max(ad), "PASS": max(ad) <= 1e-4,
-                       "planted_w1w3_swap_min_rel": min(planted) if planted else None,
-                       "planted_no_route_weight_max_rel": max(nw),
-                       "planted_caught": bool(planted) and min(planted) > 1e-2 and max(nw) > 1e-2}
-
-    def loss(xl2):
-        return float(np.sum(np.asarray(layer._moe_forward(slots, [x], [w], xl2)[0], np.float64)
-                            * np.asarray(cot, np.float64)))
-    fd, sg = [], []
-    for e, p, i in keys:
-        base_t = np.asarray(xl[e][p][i], np.float32)
-        dv = g.standard_normal(base_t.shape).astype(np.float32)
-        dv /= np.linalg.norm(dv)
-
-        def at(sgn, eps):
-            return loss({ee: {pp: tuple(mx.array(np.asarray(t, np.float32) + (sgn * eps * dv if (ee, pp, ii) == (e, p, i)
-                                                                             else 0)) for ii, t in enumerate(ab))
-                              for pp, ab in pd.items()} for ee, pd in xl.items()})
-        an = float(np.sum(np.asarray(xg[0][e][p][i], np.float64) * dv))
-        best = None
-        for eps in (3e-3, 1e-2):
-            fdv = (at(1, eps) - at(-1, eps)) / (2 * eps)
-            rel = abs(fdv - an) / max(abs(an), 1e-3)
-            if best is None or rel < best[0]:
-                best = (rel, fdv)
-        fd.append(best[0])
-        sg.append(bool(np.sign(best[1]) == np.sign(an)))
-    # PLAN_C1 v2 G5: median <= 1e-3, max <= 1e-2, every sign agrees
-    res["fd"] = {"median_rel": float(np.median(fd)), "max_rel": float(max(fd)), "signs_agree": all(sg),
-                 "PASS": float(np.median(fd)) <= 1e-3 and max(fd) <= 1e-2 and all(sg)}
+    chosen = probe_rec[0]["experts"]
 
     # G1: nonzero-B forward vs an f64 reference per (token, expert slot), on a REAL row's FFN input at layer L
     r = rows[0]
@@ -252,6 +289,10 @@ def main():
              if k in res]
     res["PASS"] = all(res[k]["PASS"] for k in keys_) and res["autodiff"]["planted_caught"]
     res["seconds"] = round(time.time() - t0, 1)
+    print("L expert proj f | ad | fd | rel | |ad| | atol | pass")
+    for r_ in res["fd"]["per_direction"]:
+        print(f"{r_['layer']} {r_['expert']} {r_['proj']} {r_['factor']} | {r_['analytic']:.4e} | {r_['fd']:.4e} | "
+              f"{r_['rel']:.2e} | {r_['abs_deriv']:.2e} | {r_['atol']:.1e} | {r_['pass']}")
     Path(a.out).write_text(json.dumps(res, indent=1))
     print(json.dumps(res))
     sys.exit(0 if res["PASS"] else 1)
