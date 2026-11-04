@@ -245,8 +245,9 @@ class Layer:
         self.keep_ffn_side = keep_ffn_side
         self.n_exp = W.config["n_routed_experts"]
 
-    def _attention_core(self, q, window, state, r):
-        shared_kv, selected = state["shared_kv"][r], state["selected"][r]
+    def _attention_core(self, q, window, state, r, selected=None):
+        shared_kv = state["shared_kv"][r]
+        selected = state["selected"][r] if selected is None else selected
         return core_forward(q, window, shared_kv, selected, self.W.sink, self.W.config["sliding_window"], self.qc)
 
     def forward(self, hs, pres, lora, state, select=True, taped_idx=None):
@@ -256,7 +257,7 @@ class Layer:
         Returns (h_outs, ffn_pres, store)."""
         W, n = self.W, len(hs)
         lora, _ = as_lora(lora)
-        xfs, mids, idxs, wts = [], [], [], []
+        xfs, mids, idxs, wts, sels = [], [], [], [], []
         for r in range(n):
             t0 = time.perf_counter()
             q, window, attn_pre, post, comb, x, qr = A1(W, hs[r], pres[r], lora, self.scale)
@@ -267,6 +268,7 @@ class Layer:
                 state["selected"][r] = indexer_select(query, iw, state["index_keys"][r], state["candidates"][r],
                                                       W.config, W.layer)
             t0 = _tick("fwd_indexer", t0)
+            sels.append(state["selected"][r])  # THIS layer's selection: a later index source overwrites the state's
             core_out = self._attention_core(q, window, state, r)
             t0 = _tick("fwd_core", t0)
             del q, window
@@ -289,7 +291,7 @@ class Layer:
             ev(outs[-1], moe_out)
             moe_outs.append(moe_out)
             t0 = _tick("fwd_shared_F2", t0)
-        store = {"moe_out": moe_outs, "idx": idxs, "w": wts, "slots": slots}
+        store = {"moe_out": moe_outs, "idx": idxs, "w": wts, "slots": slots, "sel": sels}
         if self.keep_ffn_side:
             store["ffn_side"] = [(m[4], m[0], xfs[r], m[1], m[2]) for r, m in enumerate(mids)]
         return outs, [m[3] for m in mids], store
@@ -338,6 +340,9 @@ class Layer:
         W, n, sc = self.W, len(hs), self.scale
         lora, legacy = as_lora(lora)
         p1, p2, p3 = flat(lora, A1_SITES), flat(lora, A2_SITES), flat(lora, SH_SITES)
+        # the selection this layer's forward used (state["selected"] holds the LAST index source's after a stack forward)
+        sel = store.get("sel") or [state["selected"][r] for r in range(n)]
+        dkv = state.get("d_shared_kv")  # per-row fp32 accumulators: d shared_kv summed over the consumer layers
         ffn, part = [], []
         for r in range(n):  # the FFN side (kept from the forward, or recomputed); q/window/core recomputed later
             t0 = time.perf_counter()
@@ -351,7 +356,7 @@ class Layer:
                 continue
             q, window, attn_pre, post, comb, _, _ = A1(W, hs[r], pres[r], lora, sc)
             ev(q, window)
-            core_out = self._attention_core(q, window, state, r)
+            core_out = self._attention_core(q, window, state, r, sel[r])
             del q, window
             h_mid = A2(W, core_out, hs[r], post, comb, lora, sc)
             xf, _, post2, comb2 = F1(W, h_mid, attn_pre)
@@ -392,7 +397,7 @@ class Layer:
             t0 = _tick("bwd_shared_gate_F1", t0)
             q, window, _, post, comb, _, _ = A1(W, hs[r], pres[r], lora, sc)  # recompute the attention side
             ev(q, window, post, comb)
-            core_out = self._attention_core(q, window, state, r)
+            core_out = self._attention_core(q, window, state, r, sel[r])
             outs = self._chunked_vjp(
                 lambda c0, oo, hh, pp, cc, *ps: A2(W, oo, hh, pp, cc, {**lora, **unflat(ps, lora, A2_SITES)}, sc,
                                                    start=c0),
@@ -400,8 +405,12 @@ class Layer:
             dcore, dh_a, dpost, dcomb, d2 = outs[0], outs[1], outs[2], outs[3], outs[4:]
             t0 = _tick("bwd_recompute_attn_A2vjp", t0)
             del core_out
-            dq, dwin = core_backward(dcore, q, window, state["shared_kv"][r], state["selected"][r], W.sink,
-                                     W.config["sliding_window"], self.qc, deterministic=self.deterministic)
+            res = core_backward(dcore, q, window, state["shared_kv"][r], sel[r], W.sink, W.config["sliding_window"],
+                                self.qc, deterministic=self.deterministic, need_compressed=dkv is not None)
+            dq, dwin = res[0], res[1]
+            if dkv is not None:
+                dkv[r] = dkv[r] + res[2]
+                ev(dkv[r])
             t0 = _tick("bwd_core", t0)
             del q, window
             outs = self._chunked_vjp(

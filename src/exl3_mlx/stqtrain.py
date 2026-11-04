@@ -36,12 +36,18 @@ TARGET_OF = {"wq_a": "wq_a", "wq_b": "wq_b", "wkv": "wkv", "wo_a": "wo_a", "wo_b
 SITE_OF = {v: k for k, v in TARGET_OF.items()}
 FORMAT, FORMAT_WIDE = "exl3-mlx-deepseek-short-text-v1", "exl3-mlx-deepseek-short-text-v1-wide1"
 ENGINE_SEMANTICS = "deepseek-v41-sparse-prefill-v4-grouped-vjp-nested-attention"
-KNOWN_TARGETS = ("wq_a", "wq_b", "wkv", "wo_a", "wo_b", "shexp_w1", "shexp_w2", "shexp_w3", "xexp")
+KNOWN_TARGETS = ("wq_a", "wq_b", "wkv", "wo_a", "wo_b", "shexp_w1", "shexp_w2", "shexp_w3", "xexp", "comp_wkv")
 TARGET_OF["xexp"] = "xexp"
+# comp_wkv: the ratio-1 compressor projection (attn.compressor.wkv) of a KV-source layer - the compressed KV every later
+# ratio-1 layer reads. It lives on its own layer list (adapter_config.json comp_wkv_layers), outside adapter_layers.
+COMP = "comp_wkv"
+TARGET_OF[COMP] = COMP
 
 
 # ---------------------------------------------------------------------------------------------------------------- keys
 def adapter_key(layer, site, part, group=None):
+    if site == COMP:
+        return f"blocks.{layer}.attn.compressor.wkv.lora_{part}"
     if site in ("wq_a", "wq_b", "wkv", "wo_b"):
         return f"blocks.{layer}.attn.linears.{site}.lora_{part}"
     if site == "wo_a":
@@ -102,6 +108,26 @@ def tensors_to_lora(tensors, layers, sites):
             else:
                 d[s] = (mx.array(tensors[adapter_key(L, s, "a")]), mx.array(tensors[adapter_key(L, s, "b")]))
         lora[L] = d
+    for L in comp_layers(tensors):  # a comp_wkv pair (if the tensors hold one) joins its layer's dict
+        lora.setdefault(L, {})[COMP] = (mx.array(tensors[adapter_key(L, COMP, "a")]),
+                                        mx.array(tensors[adapter_key(L, COMP, "b")]))
+    return lora
+
+
+def comp_layers(tensors):
+    """Layers holding a comp_wkv pair among the tensor keys."""
+    return sorted({int(k.split(".")[1]) for k in tensors if ".attn.compressor.wkv.lora_" in k})
+
+
+def init_comp_lora(lora, comp_weights, layer, rank, seed):
+    """Add a comp_wkv pair at `layer` (a ratio-1 KV source; comp_weights = its prefix.layers.PrefixWeights) to `lora`:
+    the spec init (A ~ U(-1/sqrt(in), 1/sqrt(in)), B = 0) from its own numpy PCG64(seed) stream, so the other sites' init
+    draws are unchanged."""
+    if not getattr(comp_weights, "kv_source", False) or comp_weights.ratio != 1:
+        raise ValueError(f"comp_wkv needs a ratio-1 kv source layer, not layer {layer}")
+    din, dout = comp_weights.comp_wkv.m.shape
+    a = np.random.default_rng(seed).uniform(-1, 1, (din, rank)).astype(np.float32) / np.float32(math.sqrt(din))
+    lora.setdefault(layer, {})[COMP] = (mx.array(a), mx.zeros((rank, dout), dtype=mx.float32))
     return lora
 
 
@@ -164,12 +190,15 @@ def export_adapter(lora, directory, *, rank, alpha, base_identity, training=None
     """dsv41.adapter.save_adapter (spec) in numpy: adapter.safetensors (F32, sorted keys) + adapter_config.json; wide1
     format whenever the target set is not exactly {wq_a, wo_b}."""
     directory = Path(directory)
-    layers = sorted(lora)
+    layers = sorted(L for L, d in lora.items() if set(d) - {COMP})
+    comp = sorted(L for L, d in lora.items() if COMP in d)
     sites = sorted({s for d in lora.values() for s in d})
     targets = tuple(t for t in KNOWN_TARGETS if t in {TARGET_OF[s] for s in sites})
     if not {"wq_a", "wo_b"} <= set(targets) and "xexp" not in targets:
         raise ValueError("wide1 adapters hold wq_a and wo_b (or are an xexp per-expert adapter)")
     default = set(targets) == {"wq_a", "wo_b"}
+    if comp and not layers:
+        raise ValueError("a comp_wkv adapter also holds the wq_a / wo_b layers (the wide1 contract)")
     tensors = lora_to_tensors(lora)
     for k, t in tensors.items():
         if t.dtype != np.float32 or not np.isfinite(t).all():
@@ -190,6 +219,8 @@ def export_adapter(lora, directory, *, rank, alpha, base_identity, training=None
         config["targets"] = sorted(targets)
         if "wo_a" in targets:
             config["wo_a_groups"] = 8
+        if comp:
+            config["comp_wkv_layers"] = comp
         if "xexp" in targets:  # spec dsv41.adapter save_adapter 'per_expert_lora'
             config["per_expert_lora"] = {"rank": int(rank), "alpha": float(alpha),
                                          "experts": {str(L): sorted(int(e) for e in lora[L].get(block.XEXP, {}))
@@ -282,37 +313,186 @@ def verify_training_entries(dirs, allowed, boundary=36, check_sha=True):
     return {"per_entry": recs, "mix": mix, "allowed": sorted(f"{p}@{b[:12]}" for p, b in ok)}
 
 
-def load_entry(d, length=None):
+def load_entry(d, length=None, kv_ratio=1):
     """state.safetensors -> (h [S,4,D] bf16, pre [S,4] fp32, state dict) for the first `length` positions (a causal
-    prefix of an entry is the entry of that prefix)."""
+    prefix of an entry is the entry of that prefix). kv_ratio = the compress ratio of the kv source that wrote the
+    entry's kv0/kv1 (boundary 36: layer 20, ratio 1; boundary 20: layer 14, ratio 2): a prefix of n positions sees
+    n // ratio compressed rows. kv2 (selected) is never read (the first index source after the boundary re-selects;
+    boundary-20 entries store it EMPTY), and an empty kv3 (candidates; written before the candidate source, layer
+    20) loads as a [n, 0] array that layer 20 overwrites."""
     st = mx.load(str(Path(d) / "state.safetensors"))
     n = st["h"].shape[1] if length is None else length
     if n > st["h"].shape[1]:
         raise ValueError(f"{d}: entry has {st['h'].shape[1]} positions, need {n}")
-    state = {"shared_kv": [st["kv0"][0, :n]], "index_keys": [st["kv1"][0, :n]], "candidates": [st["kv3"][0, :n]],
+    if int(kv_ratio) < 1:
+        raise ValueError(f"kv_ratio {kv_ratio} < 1")
+    c = n // int(kv_ratio)
+    kv3 = st["kv3"]
+    cand = kv3[0, :n] if kv3.shape[1] else mx.zeros((n, 0), dtype=mx.uint8)
+    state = {"shared_kv": [st["kv0"][0, :c]], "index_keys": [st["kv1"][0, :c]], "candidates": [cand],
              "selected": [mx.zeros((n, 0), dtype=mx.int32)]}
     return st["h"][0, :n], st["pre"][0, :n].astype(mx.float32), state
 
 
+def spec_chain(cfg, layers, boundary, frozen_spec_layers):
+    """Validate the (boundary, frozen spec layers, core layers) chain of a Model against the pack config and return
+    {kv_ratio (of the entry's kv arrays), spec_kv_ratio (of the kv the core layers read)}. The spec layers must be
+    exactly boundary .. min(layers)-1 (forward-only prefix.layers port; no LoRA, no backward), none of them an Engram
+    layer (no Engram rows in an entry), and every core layer a ratio-1 consumer that block.Layer can run."""
+    layers, spec = tuple(int(L) for L in layers), tuple(int(L) for L in frozen_spec_layers)
+    if not layers or list(layers) != sorted(set(layers)):
+        raise ValueError(f"core layers must be distinct and ascending: {layers}")
+    if spec != tuple(range(int(boundary), layers[0])):
+        raise ValueError(f"frozen spec layers {spec} must be exactly boundary {boundary} .. {layers[0] - 1}")
+    ratios = cfg["compress_ratios"]
+    eng = set(cfg.get("engram_layer_ids", ()))
+    for L in spec:
+        if L in eng:
+            raise ValueError(f"spec layer {L} is an Engram layer: entries carry no Engram rows")
+        if ratios[L] < 1:
+            raise ValueError(f"spec layer {L} has compress ratio {ratios[L]} (needs a compressed-kv layer)")
+    for L in layers:
+        if ratios[L] != 1 or L in cfg["kv_source_layer_ids"] or L in eng:
+            raise ValueError(f"core layer {L} is not a ratio-1 consumer (kv source / engram / ratio {ratios[L]})")
+    srcs = [L for L in cfg["kv_source_layer_ids"] if L < int(boundary)]
+    if not srcs:
+        raise ValueError(f"no kv source before boundary {boundary}")
+    kv_ratio = int(ratios[srcs[-1]])
+    spec_src = [L for L in spec if L in cfg["kv_source_layer_ids"]]
+    spec_kv_ratio = int(ratios[spec_src[-1]]) if spec_src else kv_ratio
+    if spec_kv_ratio != 1:
+        raise ValueError(f"the core layers read ratio-{spec_kv_ratio} kv (last kv source before them is not ratio 1)")
+    return {"kv_ratio": kv_ratio, "spec_kv_ratio": spec_kv_ratio, "spec_kv_source": spec_src[-1] if spec_src else None}
+
+
 # ---------------------------------------------------------------------------------------------------------------- model
+BOUNDARY = 36
+STATE_KEYS = ("shared_kv", "index_keys", "candidates", "selected")
+
+
+class _CompLoRA:
+    """A spec layer's ratio-1 comp_wkv with its LoRA delta (block.lora_apply: the trainer's formula at every site);
+    records the rows it saw so the backward can re-run the compressor tail on them."""
+
+    def __init__(self, base, a, b, scale):
+        self.base, self.a, self.b, self.scale = base, a, b, scale
+        self.m, self.suh, self.svh = base.m, base.suh, base.svh
+        self.last_x = None
+
+    def __call__(self, x):
+        self.last_x = x
+        return block.lora_apply(self.base, x, self.a, self.b, self.scale)
+
+    def f32(self, x):
+        raise ValueError("comp_wkv LoRA is ratio-1 only (a pooled compressor has no hook)")
+
+
+def comp_tail(W, x, a, b, scale, cfg):
+    """prefix.layers.attention_row's ratio-1 shared_kv write as a function of the comp_wkv LoRA: lora_apply -> comp
+    norm -> rope at the compressed positions -> fp4 round trip (identity STE). Bit-identical to the spec forward's
+    st['shared_kv'] (tests/test_comp_wkv.py); its VJP is the comp_wkv gradient given d shared_kv."""
+    from .act_quant import quantize_activation
+    from .hc import rms_norm
+    from .prefix.layers import rope_pos
+    latent = rms_norm(block.lora_apply(W.comp_wkv if not isinstance(W.comp_wkv, _CompLoRA) else W.comp_wkv.base,
+                                       x, a, b, scale), W.comp_norm, cfg["rms_norm_eps"])
+    cpos = np.arange(latent.shape[0]) * W.ratio
+    return quantize_activation(rope_pos(latent, cpos, cfg, compressed=bool(W.ratio)), "fp4")
+
+
 class Model:
-    def __init__(self, pack, layers=LAYERS):
+    """The trainable suffix: frozen spec layers (boundary .. first core layer - 1; forward-only prefix.layers port,
+    no LoRA, no backward; the B20 arm runs layer 20 = kv source + index source + candidate source this way) followed
+    by the core block.Layer layers (LoRA, manual backward). Model(pack) is the round-0/1 model: layers 36-39 on
+    boundary-36 entries, no spec layer. Model(pack, layers=range(21, 40), boundary=20, frozen_spec_layers=(20,)) is
+    the B20 arm on boundary-20 entries (h/pre after layer 19; kv0/kv1 from layer 14 at ratio 2, empty kv2/kv3)."""
+
+    def __init__(self, pack, layers=LAYERS, boundary=BOUNDARY, frozen_spec_layers=()):
         pack = Path(pack)
         self.cfg = json.loads((pack / "config.json").read_text())["text_config"]
+        chain = spec_chain(self.cfg, layers, boundary, frozen_spec_layers)
+        self.boundary, self.kv_ratio = int(boundary), chain["kv_ratio"]
+        self.spec_kv_source = chain["spec_kv_source"]
         trunk = stq.quant_from_config(str(pack / "config.json"), "trunk_quant")
         expert = stq.quant_from_config(str(pack / "config.json"), "expert_quant")
-        self.layers = tuple(layers)
+        self.layers = tuple(int(L) for L in layers)
+        self.spec_layers = tuple(int(L) for L in frozen_spec_layers)
+        self.spec_weights = {}
+        if self.spec_layers:
+            from .prefix.layers import PrefixWeights  # the forward-only spec port (compressor, index keys, candidates)
+            self.spec_weights = {L: PrefixWeights(str(pack), L, self.cfg, trunk, expert) for L in self.spec_layers}
         self.weights = {L: LayerWeights(str(pack), L, self.cfg, trunk, expert) for L in self.layers}
         self.head = head_dense(str(pack / "model-globals.safetensors"), trunk)
         self.norm = stq.read_tensor(str(pack / "model-globals.safetensors"), "norm.weight")
         mx.eval(self.head, self.norm)
 
-    def forward(self, row, lora, scale, *, keep=True):
-        """Layers 36..39 on one row; returns (h39, pre39, saved per layer or None, state)."""
+    # ---- entry -> the first core layer's input (frozen spec layers run here, per row, forward-only)
+    def _comp_for(self, lora, scale):
+        """(a, b, scale) of a comp_wkv pair at the spec kv source, else None; a comp_wkv anywhere else is refused (a
+        core layer reads the compressed kv but writes none)."""
+        at = [L for L, d in lora.items() if isinstance(d, dict) and COMP in d]
+        if not at:
+            return None
+        if at != [self.spec_kv_source] or self.spec_weights[at[0]].ratio != 1:
+            raise ValueError(f"comp_wkv at {at}: only the ratio-1 spec kv source ({self.spec_kv_source}) takes it")
+        a, b = lora[at[0]][COMP]
+        return a, b, float(scale)
+
+    def _spec_forward(self, h, pre, st, n, comp=None):
+        """Run the frozen spec layers on one row's entry state (mutating st: a kv/index/candidate source overwrites
+        shared_kv / index_keys / selected / candidates; the incoming arrays are only the initial state). Deterministic
+        (expert-sorted per-row MoE, no atomics), no stores kept. Returns (h, pre) at the first core layer's input.
+        comp = (a, b, scale): the kv source's comp_wkv runs with that LoRA; its input rows land in st['comp_x']."""
+        from .prefix.layers import prefix_layer_group
+        hs, pres = [h], [pre]
+        for L in self.spec_layers:
+            W = self.spec_weights[L]
+            hook = _CompLoRA(W.comp_wkv, *comp) if comp is not None and L == self.spec_kv_source else None
+            if hook is not None:
+                W.comp_wkv = hook
+            try:
+                hs, pres, _idx = prefix_layer_group(W, hs, pres, [st], None)
+            finally:
+                if hook is not None:
+                    W.comp_wkv = hook.base
+            if hook is not None:
+                st["comp_x"] = hook.last_x
+            del _idx
+        h, pre = hs[0], pres[0]
+        mx.eval(h, pre, *[v for v in st.values()])
+        self._check_state(st, n)
+        return h, pre
+
+    def _check_state(self, st, n):
+        """What the core layers read after the spec layers: ratio-1 compressed kv for every position, one selection
+        row per position (a spec kv/index source wrote them; refuse a pass-through of the entry's kv arrays)."""
+        c = self.cfg
+        if st["shared_kv"].shape != (n, c["head_dim"]):
+            raise ValueError(f"shared_kv {st['shared_kv'].shape} != ({n}, {c['head_dim']}) after the spec layers")
+        if st["index_keys"].shape[0] != n or st["selected"].shape[0] != n or st["selected"].shape[1] == 0:
+            raise ValueError(f"index_keys {st['index_keys'].shape} / selected {st['selected'].shape} for {n} positions")
+        if st["candidates"].shape[0] != n or st["candidates"].shape[1] == 0:
+            raise ValueError(f"candidates {st['candidates'].shape}: the candidate source did not run")
+
+    def load_row(self, entry, n, comp=None):
+        """load_entry (with the entry's kv ratio) + the frozen spec layers. Returns (h, pre, state) with the state
+        values as one-element lists (the block.Layer per-row state layout). The twin of load_entry for callers that
+        feed Layer directly (ddiff_probe.logprobs_batched gets this as its T.load_entry)."""
         t0 = time.perf_counter()
-        h, pre, state = load_entry(row["entry"], len(row["input_ids"]) - 1)
+        h, pre, state = load_entry(entry, n, self.kv_ratio)
         mx.eval(h, pre, *state["shared_kv"], *state["index_keys"], *state["candidates"])
         block._tick("load_entry", t0)
+        if self.spec_layers:
+            t0 = time.perf_counter()
+            st = {k: v[0] for k, v in state.items()}
+            h, pre = self._spec_forward(h, pre, st, n, comp)
+            state = {k: [st[k]] for k in STATE_KEYS + (("comp_x",) if "comp_x" in st else ())}
+            block._tick("spec_layers", t0)
+        return h, pre, state
+
+    def forward(self, row, lora, scale, *, keep=True):
+        """Spec layers + core layers on one row; returns (h_last, pre_last, saved per core layer or None, state)."""
+        h, pre, state = self.load_row(row["entry"], len(row["input_ids"]) - 1, self._comp_for(lora, scale))
         hs, pres, saved = [h], [pre], {}
         for L in self.layers:
             layer = Layer(self.weights[L], scale, keep_ffn_side=keep)
@@ -322,21 +502,43 @@ class Model:
             hs, pres = outs, nxt
         return hs[0], pres[0], saved, state
 
+    def _load_rows(self, rows, comp=None):
+        """Per-row entry load + spec layers, then the per-row states merged into the layer-major state layout."""
+        hs, pres, states = [], [], []
+        for r in rows:
+            h, pre, st = self.load_row(r["entry"], len(r["input_ids"]) - 1, comp)
+            hs.append(h)
+            pres.append(pre)
+            states.append(st)
+        state = {k: [st[k][0] for st in states] for k in STATE_KEYS + (("comp_x",) if comp is not None else ())}
+        mx.eval(*hs, *pres)
+        return hs, pres, state
+
+    def logprobs_batched(self, rows, lora, scale):
+        """Forward-only twin of rows_grads (layer-major core layers, the rows share each layer's expert decode), ending
+        in row_head_tokens with a zero cotangent; per-token log-probs in row order. Callers check its first batch
+        against logprob (max abs diff <= 1e-4) before trusting it (ddiff_probe.run_pass's parity rule)."""
+        hs, pres, state = self._load_rows(rows, self._comp_for(lora, scale))
+        for L in self.layers:
+            layer = Layer(self.weights[L], scale, keep_ffn_side=False)
+            hs, pres, _store = layer.forward(hs, pres, lora[L], state)
+            del _store
+        out = []
+        for i, r in enumerate(rows):
+            nll, _, _, _, _ = row_head_tokens(hs[i], pres[i], self.norm, self.cfg["rms_norm_eps"], r["input_ids"],
+                                              r["loss_start"], self.head, lambda x: np.zeros_like(x))
+            out.append(-nll)
+        return out
+
     def rows_grads(self, rows, lora, scale, token_scale_fns):
         """Layer-major sub-batch: the rows go through each layer together (one expert read/decode serves them all),
         the head runs per row, then the backward runs layer by layer with per-row (unsummed) grads. Returns
         [(grads, info)] in row order; the caller folds them in that order (D19), so the result is the row-at-a-time
-        computation."""
-        hs, pres, states = [], [], []
-        t0 = time.perf_counter()
-        for r in rows:
-            h, pre, st = load_entry(r["entry"], len(r["input_ids"]) - 1)
-            hs.append(h)
-            pres.append(pre)
-            states.append(st)
-        state = {k: [st[k][0] for st in states] for k in ("shared_kv", "index_keys", "candidates", "selected")}
-        mx.eval(*hs, *pres)
-        block._tick("load_entry", t0)
+        computation. The spec layers run per row inside load_row before the core layers."""
+        comp = self._comp_for(lora, scale)
+        hs, pres, state = self._load_rows(rows, comp)
+        if comp is not None:  # the consumer layers' backward sums d shared_kv here (fp32, one per row)
+            state["d_shared_kv"] = [mx.zeros(kv.shape, dtype=mx.float32) for kv in state["shared_kv"]]
         saved, routes = {}, [dict() for _ in rows]
         for L in self.layers:
             layer = Layer(self.weights[L], scale)
@@ -363,16 +565,34 @@ class Model:
             for i, g in enumerate(rg):
                 per[i][L] = g
             del saved[L]
+        if comp is not None:  # comp_wkv: the compressor tail's VJP given d shared_kv summed over layers 39 .. 21
+            t0 = time.perf_counter()
+            for i in range(len(rows)):
+                per[i].setdefault(self.spec_kv_source, {})[COMP] = self._comp_grads(comp, state["comp_x"][i],
+                                                                                     state["d_shared_kv"][i])
+            self.last_d_shared_kv = state.pop("d_shared_kv")  # per-row fp32 (tests; KV-path share of the gradient)
+            block._tick("bwd_comp_wkv", t0)
         flips = block.STATS["route_flips_recompute"] - flips0
         for info in infos:
             info["route_flips_recompute"] = flips
         return list(zip(per, infos))
 
+    def _comp_grads(self, comp, x, dkv):
+        """(d a, d b) fp32 of the comp_wkv pair for one row: VJP of comp_tail with the summed d shared_kv cast once to
+        the kv's dtype (as core_backward casts its window gradient once). L20's own attention over the rows it just
+        wrote is NOT on this path (the spec layer has no backward): the gradient is the consumers' 21..39 term."""
+        a, b, sc = comp
+        W = self.spec_weights[self.spec_kv_source]
+        x = mx.stop_gradient(x)
+        out, (da, db) = mx.vjp(lambda a_, b_: comp_tail(W, x, a_, b_, sc, self.cfg), [a, b],
+                               [dkv.astype(mx.bfloat16)])
+        mx.eval(da, db)
+        return da.astype(mx.float32), db.astype(mx.float32)
+
     def routing(self, row, lora, scale):
         """Forward-only routing dump (DESIGN_CAPACITY_RUN_v2 2): per layer (route indices [S, top_k] int16, route weights
         [S, top_k] fp32) as Layer.forward computes them; no store is kept."""
-        h, pre, state = load_entry(row["entry"], len(row["input_ids"]) - 1)
-        mx.eval(h, pre, *state["shared_kv"], *state["index_keys"], *state["candidates"])
+        h, pre, state = self.load_row(row["entry"], len(row["input_ids"]) - 1, self._comp_for(lora, scale))
         hs, pres, out = [h], [pre], {}
         for L in self.layers:
             layer = Layer(self.weights[L], scale, keep_ffn_side=False)
@@ -389,6 +609,8 @@ class Model:
         return -nll
 
     def row_grads(self, row, lora, scale, token_scale_fn):
+        if self._comp_for(lora, scale) is not None:
+            raise ValueError("row_grads has no comp_wkv backward: use rows_grads")
         h39, pre39, saved, state = self.forward(row, lora, scale)
         t0 = time.perf_counter()
         nll, nll_sum, dh, dpre, cot = row_head_tokens(h39, pre39, self.norm, self.cfg["rms_norm_eps"],

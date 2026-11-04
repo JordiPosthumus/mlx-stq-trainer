@@ -104,15 +104,31 @@ def _overlap_add(locals_, query_chunk, width, length):
     return blocks.reshape(nb * query_chunk, dim)[width - 1:width - 1 + length]
 
 
+def _compressed_grad(ds, p, qt, dy, sel, n_rows, scale):
+    """d compressed [n_rows, D] fp32 for one tile: the selected columns of ds / p (both K and V uses), placed at their
+    compressed row (each query's selected rows are distinct; pads go to a dropped dummy column) and contracted over
+    (query, head) by one matmul - no scatter-add, so the sum order is fixed (deterministic on the GPU)."""
+    qc, heads, ks = ds.shape
+    col = mx.broadcast_to(mx.where(sel >= 0, sel, n_rows)[:, None, :], (qc, heads, ks))
+    dense = []
+    for v in (ds, p):
+        d = mx.put_along_axis(mx.zeros((qc, heads, n_rows + 1), dtype=mx.float32), col, v, axis=-1)
+        dense.append(d[..., :n_rows].reshape(qc * heads, n_rows))
+    dim = qt.shape[-1]
+    return (dense[0].T @ qt.reshape(qc * heads, dim)) * scale + dense[1].T @ dy.reshape(qc * heads, dim)
+
+
 def core_backward(cot, q, window, compressed, selected, sink, window_size, query_chunk=16, need_window=True,
-                  deterministic=True):
-    """Manual VJP (the spec's sparse_attention_backward). Returns (dq [q.dtype], dwindow [window.dtype] or None).
+                  deterministic=True, need_compressed=False):
+    """Manual VJP (the spec's sparse_attention_backward). Returns (dq [q.dtype], dwindow [window.dtype] or None), plus
+    d compressed [C, D] fp32 (NOT cast: the caller sums it over consumer layers and casts once) when need_compressed.
     deterministic (P1.6): window-key gradients as per-tile dense bands + a fixed-order overlap-add (no float atomics);
     False keeps the spec-shaped scatter-add (GPU atomics, order-dependent) for comparison."""
     length = window.shape[0]
     width = min(window_size, length)
     span = -(-(query_chunk + width - 1) // query_chunk) * query_chunk
     raw_grad = mx.zeros(window.shape, dtype=mx.float32) if need_window and not deterministic else None
+    dcomp = mx.zeros((compressed.shape[0], compressed.shape[-1]), dtype=mx.float32) if need_compressed else None
     bands = []
     dq_parts = []
     scale = 1.0 / math.sqrt(q.shape[-1])
@@ -126,6 +142,11 @@ def core_backward(cot, q, window, compressed, selected, sink, window_size, query
         ds = p * (dp - expectation)
         dq_parts.append(((ds @ keys) * scale).astype(q.dtype))
         live = [dq_parts[-1]]
+        if need_compressed and selected.shape[-1]:
+            w = wi.shape[-1]  # keys = the window's gathered columns, then the selected compressed rows
+            dcomp = dcomp + _compressed_grad(ds[..., w:], p[..., w:], qt, dy, selected[start:end],
+                                             compressed.shape[0], scale)
+            live.append(dcomp)
         if need_window:
             dk = (ds.transpose(0, 2, 1) @ qt) * scale + p.transpose(0, 2, 1) @ dy  # [Qc, K, D]
             if deterministic:
@@ -137,10 +158,11 @@ def core_backward(cot, q, window, compressed, selected, sink, window_size, query
         mx.eval(*live)
     dq = mx.concatenate(dq_parts, axis=0)
     if not need_window:
-        return dq, None
+        return (dq, None, dcomp) if need_compressed else (dq, None)
     if deterministic:
         raw_grad = _overlap_add(bands, query_chunk, width, length)
-    return dq, raw_grad.astype(window.dtype)
+    dwin = raw_grad.astype(window.dtype)
+    return (dq, dwin, dcomp) if need_compressed else (dq, dwin)
 
 
 # ---------- indexer selection (consumer layers: candidates restrict the scores) ----------
