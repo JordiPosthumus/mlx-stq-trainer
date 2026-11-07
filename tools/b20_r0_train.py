@@ -45,7 +45,7 @@ above, byte-for-byte the B20 behaviour): data = POSITIVE-ONLY groups (r0_train.l
 'repair_t2', anything else refused, incl. the builder's 'test_only'); M = EVERY supervised token (the whole Turn-2
 response incl. EOS), cotangent 1/|M| (sft_diff_scale on an all-true mask); no negatives, no diff mask. PREREG_RT
 (fail closed): same sites / layers / rank / alpha / gps / rpp / seeds as PREREG, variant RT1-Q (no comp_wkv) or RT1-KV
-(--comp-wkv), lr in {5e-5, 1e-4}, 2 epochs = 2 * ceil(G / 4) steps, ckpts at 0.5/1/1.5/2 epochs, reads at epochs 1 and
+(--comp-wkv) [or RT1-P, the q+o pilot: wq_a/wq_b/wo_b, r16 / alpha 32, lr 5e-5 only, no comp_wkv; PREREG_RT variant_lora], lr in {5e-5, 1e-4}, 2 epochs = 2 * ceil(G / 4) steps, ckpts at 0.5/1/1.5/2 epochs, reads at epochs 1 and
 2 (+ step 0), 60 <= G <= 400 groups; the judged checkpoint is chosen IN CODE by rt_judged (drift guard on the held-out
 rows' mean c_full, threshold -0.015 nats/token: E2 if within, else E1) and written to JUDGED with the reason. Reads add
 the measurement-only repair held-out set (--repair-heldout, strata ho_solve / ho_fail; tasks disjoint from training):
@@ -102,7 +102,12 @@ PREREG_RT = {"objective": "sft_full", "layers": [21, 39], "boundary": 20, "froze
              "drift_max": -0.015, "min_groups": 60, "max_groups": 400, "strata": ("repair_t2",),
              "heldout_strata": ("ho_solve", "ho_fail"), "train_subset_groups": PREREG["train_subset_groups"],
              "train_subset_seed": PREREG["train_subset_seed"], "heldout_groups": PREREG["heldout_groups"],
-             "perm_n": 20000, "perm_seed": 20261107}
+             "perm_n": 20000, "perm_seed": 20261107,
+             # 2026-11-07 kforge plan Step 3 (Jason "Yes"): the q+o repair pilot. Its own sites / rank / alpha / lr; every
+             # other PREREG_RT item (layers, gps, rpp, seeds, epochs, ckpts, reads, judge) is shared. RT1-Q / RT1-KV keep
+             # the 8-site r64/a128 PREREG values (variant_lora has no entry for them).
+             "variant_lora": {"RT1-P": {"sites": "wq_a,wq_b,wo_b", "rank": 16, "alpha": 32.0, "lr_choices": (5e-5,)}}}
+PREREG_RT["variants"] = PREREG_RT["variants"] + tuple(PREREG_RT["variant_lora"])
 EOS = 1
 DDIFF_DEFAULT = Path.home() / "Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge/tools/round1/ddiff_probe.py"
 
@@ -859,7 +864,7 @@ def parse_args(argv=None):
                     help="section 13.3: no reads in the trainer; READ_REQUESTs for tools/b20_offpath_read.py")
     ap.add_argument("--objective", choices=("sft_diff", "sft_full"), default="sft_diff",
                     help="sft_full = repair-trajectory SFT (PREREG_RT); default = B20 exactly")
-    ap.add_argument("--variant", default=None, help="sft_full only: RT1-Q (no comp_wkv) or RT1-KV (--comp-wkv)")
+    ap.add_argument("--variant", default=None, help="sft_full only: RT1-Q (no comp_wkv), RT1-KV (--comp-wkv) or RT1-P (q+o pilot: wq_a,wq_b,wo_b r16 a32, lr 5e-5)")
     ap.add_argument("--repair-heldout", default=None, help="sft_full only: rt-ho.rows.jsonl (measurement-only read)")
     ap.add_argument("--repair-heldout-sha", default=None, help="sha256 of --repair-heldout (pre-registered)")
     ap.add_argument("--lora-round", choices=block.LORA_ROUNDS, default="trainer",
@@ -883,8 +888,9 @@ def check_prereg_rt(a):
         raise SystemExit(f"--objective sft_full needs --variant in {PREREG_RT['variants']}")
     if (a.variant == "RT1-KV") != bool(a.comp_wkv):
         raise SystemExit(f"--variant {a.variant} and --comp-wkv {a.comp_wkv} disagree (RT1-KV <=> --comp-wkv)")
-    if a.lr not in PREREG_RT["lr_choices"]:
-        raise SystemExit(f"--lr must be one of {PREREG_RT['lr_choices']} (pre-registered)")
+    lrs = PREREG_RT["variant_lora"].get(a.variant, {}).get("lr_choices", PREREG_RT["lr_choices"])
+    if a.lr not in lrs:
+        raise SystemExit(f"--lr must be one of {lrs} for --variant {a.variant} (pre-registered)")
     if a.trim_tail or a.stream or a.offpath_reads:
         raise SystemExit("--trim-tail / --stream / --offpath-reads are B20 speedups; refused for the RT variant")
     if a.pilot:
@@ -930,11 +936,28 @@ def build_model(pack):
     return T.Model(pack, **model_spec())
 
 
-def model_sites():
-    sites = tuple(s for s in block.SITES if s in PREREG["sites"].split(","))
-    if len(sites) != 8:
-        raise SystemExit(f"sites {sites} != the 8 pre-registered sites")
+def lora_cfg(a=None):
+    """(sites csv, rank, alpha) of the run: PREREG_RT variant_lora for an sft_full variant that has an entry (RT1-P),
+    else the B20 PREREG values (B20, RT1-Q, RT1-KV)."""
+    v = (PREREG_RT["variant_lora"].get(getattr(a, "variant", None), {})
+         if getattr(a, "objective", "sft_diff") == "sft_full" else {})
+    return v.get("sites", PREREG["sites"]), int(v.get("rank", PREREG["rank"])), float(v.get("alpha", PREREG["alpha"]))
+
+
+def model_sites(a=None):
+    want = lora_cfg(a)[0].split(",")
+    sites = tuple(s for s in block.SITES if s in want)
+    if len(sites) != len(want):
+        raise SystemExit(f"sites {sites} != the {len(want)} pre-registered sites {want}")
     return sites
+
+
+class _CkArgs:
+    """rank / alpha / objective written into every exported adapter_config (R0.save_ckpt -> T.export_adapter)."""
+
+    def __init__(self, a=None):
+        _, self.rank, self.alpha = lora_cfg(a)
+        self.objective = getattr(a, "objective", "sft_diff")
 
 
 def lora_from_file(path, model, sites, comp_wkv, label="--init"):
@@ -950,14 +973,15 @@ def lora_from_file(path, model, sites, comp_wkv, label="--init"):
     return lora
 
 
-def check_rank(lora, b_zero):
+def check_rank(lora, b_zero, rank=None):
+    rank = PREREG["rank"] if rank is None else rank
     tl = T.lora_to_tensors(lora)
     if b_zero and any(np.any(v) for k, v in tl.items() if k.endswith("lora_b")):
         raise SystemExit("init B != 0")
     for k, v in tl.items():
         r = v.shape[1] if k.endswith("lora_a") else v.shape[0]
-        if r != PREREG["rank"]:
-            raise SystemExit(f"init {k}: rank {r} != {PREREG['rank']}")
+        if r != rank:
+            raise SystemExit(f"init {k}: rank {r} != {rank}")
 
 
 def prepare(a, dd, idx, work, train_missing_ok=False):
@@ -1041,21 +1065,22 @@ def write_read_request(d, step, a, out, ds, init_sha, allowed, chip):
 
 def draw_or_load_init(a, model, sites, out):
     """A fresh seeded init (B = 0) written to <out>/init.safetensors, or --init re-read (same layers x sites, B = 0)."""
+    rank = lora_cfg(a)[1]
     if a.init is None:
-        lora = T.init_lora(model.weights, model.layers, sites, PREREG["rank"], PREREG["seed"])
+        lora = T.init_lora(model.weights, model.layers, sites, rank, PREREG["seed"])
         if a.comp_wkv:  # PLAN_B20 section 12: comp_wkv at L20 (own PCG64 stream: the 8-site draws are unchanged)
             lora = T.init_comp_lora(lora, model.spec_weights[model.spec_kv_source], model.spec_kv_source,
-                                    PREREG["rank"], PREREG["seed"])
+                                    rank, PREREG["seed"])
         path = out / "init.safetensors"
         sha = T.save_tensors(T.lora_to_tensors(lora), path)
-        src = {"source": "fresh", "seed": PREREG["seed"], "rank": PREREG["rank"], "drawn_by": "stqtrain.init_lora",
+        src = {"source": "fresh", "seed": PREREG["seed"], "rank": rank, "drawn_by": "stqtrain.init_lora",
                "comp_wkv": ([model.spec_kv_source] if a.comp_wkv else []),
                "comp_drawn_by": ("stqtrain.init_comp_lora (own PCG64(seed) stream)" if a.comp_wkv else None)}
     else:
         lora = lora_from_file(a.init, model, sites, a.comp_wkv)
         path, sha = Path(a.init), T.file_sha256(a.init)
         src = {"source": "file", "path": str(path)}
-    check_rank(lora, b_zero=True)
+    check_rank(lora, b_zero=True, rank=rank)
     return lora, sha, dict(src, path=str(path))
 
 
@@ -1096,7 +1121,7 @@ def _main(argv=None):
     out.mkdir(parents=True, exist_ok=bool(a.resume))
     log = lambda rec: R0.log(out, rec)  # noqa: E731
     env = benchlib.environment(TREE)
-    sites = model_sites()
+    sites = model_sites(a)
     base_identity = json.loads(Path(a.base_identity).read_text())["base_identity"]
     t0 = time.perf_counter()
     model = build_model(a.pack)
@@ -1139,7 +1164,8 @@ def _main(argv=None):
         trec = T.verify_training_entries(sorted({str(r["entry"]) for r in rows + hrows + ds.rho_rows}), allowed,
                                          boundary=model.boundary)
     lora, init_sha, init_src = draw_or_load_init(a, model, sites, out)
-    scale = PREREG["alpha"] / PREREG["rank"]
+    _, rank_, alpha_ = lora_cfg(a)
+    scale = alpha_ / rank_
     opt = T.new_opt(T.lora_to_tensors(lora))
     resume_step = 0
     if a.resume:
@@ -1153,6 +1179,7 @@ def _main(argv=None):
         if rst.get("init_sha256") not in (None, init_sha):
             raise SystemExit("resume: checkpoint init_sha256 differs from --init")
         lora = lora_from_file(rdir / "adapter" / "adapter.safetensors", model, sites, a.comp_wkv, label="--resume")
+        check_rank(lora, b_zero=False, rank=rank_)
         ot = T.load_tensors(rdir / "optimizer.safetensors")
         keys = set(T.lora_to_tensors(lora))
         if set(ot) != {f"m.{k}" for k in keys} | {f"v.{k}" for k in keys}:
@@ -1187,7 +1214,7 @@ def _main(argv=None):
             "ddiff_probe": {"path": str(Path(a.ddiff_probe).resolve()), "sha256": T.file_sha256(a.ddiff_probe)},
             "t_load_s": time.perf_counter() - t0}
     if rt:
-        meta["rt"] = {"variant": a.variant, "read_steps": list(read_steps), "e1": e1, "e2": e2,
+        meta["rt"] = {"variant": a.variant, "rank": rank_, "alpha": alpha_, "read_steps": list(read_steps), "e1": e1, "e2": e2,
                       "drift_max": PREREG_RT["drift_max"], "repair_heldout": ds.rho_rec}
     if fast_on:  # fast path (absent = the original run.json)
         meta["fast"] = dict(fast_on)
@@ -1206,7 +1233,7 @@ def _main(argv=None):
          "perm_sha256": ds.perm_sha, "init_sha256": init_sha, "ref_reused": reused, "masked_tokens_per_epoch": masked_per_epoch})
 
     ck_state = {"init_sha256": init_sha, "arm": a.arm, "data_sha256": ds.dsha, "mode": mode}
-    ck_args = _ArgsRT() if rt else _Args()
+    ck_args = _CkArgs(a)
     if rt:
         ck_state["variant"] = a.variant
     if a.lora_round != "trainer":
@@ -1218,7 +1245,7 @@ def _main(argv=None):
             if s_ <= resume_step and f.exists():
                 drift[s_] = json.loads(f.read_text())["drift"]
     if a.offpath_reads:  # the reader runs the step-0 read and its exact-zero check on the exported init
-        d0 = R0.save_ckpt(out, 0, lora, opt, dict(step=0, epoch=0, **ck_state, init_export=True), _Args(), base_identity)
+        d0 = R0.save_ckpt(out, 0, lora, opt, dict(step=0, epoch=0, **ck_state, init_export=True), ck_args, base_identity)
         write_read_request(d0, 0, a, out, ds, init_sha, allowed, chip)
         log({"event": "read_request", "step": 0, "ckpt": str(d0)})
     elif a.resume:  # the original run did the step-0 read; its train masked NLL is the drop baseline

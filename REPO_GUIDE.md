@@ -269,9 +269,12 @@ The backward is unchanged (astype passes the cotangent through), so sushi-mode g
 same cotangent. B = 0 gives the same bits in both modes, so scale-0 references (`--ref-dir`) stay valid. A sushi run
 records `lora_round` in run.json and every ckpt state.json; `--resume` refuses a mode that differs from the original run.
 
-**Gap.** PREREG_RT still admits only the 8-site r64/alpha-128 RT1-Q / RT1-KV variants. The pilot config (wq_a, wq_b,
-wo_b; r16 / alpha 32; lr 5e-5; no shexp, no comp_wkv) runs today only through `tools/rt_fastpath_check.py`; a training
-run needs a pre-registered pilot variant in PREREG_RT (sites / rank / alpha / init) first.
+**Pilot variant RT1-P (2026-11-07).** PREREG_RT `variant_lora` registers the q+o pilot: `--objective sft_full --variant
+RT1-P --lr 5e-5` = wq_a, wq_b, wo_b of layers 21-39, rank 16, alpha 32 (scale 2), no shexp, no comp_wkv (--comp-wkv is
+refused), every other PREREG_RT item shared (gps 4, rpp 2, seeds 1031, 2 epochs, ckpts 0.5/1/1.5/2, reads at epochs 1/2,
+rt_judged). `lora_cfg(a)` is the one place sites / rank / alpha are chosen (init, scale, check_rank, exported
+adapter_config via `_CkArgs`); B20, RT1-Q and RT1-KV keep the 8-site r64/a128 values. run.json `rt` records rank/alpha.
+A resume from a checkpoint of another variant is refused (init_sha256). Tests: tests/test_rt_sft_full.py `rt1p`.
 
 **Exactness check (M5, not run).** `tools/rt_fastpath_check.py` runs one step's `step_grads` on the first ROWS (4) groups
 of the RT data permutation, pilot config, synthetic adapter (init_lora A, B ~ N(0, 2e-3); or `ADAPTER=<dir>`), and

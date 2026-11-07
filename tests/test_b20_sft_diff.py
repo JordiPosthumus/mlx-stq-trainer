@@ -466,7 +466,8 @@ class FakeB20:
         g = {k: (-np.float32(scale) * np.float32(cu) * self._v[k]).astype(np.float32) if k.endswith("lora_b")
              else np.zeros(P[k].shape, np.float32) for k in P}
         FakeB20.calls.append(row["role"])
-        return T.tensors_to_lora(g, self.layers, SITES8), {"logp": logp, "nll_sum": float(-logp.sum()), "cot": cot,
+        sites = tuple(x for x in SITES8 if x in lora[self.layers[0]])  # the adapter's own sites (RT1-P: 3)
+        return T.tensors_to_lora(g, self.layers, sites), {"logp": logp, "nll_sum": float(-logp.sum()), "cot": cot,
                                                             "route_flips_recompute": 0}
 
     def rows_grads(self, rows, lora, scale, fns):

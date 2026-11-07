@@ -284,3 +284,62 @@ def test_main_rt_resume_matches_uninterrupted_run(tmp_path, monkeypatch):
     jf = json.loads((full / "RT_JUDGED.json").read_text())
     assert j["drift"] == jf["drift"] and (j["step"], j["label"]) == (jf["step"], jf["label"])
     assert Path(j["ckpt"]).exists() and (tmp_path / "r2" / "JUDGED").read_text().strip() == j["ckpt"]
+
+
+# ------------------------------------------------------------------------------------------------ RT1-P (q+o pilot)
+def test_rt1p_prereg_sites_rank_alpha_lr():
+    P = B.PREREG_RT
+    assert P["variants"] == ("RT1-Q", "RT1-KV", "RT1-P")
+    assert P["variant_lora"] == {"RT1-P": {"sites": "wq_a,wq_b,wo_b", "rank": 16, "alpha": 32.0, "lr_choices": (5e-5,)}}
+    a = B.parse_args(_argv(**{"--variant": "RT1-P"}))
+    assert B.check_prereg(a) == (None, None, None, "FULL")
+    assert B.lora_cfg(a) == ("wq_a,wq_b,wo_b", 16, 32.0) and B.model_sites(a) == ("wq_a", "wq_b", "wo_b")
+    ck = B._CkArgs(a)
+    assert (ck.rank, ck.alpha, ck.objective) == (16, 32.0, "sft_full")
+    for argv in (_argv(**{"--variant": "RT1-P", "--lr": "1e-4"}), _argv(**{"--variant": "RT1-P"}) + ["--comp-wkv"]):
+        with pytest.raises(SystemExit):
+            B.check_prereg(B.parse_args(argv))
+    # RT1-Q / RT1-KV / B20 keep the 8-site r64 a128 values
+    q = B.parse_args(_argv())
+    assert B.lora_cfg(q) == (B.PREREG["sites"], 64, 128.0) and len(B.model_sites(q)) == 8
+    assert B.lora_cfg(None) == (B.PREREG["sites"], 64, 128.0) and len(B.model_sites()) == 8
+    b20 = B.parse_args(_argv(**{"--objective": None, "--variant": "RT1-P", "--repair-heldout": None,
+                                "--repair-heldout-sha": None, "--lr": "1e-4"}))
+    assert B.lora_cfg(b20) == (B.PREREG["sites"], 64, 128.0)  # a stray --variant never changes a B20 run's adapter
+
+
+def test_main_rt1p_end_to_end_exports_the_pilot_adapter(tmp_path, monkeypatch):
+    import test_b20_sft_diff as H
+    H._patch(monkeypatch)
+    out = tmp_path / "run"
+    argv = _rt_setup(tmp_path)
+    argv[argv.index("RT1-Q")] = "RT1-P"
+    B.main(argv + ["--out", str(out)])
+    run = json.loads((out / "run.json").read_text())
+    assert run["sites"] == ["wq_a", "wq_b", "wo_b"] and run["rt"]["variant"] == "RT1-P"
+    assert (run["rt"]["rank"], run["rt"]["alpha"]) == (16, 32.0) and run["init"]["rank"] == 16
+    for s in ("step-000008", "step-000030"):
+        d = out / "ckpt" / s / "adapter"
+        cfg = json.loads((d / "adapter_config.json").read_text())
+        assert (cfg["rank"], cfg["alpha"]) == (16, 32.0) and cfg["adapter_layers"] == list(range(21, 40))
+        t = T.load_tensors(d / "adapter.safetensors")
+        assert len(t) == 19 * 3 * 2
+        assert all(any(f".{x}." in k for x in ("wq_a", "wq_b", "wo_b")) for k in t), sorted(t)[:4]
+        assert all((v.shape[1] if k.endswith("lora_a") else v.shape[0]) == 16 for k, v in t.items())
+    t30 = T.load_tensors(out / "ckpt" / "step-000030" / "adapter" / "adapter.safetensors")
+    assert any(np.any(v) for k, v in t30.items() if k.endswith("lora_b"))
+
+
+def test_main_rt1p_resume_refuses_an_rt1q_checkpoint(tmp_path, monkeypatch):
+    import test_b20_sft_diff as H
+    H._patch(monkeypatch)
+    argv = _rt_setup(tmp_path)
+    q = tmp_path / "q"
+    B.main(argv + ["--out", str(q)])
+    H._patch(monkeypatch)
+    p_argv = list(argv)
+    p_argv[p_argv.index("RT1-Q")] = "RT1-P"
+    with pytest.raises(SystemExit) as ei:
+        B.main(p_argv + ["--out", str(tmp_path / "p"), "--resume", str(q / "ckpt" / "step-000015"), "--resume-run", str(q)])
+    print("refusal:", ei.value)
+    assert "init_sha256" in str(ei.value) or "do not match" in str(ei.value)
