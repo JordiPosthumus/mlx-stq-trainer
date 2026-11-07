@@ -89,13 +89,13 @@ def _argv(**over):
 def test_prereg_constants_and_argument_checks():
     assert B.PREREG["rank"] == 64 and B.PREREG["alpha"] == 128.0 and B.PREREG["groups_per_step"] == 4
     assert B.PREREG["rows_per_pass"] == 2 and B.PREREG["data_seed"] == 1031 and B.PREREG["seed"] == 1031
-    assert B.PREREG["steps"] == 224 and B.PREREG["ckpt_steps"] == (56, 112, 168, 224) and B.PREREG["judged"] == 224
+    assert B.PREREG["steps"] == 224 and B.PREREG["ckpt_steps"] == (56, 112, 168, 224) and B.PREREG["judged"] == 112  # PLAN_B20 s14.1 (REVIEW2 F1): this test had frozen the stale 224
     assert B.PREREG["layers"] == [21, 39] and B.PREREG["boundary"] == 20 and B.PREREG["frozen_spec_layers"] == [20]
     assert B.PREREG["sites"].split(",") == ["wq_a", "wq_b", "wkv", "wo_a", "wo_b", "w1", "w2", "w3"]
     assert B.PREREG["ctx_train"] == 10 and B.PREREG["ctx_read"] == 5 and B.PREREG["pilot_steps"] == 16
     spec = B.model_spec()
     assert list(spec["layers"]) == list(range(21, 40)) and spec["boundary"] == 20 and spec["frozen_spec_layers"] == (20,)
-    assert B.check_prereg(B.parse_args(_argv())) == (224, (56, 112, 168, 224), 224, "FULL")
+    assert B.check_prereg(B.parse_args(_argv())) == (224, (56, 112, 168, 224), 112, "FULL")  # s14.1: judged 112
     assert B.check_prereg(B.parse_args(_argv(**{"--lr": "3e-4"})))[0] == 224
     assert B.check_prereg(B.parse_args(_argv() + ["--pilot"])) == (16, (16,), 16, "PILOT")
     assert B.check_prereg(B.parse_args(_argv() + ["--smoke", "--max-steps", "1"])) == (1, (), 1, "SMOKE")

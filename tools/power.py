@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import time
 
 
 def _run(args):
@@ -54,3 +55,25 @@ def midrun(rec=None, *, stop_pct=15):
     if r["battery_pct"] is not None and r["battery_pct"] < stop_pct:
         return f"battery {r['battery_pct']}% < {stop_pct}%"
     return None
+
+
+def recharge_pause(log, *, pause_pct=25, resume_pct=60, poll_s=60, max_s=6 * 3600, rec_fn=None, sleep=time.sleep):
+    """2026-11-05: on AC the M5 Max's 94 W adapter does not cover a full-GPU fp32 training step (84% -> 17% over ~10 h
+    of b20-main, then a power stop at 14%). Between steps: when on AC with battery < pause_pct, wait (GPU idle) until
+    battery >= resume_pct, the Mac drops to battery, or max_s passes; midrun() then decides as before. Returns the
+    seconds paused (0.0 when no pause)."""
+    rf = rec_fn or record
+    r = rf()
+    if not r["has_battery"] or not r["on_ac"] or r["battery_pct"] is None or r["battery_pct"] >= pause_pct:
+        return 0.0
+    t0 = time.time()
+    log({"event": "power_pause", "battery_pct": r["battery_pct"], "adapter_watts": r["adapter_watts"],
+         "resume_pct": resume_pct})
+    while True:
+        sleep(poll_s)
+        r = rf()
+        if not r["on_ac"] or r["battery_pct"] is None or r["battery_pct"] >= resume_pct or time.time() - t0 > max_s:
+            break
+    waited = time.time() - t0
+    log({"event": "power_resume", "battery_pct": r["battery_pct"], "on_ac": r["on_ac"], "paused_s": waited})
+    return waited
