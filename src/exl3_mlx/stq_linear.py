@@ -25,11 +25,28 @@ def _check(x, k, nout, suh, svh):
         raise ValueError("input must be float16, bfloat16 or float32")
 
 
+# b20fast instrumentation / precision experiment (both default None = the code path below is the original one):
+#   PROBE: callable(tag, a, b) told the arrays that enter each GEMM (records dtypes/shapes only; never evaluates).
+#   GEMM_DTYPE: mx.float16 / mx.bfloat16 -> the PRECISION VARIANT (NOT exact; never adopted): the GEMM inputs are cast to
+#   that dtype (MLX accumulates in fp32 inside the kernel but rounds the GEMM OUTPUT to that dtype), Hadamard stays fp32.
+PROBE = None
+GEMM_DTYPE = None
+
+
 def stq_base(x: mx.array, m: mx.array, suh: mx.array, svh: mx.array, *, transpose: bool = False) -> mx.array:
     """The spec's exl3_base with an already-decoded M [in, out] (any float dtype; computed in fp32)."""
     left, right = (svh, suh) if transpose else (suh, svh)
     xh = hadamard128(x.astype(mx.float32) * left.astype(mx.float32))
+    if GEMM_DTYPE is not None:  # precision variant only
+        w = m.astype(GEMM_DTYPE)
+        a, b = xh.astype(GEMM_DTYPE), (w.T if transpose else w)
+        if PROBE is not None:
+            PROBE("stq", a, b)
+        inner = (a @ b).astype(mx.float32)
+        return (hadamard128(inner) * right.astype(mx.float32)).astype(x.dtype)
     w = m.astype(mx.float32)
+    if PROBE is not None:
+        PROBE("stq", xh, (w.T if transpose else w))
     inner = xh @ (w.T if transpose else w)
     return (hadamard128(inner) * right.astype(mx.float32)).astype(x.dtype)
 

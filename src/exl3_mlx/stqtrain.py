@@ -241,11 +241,18 @@ ENTRY_FORMAT = "exl3-frozen-prefix-disk-v1"
 PRODUCERS = ("dsv41-cpu", "dsv41-cuda", "mlx-stq")
 
 
-def index_entries(*roots):
-    """tokens_hex of the entry key (= input_ids[:-1]) -> entry dir."""
+RSYNC_TMP = ".~tmp~"  # rsync --delay-updates staging directory name
+
+
+def index_entries(*roots, skip_rsync_tmp=False):
+    """tokens_hex of the entry key (= input_ids[:-1]) -> entry dir. skip_rsync_tmp (the B20 --stream poll only): an
+    entry.json under an rsync --delay-updates staging directory (.~tmp~) is not yet an entry and is not indexed; two
+    real directories holding the same key are still refused."""
     idx = {}
     for root in roots:
         for d in sorted(Path(root).rglob("entry.json")):  # also <root>/<producer-class>/<entry>/ layouts
+            if skip_rsync_tmp and RSYNC_TMP in d.relative_to(root).parts:
+                continue
             key = json.loads(d.read_text())["key"]["tokens_hex"]
             if key in idx:
                 raise ValueError(f"row key found in two entry directories: {idx[key]} and {d.parent} (refused)")
@@ -366,6 +373,19 @@ def spec_chain(cfg, layers, boundary, frozen_spec_layers):
 
 
 # ---------------------------------------------------------------------------------------------------------------- model
+def _spec_stats0():
+    """Instrumentation: expert read/decode spent inside the frozen spec layers (PROF spec_t_read / spec_t_decode)."""
+    block._PHASE[0] = "spec"
+    return block.STATS["t_read"], block.STATS["t_decode"], block.STATS["bytes_read"]
+
+
+def _spec_stats1(s0):
+    block._PHASE[0] = "core"
+    block.PROF["spec_t_read"] = block.PROF.get("spec_t_read", 0.0) + block.STATS["t_read"] - s0[0]
+    block.PROF["spec_t_decode"] = block.PROF.get("spec_t_decode", 0.0) + block.STATS["t_decode"] - s0[1]
+    block.STATS["spec_bytes_read"] = block.STATS.get("spec_bytes_read", 0) + block.STATS["bytes_read"] - s0[2]
+
+
 BOUNDARY = 36
 STATE_KEYS = ("shared_kv", "index_keys", "candidates", "selected")
 
@@ -378,9 +398,12 @@ class _CompLoRA:
         self.base, self.a, self.b, self.scale = base, a, b, scale
         self.m, self.suh, self.svh = base.m, base.suh, base.svh
         self.last_x = None
+        self.xs = None  # b20fast spec_batch: every row's input, in call (= row) order
 
     def __call__(self, x):
         self.last_x = x
+        if self.xs is not None:
+            self.xs.append(x)
         return block.lora_apply(self.base, x, self.a, self.b, self.scale)
 
     def f32(self, x):
@@ -422,6 +445,9 @@ class Model:
             from .prefix.layers import PrefixWeights  # the forward-only spec port (compressor, index keys, candidates)
             self.spec_weights = {L: PrefixWeights(str(pack), L, self.cfg, trunk, expert) for L in self.spec_layers}
         self.weights = {L: LayerWeights(str(pack), L, self.cfg, trunk, expert) for L in self.layers}
+        # b20fast: run the frozen spec layers over a whole sub-batch (one expert-bank decode per layer per sub-batch
+        # instead of one per row; per-row ops unchanged). Default False = the per-row load_row path.
+        self.fast_spec_batch = False
         self.head = head_dense(str(pack / "model-globals.safetensors"), trunk)
         self.norm = stq.read_tensor(str(pack / "model-globals.safetensors"), "norm.weight")
         mx.eval(self.head, self.norm)
@@ -484,11 +510,62 @@ class Model:
         block._tick("load_entry", t0)
         if self.spec_layers:
             t0 = time.perf_counter()
-            st = {k: v[0] for k, v in state.items()}
-            h, pre = self._spec_forward(h, pre, st, n, comp)
+            s0 = _spec_stats0()
+            try:
+                st = {k: v[0] for k, v in state.items()}
+                h, pre = self._spec_forward(h, pre, st, n, comp)
+            finally:
+                _spec_stats1(s0)
             state = {k: [st[k]] for k in STATE_KEYS + (("comp_x",) if "comp_x" in st else ())}
             block._tick("spec_layers", t0)
         return h, pre, state
+
+    def _load_rows_spec_batch(self, rows, comp=None):
+        """b20fast spec_batch: per-row load_entry, then the frozen spec layers over the sub-batch's rows together
+        (prefix_layer_group with every row's state: per-row attention and GEMMs, one expert-bank decode per layer)."""
+        hs, pres, sts, ns = [], [], [], []
+        for r in rows:
+            t0 = time.perf_counter()
+            n = len(r["input_ids"]) - 1
+            h, pre, state = load_entry(r["entry"], n, self.kv_ratio)
+            mx.eval(h, pre, *state["shared_kv"], *state["index_keys"], *state["candidates"])
+            block._tick("load_entry", t0)
+            hs.append(h); pres.append(pre); ns.append(n)
+            sts.append({k: v[0] for k, v in state.items()})
+        t0 = time.perf_counter()
+        s0 = _spec_stats0()
+        try:
+            hs, pres = self._spec_group(hs, pres, sts, ns, comp)
+        finally:
+            _spec_stats1(s0)
+        block._tick("spec_layers", t0)
+        state = {k: [st[k] for st in sts] for k in STATE_KEYS + (("comp_x",) if comp is not None else ())}
+        mx.eval(*hs, *pres)
+        return hs, pres, state
+
+    def _spec_group(self, hs, pres, sts, ns, comp):
+        from .prefix.layers import prefix_layer_group
+        for L in self.spec_layers:
+            W = self.spec_weights[L]
+            hook = _CompLoRA(W.comp_wkv, *comp) if comp is not None and L == self.spec_kv_source else None
+            if hook is not None:
+                hook.xs = []
+                W.comp_wkv = hook
+            try:
+                hs, pres, _idx = prefix_layer_group(W, hs, pres, sts, None)
+            finally:
+                if hook is not None:
+                    W.comp_wkv = hook.base
+            if hook is not None:
+                if len(hook.xs) != len(sts):
+                    raise AssertionError(f"comp_wkv hook saw {len(hook.xs)} rows, expected {len(sts)}")
+                for st, x in zip(sts, hook.xs):
+                    st["comp_x"] = x
+            del _idx
+        for i, st in enumerate(sts):
+            mx.eval(hs[i], pres[i], *[v for v in st.values()])
+            self._check_state(st, ns[i])
+        return hs, pres
 
     def forward(self, row, lora, scale, *, keep=True):
         """Spec layers + core layers on one row; returns (h_last, pre_last, saved per core layer or None, state)."""
@@ -504,6 +581,8 @@ class Model:
 
     def _load_rows(self, rows, comp=None):
         """Per-row entry load + spec layers, then the per-row states merged into the layer-major state layout."""
+        if getattr(self, "fast_spec_batch", False) and self.spec_layers and len(rows) > 1:
+            return self._load_rows_spec_batch(rows, comp)
         hs, pres, states = [], [], []
         for r in rows:
             h, pre, st = self.load_row(r["entry"], len(r["input_ids"]) - 1, comp)
@@ -584,8 +663,9 @@ class Model:
         a, b, sc = comp
         W = self.spec_weights[self.spec_kv_source]
         x = mx.stop_gradient(x)
-        out, (da, db) = mx.vjp(lambda a_, b_: comp_tail(W, x, a_, b_, sc, self.cfg), [a, b],
-                               [dkv.astype(mx.bfloat16)])
+        with block._vjp_ctx():
+            out, (da, db) = mx.vjp(lambda a_, b_: comp_tail(W, x, a_, b_, sc, self.cfg), [a, b],
+                                   [dkv.astype(mx.bfloat16)])
         mx.eval(da, db)
         return da.astype(mx.float32), db.astype(mx.float32)
 

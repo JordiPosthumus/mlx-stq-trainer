@@ -8,7 +8,7 @@ frozen (the forward-only spec port: compressor -> shared kv, index keys, candida
       --arm B20-39-Q --data-sha <sha256 of the rows file> --train-bindings <json> --heldout-data <round0.rows.jsonl> \
       --heldout-groups <round0b-offline-heldout-groups.txt> [--s-ho <S_ho.json>] [--ref-dir <ref>] \
       --base-identity tools/base_identity_stq175.json --ddiff-probe <kforge>/tools/round1/ddiff_probe.py --lr 1e-4 \
-      --out <run dir> [--pilot | --smoke --max-steps N]
+      --out <run dir> [--pilot | --smoke --max-steps N] [--trim-tail] [--stream [--stream-max-wait-h 6]] [--offpath-reads]
 
 The file name contains 'r0_train.py' on purpose: tools/run_guard.sh resolves the trainer by that pattern.
 Data: round-0 GROUP format (r0_train.load_groups): one positive + exactly ONE negative per group; the positive's meta
@@ -19,7 +19,7 @@ Objective sft_diff: per positive the cotangent of NLL_t is 1/|M| on M and 0 else
 negatives are never forwarded in a training step (they only define the mask); a row with empty M is refused at load.
 The step is the D19 step: grads summed over the step's positives, divided by the number of groups, clip 1.0, Adam.
 Pre-registered (fail closed): sites all 8 (attention + shexp) on layers 21-39, r64 / alpha 128, gps 4, rpp 2, data
-seed 1031, 224 steps, ckpts 56/112/168/224, judged 224, lr in {1e-4, 3e-4}; init = a fresh seeded draw (B = 0, seed
+seed 1031, 224 steps, ckpts 56/112/168/224, judged 112 (PLAN_B20 s14.1), lr in {1e-4, 3e-4}; init = a fresh seeded draw (B = 0, seed
 1031, stqtrain.init_lora on layers 21-39) written to <out>/init.safetensors (sha in run.json), or --init with the same
 layout (a second arm from the same draw). --pilot = 16 steps, ckpt + full reads at 16 (run marked PILOT).
 Reads (step 0 and every ckpt -> <out>/heldout-step-NNNNNN.json): on the 40 held-out groups classic D (code_c,
@@ -28,12 +28,26 @@ ctx 5 + aggregate); on a fixed seeded 32-group training subset the masked-NLL me
 and train D_diff. Log-probs come from ddiff_probe.logprobs_batched over Model.load_row (layer 20 per row, then the
 core layers layer-major) after its parity check on the first batch (max abs diff vs Model.logprob <= 1e-4; else the
 pass falls back to single-row Model.logprob). Step-0 reference check: B = 0 -> every held-out c == 0 and c_full == 0.
+
+Full-run speedups (PLAN_B20 section 13; every flag defaults OFF = the section-10 behaviour):
+  --trim-tail      training steps forward each positive cut at its last supervised token in M (trim_row); the entry is
+                   read as a prefix; the cotangent keeps 1/|M|. Reads stay untrimmed. GPU check: tools/b20_trim_check.py.
+  --stream         rows without entries at launch are accepted; epoch 1 = the permutation stably partitioned into the
+                   groups fully cached at launch, then the rest (stream_order); epochs >= 2 = the permutation. Before
+                   each step (and before the inline reads' references) every row of the chunk WAITS for a verified
+                   entry (EntryWaiter: re-index, sha256 + allowed binding, poll 60 s; never skip or substitute; a
+                   cumulative wait > --stream-max-wait-h stops the run).
+  --offpath-reads  no reads and no step-0 check in the trainer: ckpt/step-000000 holds the exported INIT adapter, and
+                   every saved read checkpoint gets a READ_REQUEST; tools/b20_offpath_read.py runs the same read
+                   functions (prepare / compute_references / full_read / step0_check) on another host.
 """
 import argparse
 import hashlib
 import importlib.util
 import json
 import math
+import os
+import socket
 import sys
 import time
 from pathlib import Path
@@ -57,7 +71,7 @@ from exl3_mlx.precision import require_tier_a  # noqa: E402
 PREREG = {"objective": "sft_diff", "layers": [21, 39], "boundary": 20, "frozen_spec_layers": [20],
           "sites": "wq_a,wq_b,wkv,wo_a,wo_b,w1,w2,w3", "rank": 64, "alpha": 128.0, "lr_choices": (1e-4, 3e-4),
           "groups_per_step": 4, "rows_per_pass": 2, "seed": 1031, "data_seed": 1031, "steps": 224,
-          "ckpt_steps": (56, 112, 168, 224), "judged": 224, "pilot_steps": 16, "ctx_train": 10, "ctx_read": 5,
+          "ckpt_steps": (56, 112, 168, 224), "judged": 112, "pilot_steps": 16, "ctx_train": 10, "ctx_read": 5,
           "train_subset_groups": 32, "train_subset_seed": 20261104, "heldout_groups": 40, "parity_tol": 1e-4}
 EOS = 1
 DDIFF_DEFAULT = Path.home() / "Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge/tools/round1/ddiff_probe.py"
@@ -115,15 +129,86 @@ def sft_diff_scale(mask):
     return lambda nll: w
 
 
+def trim_row(r):
+    """--trim-tail (training steps only): the positive cut at its last supervised token in M. Supervised offset t is
+    the target input_ids[loss_start + t]; with tmax = the last offset in M the trimmed row is
+    input_ids[:loss_start + tmax + 1] (its entry is read as a prefix: Model loads len(input_ids) - 1 positions) and its
+    mask is M[:tmax + 1], so |M| (the 1/|M| normalisation) is unchanged. Causal attention / causal index selection: the
+    removed tokens cannot reach the loss or its gradient. Returns (trimmed copy, {tokens, tokens_untrimmed,
+    tail_removed, ids, ids_untrimmed})."""
+    m = np.asarray(r["mask"], bool)
+    n = len(r["input_ids"]) - r["loss_start"]
+    if m.shape != (n,) or not m.any():
+        raise ValueError(f"row {r.get('i')}: mask {m.shape} / |M| {int(m.sum())} cannot be trimmed (n={n})")
+    tmax = int(np.flatnonzero(m)[-1])
+    keep = r["loss_start"] + tmax + 1
+    t = dict(r, input_ids=list(r["input_ids"][:keep]), mask=m[:tmax + 1].copy(), trimmed_from=n)
+    if int(t["mask"].sum()) != int(m.sum()):
+        raise AssertionError("trim dropped a supervised token of M")
+    return t, {"tokens": tmax + 1, "tokens_untrimmed": n, "tail_removed": n - tmax - 1, "ids": keep - 1,
+               "ids_untrimmed": len(r["input_ids"]) - 1}
+
+
+def step_grads(model, step_rows, fns, lora, scale, rpp, row_hook=None):
+    """One training step's gradient computation (the trainer's loop; tools/b20_fastpath_check.py runs this very
+    function): rows_grads over sub-batches of rpp rows, each row's grads folded into acc in ROW ORDER (D19), the masked
+    loss summed. row_hook(i, row, per-row tensors, info) (instrumentation) sees every row's grads before the fold.
+    Returns (acc {key: fp32}, loss sum, tokens, masked tokens)."""
+    acc, loss, toks, masked = None, 0.0, 0, 0
+    i = 0
+    for b0 in range(0, len(step_rows), rpp):
+        sub, subf = step_rows[b0:b0 + rpp], fns[b0:b0 + rpp]
+        res = model.rows_grads(sub, lora, scale, subf)  # row_grads refuses comp_wkv; rows_grads carries it
+        for r, fn, (grads, info) in zip(sub, subf, res):
+            if info["route_flips_recompute"]:
+                raise SystemExit(f"router/replay mismatch on recompute (row {r['i']})")
+            gt = T.lora_to_tensors(grads)
+            if row_hook is not None:
+                row_hook(i, r, gt, info)
+            i += 1
+            acc = gt if acc is None else {k: (acc[k] + gt[k]).astype(np.float32) for k in acc}
+            lp = np.asarray(info["logp"], np.float64)
+            w = fn(None).astype(np.float64)
+            loss += float(-(lp * w).sum())
+            toks += len(lp)
+            masked += int(r["mask"].sum())
+    return acc, loss, toks, masked
+
+
+# b20fast exact speedups (default OFF = the section-10 / 13 behaviour). Adopting any of them is the coordinator's call
+# after tools/b20_fastpath_check.py shows it byte-identical on the GPU; the precision variant is not a trainer flag.
+FAST_ARGS = ("fast_rpp", "fast_prefetch", "fast_lazy_decode", "fast_expert_f32", "fast_expert_cache_gb",
+             "fast_group_rows", "fast_spec_batch", "fast_compile")
+
+
+def fast_config(a):
+    """{flag: value} of the --fast-* flags that are ON (empty = the original behaviour)."""
+    on = {k: getattr(a, k) for k in FAST_ARGS if getattr(a, k, None) not in (None, False, 0, 0.0)}
+    if "fast_rpp" in on and on["fast_rpp"] not in (1, 2, 4):
+        raise SystemExit(f"--fast-rpp {on['fast_rpp']}: 1, 2 or 4 (rows per pass within a 4-group step)")
+    return on
+
+
+def apply_fast(on, model):
+    """Set the block / Model switches for the --fast-* flags in `on` (fast_config); returns rows per pass."""
+    block.set_fast(prefetch=int(on.get("fast_prefetch", 0)), lazy_decode=bool(on.get("fast_lazy_decode", False)),
+                   expert_f32=bool(on.get("fast_expert_f32", False)),
+                   expert_cache_gb=float(on.get("fast_expert_cache_gb", 0.0)),
+                   group_rows=bool(on.get("fast_group_rows", False)), compile=bool(on.get("fast_compile", False)))
+    model.fast_spec_batch = bool(on.get("fast_spec_batch", False))
+    return int(on.get("fast_rpp", PREREG["rows_per_pass"]))
+
+
 # ------------------------------------------------------------------------------------------------ data (CPU)
-def load_b20_groups(path, idx, row_cap, dd, ctx=PREREG["ctx_train"]):
+def load_b20_groups(path, idx, row_cap, dd, ctx=PREREG["ctx_train"], missing_ok=False):
     """Round-0 group format through r0_train.load_groups (pos + negs, code_span on both, entries for every row), then
     the B20 requirements: exactly one negative per group, the positive ends in EOS, meta code_spans_nocomment on the
     positive (inside code_span, EOS excluded), stratum on the positive, neg_class on the negative; M computed here
-    (ctx 10) and stored on the positive as row['mask']; empty M refused. Returns (groups, rows-file sha256)."""
+    (ctx 10) and stored on the positive as row['mask']; empty M refused. missing_ok (--stream, the off-path reader):
+    rows without an entry load with entry None. Returns (groups, rows-file sha256)."""
     path = Path(path)
     raw = path.read_bytes()
-    groups = R0.load_groups(path, idx, row_cap)
+    groups = R0.load_groups(path, idx, row_cap, missing_ok=missing_ok)
     meta = json.loads(Path(str(path) + ".meta.json").read_text())
     meta = meta["rows"] if isinstance(meta, dict) else meta
     empty, strata = [], {}
@@ -159,6 +244,132 @@ def train_subset(groups, n=PREREG["train_subset_groups"], seed=PREREG["train_sub
     """A fixed, seeded 32-GROUP subset of the training groups (the dose readouts: masked NLL, train D, train D_diff)."""
     rng = np.random.default_rng(seed)
     return [groups[int(k)] for k in sorted(rng.choice(len(groups), size=min(n, len(groups)), replace=False))]
+
+
+# ------------------------------------------------------------------------------------------------ --stream
+def order_sha(idx):
+    return hashlib.sha256(np.asarray(idx, dtype="<i8").tobytes()).hexdigest()
+
+
+def stream_order(cached, strata=None):
+    """Epoch-1 order for --stream: positions (into the permutation-ordered group list) of the groups fully cached at
+    launch, then the rest, each part in permutation order (a stable partition). With strata (PLAN_B20 s14.9, REVIEW2
+    F13): each part is a proportional merge of its strata (each stratum in permutation order), so the cached part is
+    not a single-stratum curriculum."""
+    cached = [bool(c) for c in cached]
+
+    def merge(idx):
+        if strata is None:
+            return idx
+        by = {}
+        for k in idx:
+            by.setdefault(strata[k], []).append(k)
+        tot = {s: len(v) for s, v in by.items()}
+        used = {s: 0 for s in by}
+        out = []
+        for _ in range(len(idx)):  # next = the stratum furthest behind its share (ties: stratum name order)
+            s = min((x for x in by if used[x] < tot[x]), key=lambda x: ((used[x] + 1) / tot[x], x))
+            out.append(by[s][used[s]]); used[s] += 1
+        return out
+    return merge([k for k, c in enumerate(cached) if c]) + merge([k for k, c in enumerate(cached) if not c])
+
+
+def row_key(r):
+    return T.tokens_hex(r["input_ids"][:-1])
+
+
+class EntryWaiter:
+    """--stream: a row may be used only with a VERIFIED entry: found by its exact key (input_ids[:-1]) in a fresh index
+    of the entry roots (index_entries' duplicate-key refusal stays; rsync --delay-updates staging dirs are skipped),
+    entry_receipt(check_sha=True, boundary) passing, and (producer, binding_sha256) in the allowed list re-read from
+    --train-bindings at every poll. ensure() blocks until every given row passes (poll every poll_s seconds, a 'wait'
+    event with the missing row ids per poll); it never skips a row and never substitutes an entry. The cumulative wait
+    over the run is capped: past max_wait_s it logs 'stop' and exits nonzero. A verified entry is re-verified (full
+    sha) whenever its files' size / mtime change."""
+
+    def __init__(self, roots, bindings_path, boundary, log, poll_s=60.0, max_wait_s=6 * 3600.0, sleep=None):
+        self.roots, self.bindings_path, self.boundary, self.log = [Path(r) for r in roots], Path(bindings_path), boundary, log
+        self.poll_s, self.max_wait_s = float(poll_s), float(max_wait_s)
+        self.sleep = sleep if sleep is not None else time.sleep
+        self.verified = {}  # key -> (dir, files signature, receipt)
+        self.waited_s, self.polls = 0.0, 0
+
+    @staticmethod
+    def _sig(d):
+        out = []
+        for f in ("entry.json", "state.safetensors"):
+            st = (Path(d) / f).stat()
+            out.append((st.st_size, st.st_mtime_ns))
+        return tuple(out)
+
+    def _allowed(self):
+        return {(x["producer"], x["binding_sha256"]) for x in json.loads(self.bindings_path.read_text())}
+
+    def check(self, rows):
+        """One poll: sets r['entry'] of every passing row (None for a failing one); returns {row i: reason} for the
+        rows without a verified entry."""
+        try:
+            idx = T.index_entries(*self.roots, skip_rsync_tmp=True)
+        except ValueError as e:  # two directories hold one key: refused, as at launch
+            self.log({"event": "stop", "reason": f"entry index: {e}"})
+            raise SystemExit(f"--stream entry index refused: {e}")
+        allowed = self._allowed()
+        bad = {}
+        for r in rows:
+            key = row_key(r)
+            d = idx.get(key)
+            if d is None:
+                r["entry"], bad[r["i"]] = None, "absent"
+                continue
+            try:
+                sig = self._sig(d)
+                hit = self.verified.get(key)
+                if hit is not None and hit[0] == d and hit[1] == sig:
+                    rec = hit[2]
+                else:
+                    rec = T.entry_receipt(d, self.boundary, check_sha=True)
+                    if self._sig(d) != sig:
+                        raise ValueError(f"{d}: changed while it was verified")
+            except (ValueError, OSError, KeyError, TypeError, json.JSONDecodeError) as e:
+                self.verified.pop(key, None)
+                r["entry"], bad[r["i"]] = None, f"unverified: {e}"
+                continue
+            if (rec["producer"], rec["binding_sha256"]) not in allowed:
+                r["entry"], bad[r["i"]] = None, f"binding ({rec['producer']}, {rec['binding_sha256']}) not allowed"
+                continue
+            self.verified[key] = (d, sig, rec)
+            r["entry"] = d
+        return bad
+
+    def ensure(self, rows, step, what):
+        """Block until every row has a verified entry; returns the seconds waited in this call."""
+        waited = 0.0
+        while True:
+            bad = self.check(rows)
+            if not bad:
+                if waited:
+                    self.log({"event": "wait_done", "step": step, "what": what, "waited_s": waited,
+                              "waited_total_s": self.waited_s})
+                return waited
+            self.log({"event": "wait", "step": step, "what": what, "missing": sorted(bad),
+                      "reasons": {str(k): v for k, v in sorted(bad.items())[:8]}, "waited_s": waited,
+                      "waited_total_s": self.waited_s})
+            if self.waited_s >= self.max_wait_s:
+                self.log({"event": "stop", "step": step, "reason": f"--stream: cumulative wait {self.waited_s:.0f} s "
+                          f">= {self.max_wait_s:.0f} s", "missing": sorted(bad)})
+                raise SystemExit(f"--stream: rows {sorted(bad)[:10]} still without verified entries after a cumulative "
+                                 f"wait of {self.waited_s:.0f} s")
+            self.sleep(self.poll_s)
+            self.polls += 1
+            waited += self.poll_s
+            self.waited_s += self.poll_s
+
+    def mix(self):
+        out = {}
+        for _d, _s, r in self.verified.values():
+            k = f"{r['producer']}@{(r['binding_sha256'] or '')[:12]}"
+            out[k] = out.get(k, 0) + 1
+        return out
 
 
 # ------------------------------------------------------------------------------------------------ reads
@@ -254,6 +465,33 @@ def reference_cache(reader, lists, lora, out, ref_dir, chip, entry_sha):
     return ref, reused
 
 
+# PLAN_B20 s14.2 (REVIEW2 F2): held-out tasks whose negatives carry the mixed-width thread-attribute compile idiom;
+# frozen in kforge data/round1/b20/idiom_tasks.json (sha256 1309009a42d1f991...). Secondary readout on the other 32.
+IDIOM_TASKS = ("gdn_mixed_slots_f16", "gemv_q3_rowwise_7b_m2", "hc_norm4_inject_f32", "hc_post_mix_f16",
+               "qmm_affine5_fewrow_bf16", "qmm_i4in_g32_rows_f32", "sort_rows_key_f16", "vmean_chunk_partials_f16")
+
+
+def _tstats(v):
+    v = [float(x) for x in v]
+    if not v:
+        return {"n_tasks": 0}
+    ub, se = OB.upper_bound(v)
+    m = float(np.mean(v))
+    return {"mean": m, "p_signflip": OB.sign_flip_p(v), "SE": se, "t": (m / se) if se and se > 0 else float("nan"),
+            "UB90": ub, "n_tasks": len(v)}
+
+
+def idiom_split(task_d, task_dd):
+    """D and D_diff on all tasks, on the 32 non-idiom tasks and on the 8 idiom tasks (+ the COMPILE-IDIOM ONLY flag
+    inputs; the label itself is applied by the verdict at the judged step)."""
+    out = {"idiom_tasks": list(IDIOM_TASKS)}
+    for name, keep in (("all", lambda t: True), ("non_idiom_32", lambda t: t not in IDIOM_TASKS),
+                       ("idiom_8", lambda t: t in IDIOM_TASKS)):
+        out[name] = {"D": _tstats([v for t, v in sorted(task_d.items()) if keep(t)]),
+                     "D_diff": _tstats([v for t, v in sorted(task_dd.items()) if keep(t)])}
+    return out
+
+
 def heldout_read(ho, lps, ref, masks, dd, s_ho=None):
     """Classic D (code_c, task-equal, one-sided sign-flip p, UB/SE), D on S_ho, the style guard on the positives
     (dP_prose over non-code answer tokens EOS excluded, dP_code over the code span), D_diff (ctx-5 masks), the
@@ -290,6 +528,7 @@ def heldout_read(ho, lps, ref, masks, dd, s_ho=None):
            "style": {"dP_prose": float(np.mean(prose)), "dP_code": float(np.mean(code)), "n_pos": len(prose)},
            "ddiff": {k: v for k, v in agg.items() if k != "pairs_detail"}, "ddiff_pairs": agg["pairs_detail"],
            "rows": cr}
+    out["idiom_split"] = idiom_split(task_d, agg["task_D_diff"])
     common = [t for t in sorted(task_d) if t in agg["task_D_diff"]]
     if len(common) >= 3:
         x = np.asarray([task_d[t] for t in common]); y = np.asarray([agg["task_D_diff"][t] for t in common])
@@ -326,6 +565,69 @@ def dose_zone(train_d_diff):
     return "UNDOSED" if train_d_diff < 0.005 else ("U-DOSE" if train_d_diff < 0.025 else "DOSED")
 
 
+# The read path shared by the trainer (inline reads) and tools/b20_offpath_read.py (off-path reads): one definition.
+def entry_shas(dirs):
+    """entry dir -> the state.safetensors sha256 its (verified) receipt records (the reference sidecars' key)."""
+    return {str(d): json.loads((Path(d) / "entry.json").read_text()).get("sha256") for d in sorted(set(map(str, dirs)))}
+
+
+def zero_b(lora):
+    """The same LoRA structure with every B = 0 (with scale 0: exactly the base) - the references' adapter."""
+    out = {}
+    for L, d in lora.items():
+        out[L] = {}
+        for site, pair in d.items():
+            if not isinstance(pair, tuple):
+                raise ValueError(f"zero_b: layer {L} site {site} is not an (A, B) pair")
+            out[L][site] = (pair[0], mx.zeros_like(pair[1]))
+    return out
+
+
+def compute_references(reader, lora, out, ref_dir, chip, ds, entry_sha):
+    """The scale-0 references of the held-out rows and the training subset (reference_cache over B = 0)."""
+    return reference_cache(reader, {"heldout": ds.hrows, "train_subset": ds.trows}, zero_b(lora), out, ref_dir, chip,
+                           entry_sha)
+
+
+def full_read(reader, lora, scale, ds, ref, dd, step):
+    """One read: held-out (classic D, S_ho, style, D_diff) and the training-subset dose readouts."""
+    lps, _ = reader(ds.hrows, lora, scale, f"heldout:{step}")
+    rd = heldout_read(ds.ho, lps, ref, ds.ho_masks, dd, ds.s_ho)
+    tl, _ = reader(ds.trows, lora, scale, f"train_subset:{step}")
+    rd["train"] = train_read(ds.tr_sub, tl, ref, ds.tr_masks, dd)
+    rd["train"]["dose_zone"] = dose_zone(rd["train"]["train_D_diff"])
+    rd["step"] = step
+    return rd
+
+
+def step0_check(rd0, n_hrows):
+    """REVIEW_ROUND1 B3: with B == 0, c_r == 0 and c_full == 0 exactly on EVERY held-out row and the train subset's D /
+    D_diff == 0 (fail closed)."""
+    bad = [(r["i"], r["c"], r["c_full"]) for r in rd0["rows"] if r["c"] != 0.0 or r["c_full"] != 0.0]
+    if bad or len(rd0["rows"]) != n_hrows:
+        raise SystemExit(f"step-0 reference check: {len(bad)} of {n_hrows} held-out rows have c_r != 0 with B = 0 "
+                         f"(first {bad[:5]})")
+    if rd0["train"]["train_D"] != 0.0 or rd0["train"]["train_D_diff"] != 0.0:
+        raise SystemExit("step-0 reference check: train subset D / D_diff != 0 with B = 0")
+
+
+def add_nll_drop(rd, nll0):
+    rd["train"]["masked_nll_drop"] = nll0 - rd["train"]["masked_nll"]["mean"]
+    rd["train"]["masked_nll_step0"] = nll0
+    return rd
+
+
+def read_log_record(rd):
+    """The one-line 'heldout_read' log summary of a read."""
+    if rd["step"] == 0:
+        return {"event": "heldout_read", "step": 0, "D": rd["heldout"]["D"], "D_diff": rd["ddiff"]["D_diff"],
+                "masked_nll": rd["train"]["masked_nll"]["mean"], **rd["style"]}
+    return {"event": "heldout_read", "step": rd["step"], "D": rd["heldout"]["D"], "p": rd["heldout"]["p_signflip"],
+            "D_diff": rd["ddiff"]["D_diff"], "p_diff": rd["ddiff"]["p_one_sided"], "train_D": rd["train"]["train_D"],
+            "train_D_diff": rd["train"]["train_D_diff"], "dose_zone": rd["train"]["dose_zone"],
+            "masked_nll_drop": rd["train"]["masked_nll_drop"], **rd["style"]}
+
+
 # ------------------------------------------------------------------------------------------------ args / main
 def parse_args(argv=None):
     ap = argparse.ArgumentParser()
@@ -350,6 +652,23 @@ def parse_args(argv=None):
     ap.add_argument("--smoke-groups", type=int, default=None, help="SMOKE ONLY: train on the first N groups")
     ap.add_argument("--smoke-heldout", type=int, default=None, help="SMOKE ONLY: read the first N held-out groups")
     ap.add_argument("--no-power-check", action="store_true")
+    ap.add_argument("--trim-tail", action="store_true",
+                    help="section 13.1: training steps forward each positive only up to its last supervised token in M")
+    ap.add_argument("--stream", action="store_true",
+                    help="section 13.2: launch before every entry exists; steps wait for verified entries")
+    ap.add_argument("--stream-max-wait-h", type=float, default=6.0, help="--stream: cumulative wait cap (hours)")
+    ap.add_argument("--stream-poll-s", type=float, default=60.0, help="--stream: poll interval (seconds)")
+    ap.add_argument("--offpath-reads", action="store_true",
+                    help="section 13.3: no reads in the trainer; READ_REQUESTs for tools/b20_offpath_read.py")
+    fa = ap.add_argument_group("b20fast exact speedups (default off; see tools/b20_fastpath_check.py)")
+    fa.add_argument("--fast-rpp", type=int, default=None, help="rows per pass in a training step (PREREG 2)")
+    fa.add_argument("--fast-prefetch", type=int, default=0, help="read N experts ahead in a background thread")
+    fa.add_argument("--fast-lazy-decode", action="store_true", help="no per-expert eval after the decode")
+    fa.add_argument("--fast-expert-f32", action="store_true", help="decode experts to fp32 once per pass")
+    fa.add_argument("--fast-expert-cache-gb", type=float, default=0.0, help="decoded expert-bank LRU budget (GB)")
+    fa.add_argument("--fast-group-rows", action="store_true", help="one swiglu per expert over all rows of a pass")
+    fa.add_argument("--fast-spec-batch", action="store_true", help="layer 20 (spec) over the sub-batch, not per row")
+    fa.add_argument("--fast-compile", action="store_true", help="mx.compile the swiglu activation core")
     return ap.parse_args(argv)
 
 
@@ -361,6 +680,8 @@ def check_prereg(a):
         raise SystemExit("--max-steps / --smoke-groups / --smoke-heldout are smoke-only flags")
     if a.smoke and a.pilot:
         raise SystemExit("--smoke and --pilot are exclusive")
+    if not (a.stream_max_wait_h > 0 and a.stream_poll_s > 0):
+        raise SystemExit("--stream-max-wait-h and --stream-poll-s must be > 0")
     if a.pilot:
         return PREREG["pilot_steps"], (PREREG["pilot_steps"],), PREREG["pilot_steps"], "PILOT"
     if a.smoke:
@@ -375,68 +696,52 @@ def model_spec():
             "frozen_spec_layers": tuple(PREREG["frozen_spec_layers"])}
 
 
-def draw_or_load_init(a, model, sites, out):
-    """A fresh seeded init (B = 0) written to <out>/init.safetensors, or --init re-read (same layers x sites, B = 0)."""
-    if a.init is None:
-        lora = T.init_lora(model.weights, model.layers, sites, PREREG["rank"], PREREG["seed"])
-        if a.comp_wkv:  # PLAN_B20 section 12: comp_wkv at L20 (own PCG64 stream: the 8-site draws are unchanged)
-            lora = T.init_comp_lora(lora, model.spec_weights[model.spec_kv_source], model.spec_kv_source,
-                                    PREREG["rank"], PREREG["seed"])
-        path = out / "init.safetensors"
-        sha = T.save_tensors(T.lora_to_tensors(lora), path)
-        src = {"source": "fresh", "seed": PREREG["seed"], "rank": PREREG["rank"], "drawn_by": "stqtrain.init_lora",
-               "comp_wkv": ([model.spec_kv_source] if a.comp_wkv else []),
-               "comp_drawn_by": ("stqtrain.init_comp_lora (own PCG64(seed) stream)" if a.comp_wkv else None)}
-    else:
-        tensors = T.load_tensors(a.init)
-        lora = T.tensors_to_lora(tensors, model.layers, sites)
-        if set(tensors) != set(T.lora_to_tensors(lora)):
-            raise SystemExit(f"--init {a.init}: tensors do not match layers {model.layers} x sites {sites}")
-        if bool(T.comp_layers(tensors)) != bool(a.comp_wkv):
-            raise SystemExit(f"--init {a.init}: comp_wkv layers {T.comp_layers(tensors)} vs --comp-wkv {a.comp_wkv}")
-        path, sha = Path(a.init), T.file_sha256(a.init)
-        src = {"source": "file", "path": str(path)}
+def build_model(pack):
+    return T.Model(pack, **model_spec())
+
+
+def model_sites():
+    sites = tuple(s for s in block.SITES if s in PREREG["sites"].split(","))
+    if len(sites) != 8:
+        raise SystemExit(f"sites {sites} != the 8 pre-registered sites")
+    return sites
+
+
+def lora_from_file(path, model, sites, comp_wkv, label="--init"):
+    """A LoRA tensor file (init.safetensors or an exported adapter.safetensors) -> lora, exactly as the trainer's --init
+    path: tensors_to_lora on the model's layers x sites (+ comp_layers), refusing any other tensor set and a comp_wkv
+    presence that differs from comp_wkv."""
+    tensors = T.load_tensors(path)
+    lora = T.tensors_to_lora(tensors, model.layers, sites)
+    if set(tensors) != set(T.lora_to_tensors(lora)):
+        raise SystemExit(f"{label} {path}: tensors do not match layers {model.layers} x sites {sites}")
+    if bool(T.comp_layers(tensors)) != bool(comp_wkv):
+        raise SystemExit(f"{label} {path}: comp_wkv layers {T.comp_layers(tensors)} vs --comp-wkv {comp_wkv}")
+    return lora
+
+
+def check_rank(lora, b_zero):
     tl = T.lora_to_tensors(lora)
-    if any(np.any(v) for k, v in tl.items() if k.endswith("lora_b")):
+    if b_zero and any(np.any(v) for k, v in tl.items() if k.endswith("lora_b")):
         raise SystemExit("init B != 0")
     for k, v in tl.items():
         r = v.shape[1] if k.endswith("lora_a") else v.shape[0]
         if r != PREREG["rank"]:
             raise SystemExit(f"init {k}: rank {r} != {PREREG['rank']}")
-    return lora, sha, dict(src, path=str(path))
 
 
-def main(argv=None):
-    a = parse_args(argv)
-    steps_total, ckpt_steps, judged, mode = check_prereg(a)
-    dd = load_ddiff(a.ddiff_probe)
-    mx.set_cache_limit(int(a.mlx_cache_limit_gb) << 30)
-    tier = require_tier_a()
-    if not a.no_power_check:
-        why = power.preflight()
-        if why:
-            raise SystemExit(f"power preflight refuses: {why}")
-    out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=False)
-    log = lambda rec: R0.log(out, rec)  # noqa: E731
-    env = benchlib.environment(TREE)
-    sites = tuple(s for s in block.SITES if s in PREREG["sites"].split(","))
-    if len(sites) != 8:
-        raise SystemExit(f"sites {sites} != the 8 pre-registered sites")
-    base_identity = json.loads(Path(a.base_identity).read_text())["base_identity"]
-    t0 = time.perf_counter()
-    model = T.Model(a.pack, **model_spec())
-    roots = [Path(r) for r in a.entries.split(",")]
-    idx = T.index_entries(*roots)
-    groups, dsha, strata = load_b20_groups(a.data, idx, a.row_cap, dd)
+def prepare(a, dd, idx, work, train_missing_ok=False):
+    """Data for training and reads (the trainer and the off-path reader call this one function): the B20 groups (sha
+    checked), the listed held-out groups of the round-0 file (+ S_ho), the leak check, the data-seed permutation (smoke
+    truncation after it), the fixed training subset and the ctx-5 read masks. `a` needs data, data_sha, row_cap,
+    heldout_data, heldout_summary, heldout_groups, s_ho, smoke, smoke_groups, smoke_heldout."""
+    groups, dsha, strata = load_b20_groups(a.data, idx, a.row_cap, dd, missing_ok=train_missing_ok)
     if dsha != a.data_sha:
         raise SystemExit(f"--data sha {dsha} != pre-registered --data-sha {a.data_sha}")
     # held-out: the listed groups of the round-0 file (this host holds entries for those rows only)
     ho_sha = hashlib.sha256(Path(a.heldout_data).read_bytes()).hexdigest()
     if a.heldout_summary is not None and R0._summary_sha(a.heldout_summary, a.heldout_data) != ho_sha:
         raise SystemExit(f"{a.heldout_data}: sha {ho_sha} != summary")
-    work = out / "work"
-    work.mkdir()
     sub = dd.subset_rows(a.heldout_data, a.heldout_groups, work)
     r0groups = R0.load_groups(sub, idx, a.row_cap, None)
     ho_ids, ho_rec = R0.read_group_file(a.heldout_groups, r0groups)
@@ -462,89 +767,177 @@ def main(argv=None):
     perm_sha = hashlib.sha256(perm.astype("<i8").tobytes()).hexdigest()
     if a.smoke and a.smoke_groups:
         groups = groups[:a.smoke_groups]
+        perm = perm[:a.smoke_groups]
+    tr_sub = train_subset(groups)
+    return SimpleNamespace(groups=groups, perm=perm, perm_sha=perm_sha, dsha=dsha, strata=strata, ho=ho,
+                           hrows=[r for g in ho for r in g], ho_rec=ho_rec, ho_sha=ho_sha, s_ho=s_ho, tr_sub=tr_sub,
+                           trows=[r for g in tr_sub for r in g], ho_masks=dd.pair_masks(ho, PREREG["ctx_read"]),
+                           tr_masks=dd.pair_masks(tr_sub, PREREG["ctx_read"]))
+
+
+READ_ARGS = ("pack", "entries", "data", "data_sha", "heldout_data", "heldout_groups", "heldout_summary", "s_ho",
+             "ddiff_probe", "read_batch", "row_cap", "comp_wkv", "smoke", "smoke_groups", "smoke_heldout", "arm")
+
+
+def write_read_request(d, step, a, out, ds, init_sha, allowed, chip):
+    """--offpath-reads: <ckpt>/READ_REQUEST (atomic rename) - what tools/b20_offpath_read.py needs for this step."""
+    cfg = json.loads((d / "adapter" / "adapter_config.json").read_text())
+    req = {"step": step, "run_dir": str(out), "adapter": str(d / "adapter"), "adapter_sha256": cfg["adapter_sha256"],
+           "rank": cfg["rank"], "alpha": cfg["alpha"], "init_sha256": init_sha, "data_sha256": ds.dsha,
+           "heldout_data_sha256": ds.ho_sha, "perm_sha256": ds.perm_sha,
+           "train_subset_group_ids": [g[0]["group"] for g in ds.tr_sub], "heldout_rows": len(ds.hrows),
+           "train_bindings": allowed, "trainer_chip": chip, "args": {k: getattr(a, k) for k in READ_ARGS},
+           "written": time.strftime("%Y-%m-%d %H:%M:%S")}
+    tmp = d / "READ_REQUEST.tmp"
+    tmp.write_text(json.dumps(req, indent=1, default=str))
+    os.replace(tmp, d / "READ_REQUEST")
+    return req
+
+
+def draw_or_load_init(a, model, sites, out):
+    """A fresh seeded init (B = 0) written to <out>/init.safetensors, or --init re-read (same layers x sites, B = 0)."""
+    if a.init is None:
+        lora = T.init_lora(model.weights, model.layers, sites, PREREG["rank"], PREREG["seed"])
+        if a.comp_wkv:  # PLAN_B20 section 12: comp_wkv at L20 (own PCG64 stream: the 8-site draws are unchanged)
+            lora = T.init_comp_lora(lora, model.spec_weights[model.spec_kv_source], model.spec_kv_source,
+                                    PREREG["rank"], PREREG["seed"])
+        path = out / "init.safetensors"
+        sha = T.save_tensors(T.lora_to_tensors(lora), path)
+        src = {"source": "fresh", "seed": PREREG["seed"], "rank": PREREG["rank"], "drawn_by": "stqtrain.init_lora",
+               "comp_wkv": ([model.spec_kv_source] if a.comp_wkv else []),
+               "comp_drawn_by": ("stqtrain.init_comp_lora (own PCG64(seed) stream)" if a.comp_wkv else None)}
+    else:
+        lora = lora_from_file(a.init, model, sites, a.comp_wkv)
+        path, sha = Path(a.init), T.file_sha256(a.init)
+        src = {"source": "file", "path": str(path)}
+    check_rank(lora, b_zero=True)
+    return lora, sha, dict(src, path=str(path))
+
+
+def main(argv=None):
+    a = parse_args(argv)
+    steps_total, ckpt_steps, judged, mode = check_prereg(a)
+    fast_config(a)  # b20fast: refuse a bad --fast-rpp before any work
+    dd = load_ddiff(a.ddiff_probe)
+    mx.set_cache_limit(int(a.mlx_cache_limit_gb) << 30)
+    tier = require_tier_a()
+    if not a.no_power_check:
+        why = power.preflight()
+        if why:
+            raise SystemExit(f"power preflight refuses: {why}")
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=False)
+    log = lambda rec: R0.log(out, rec)  # noqa: E731
+    env = benchlib.environment(TREE)
+    sites = model_sites()
+    base_identity = json.loads(Path(a.base_identity).read_text())["base_identity"]
+    t0 = time.perf_counter()
+    model = build_model(a.pack)
+    roots = [Path(r) for r in a.entries.split(",")]
+    idx = T.index_entries(*roots, skip_rsync_tmp=a.stream)
+    work = out / "work"
+    work.mkdir()
+    ds = prepare(a, dd, idx, work, train_missing_ok=a.stream)
+    groups, hrows, tr_sub, trows = ds.groups, ds.hrows, ds.tr_sub, ds.trows
     rows = [r for g in groups for r in g]
-    hrows = [r for g in ho for r in g]
     allowed = json.loads(Path(a.train_bindings).read_text())
-    trec = T.verify_training_entries(sorted({str(r["entry"]) for r in rows + hrows}), allowed, boundary=model.boundary)
-    entry_sha = {d: json.loads((Path(d) / "entry.json").read_text()).get("sha256") for d in trec["per_entry"]}
+    waiter, stream_rec = None, None
+    order_e1 = list(range(len(groups)))
+    if a.stream:
+        # held-out rows are measurement rows: verified strictly now; training rows: whatever is verified at launch
+        trec = T.verify_training_entries(sorted({str(r["entry"]) for r in hrows}), allowed, boundary=model.boundary)
+        waiter = EntryWaiter(roots, a.train_bindings, model.boundary, log, poll_s=a.stream_poll_s,
+                             max_wait_s=a.stream_max_wait_h * 3600.0)
+        launch_bad = waiter.check(rows)
+        # REVIEW2 code F6: training forwards only the positive; a negative's entry is never read by a training step
+        cached = [g[0]["i"] not in launch_bad for g in groups]
+        order_e1 = stream_order(cached, [g[0].get("stratum") for g in groups])
+        stream_rec = {"cached_groups_at_launch": int(sum(cached)), "groups": len(groups),
+                      "rows_unverified_at_launch": sorted(launch_bad),
+                      "order_epoch1_groups": [groups[k][0]["group"] for k in order_e1],
+                      "order_epoch1_sha256": order_sha([int(ds.perm[k]) for k in order_e1]),
+                      "order_epochs2plus_sha256": order_sha([int(k) for k in ds.perm]),
+                      "max_wait_h": a.stream_max_wait_h, "poll_s": a.stream_poll_s,
+                      "entries_mix_at_launch": waiter.mix()}
+    else:
+        trec = T.verify_training_entries(sorted({str(r["entry"]) for r in rows + hrows}), allowed,
+                                         boundary=model.boundary)
     lora, init_sha, init_src = draw_or_load_init(a, model, sites, out)
     scale = PREREG["alpha"] / PREREG["rank"]
     opt = T.new_opt(T.lora_to_tensors(lora))
     chip = (env.get("device") or {}).get("device_name")
-    tr_sub = train_subset(groups)
-    trows = [r for g in tr_sub for r in g]
-    ho_masks = dd.pair_masks(ho, PREREG["ctx_read"])
-    tr_masks = dd.pair_masks(tr_sub, PREREG["ctx_read"])
-    reader = Reader(dd, model, a.read_batch, log)
-    ref, reused = reference_cache(reader, {"heldout": hrows, "train_subset": trows}, lora, out, a.ref_dir, chip, entry_sha)
+    reader, ref, reused = None, None, None
+    if not a.offpath_reads:
+        if a.stream:  # the inline reads need the training subset's entries (references now, reads at every ckpt)
+            waiter.ensure(trows, step=0, what="train_subset")
+        entry_sha = entry_shas(r["entry"] for r in hrows + trows)
+        reader = Reader(dd, model, a.read_batch, log)
+        ref, reused = compute_references(reader, lora, out, a.ref_dir, chip, ds, entry_sha)
     masked_per_epoch = int(sum(g[0]["mask_info"]["m_size"] for g in groups))
-    meta = {"env": env, "tier": tier, "args": vars(a), "prereg": {k: (list(v) if isinstance(v, tuple) else v)
+    fast_on = fast_config(a)
+    args_rec = {k: v for k, v in vars(a).items() if k not in FAST_ARGS or k in fast_on}  # all off: the original args
+    meta = {"env": env, "tier": tier, "args": args_rec, "prereg": {k: (list(v) if isinstance(v, tuple) else v)
                                                                   for k, v in PREREG.items()},
             "mode": mode, "steps_total": steps_total, "ckpt_steps": list(ckpt_steps), "judged": judged,
-            "data_sha256": dsha, "perm_sha256": perm_sha, "groups": len(groups), "rows": len(rows),
+            "data_sha256": ds.dsha, "perm_sha256": ds.perm_sha, "groups": len(groups), "rows": len(rows),
             "positives_forwarded_per_epoch": len(groups), "masked_tokens_per_epoch": masked_per_epoch,
-            "underpowered_data": masked_per_epoch < 1000, "strata": strata,
+            "underpowered_data": masked_per_epoch < 1000, "strata": ds.strata,
             "mask_frac": {"mean": float(np.mean([g[0]["mask_info"]["diff_frac"] for g in groups])),
                           "min_m": int(min(g[0]["mask_info"]["m_size"] for g in groups)),
                           "max_m": int(max(g[0]["mask_info"]["m_size"] for g in groups))},
-            "heldout": dict(ho_rec, groups_used=len(ho), rows=len(hrows), data_sha256=ho_sha),
-            "s_ho": None if s_ho is None else {"path": a.s_ho, "n": len(s_ho)},
+            "heldout": dict(ds.ho_rec, groups_used=len(ds.ho), rows=len(hrows), data_sha256=ds.ho_sha),
+            "s_ho": None if ds.s_ho is None else {"path": a.s_ho, "n": len(ds.s_ho)},
             "train_subset": {"groups": len(tr_sub), "seed": PREREG["train_subset_seed"], "group_ids": [g[0]["group"] for g in tr_sub]},
             "init_sha256": init_sha, "init": init_src, "sites": list(sites), "entries_mix": trec["mix"],
-            "ref_reused": reused, "reader": {"batch": reader.batch, "mode": reader.mode, "checks": reader.checks},
+            "ref_reused": reused,
+            "reader": None if reader is None else {"batch": reader.batch, "mode": reader.mode, "checks": reader.checks},
             "model": {"layers": list(model.layers), "boundary": model.boundary, "frozen_spec_layers": list(model.spec_layers),
                       "kv_ratio": model.kv_ratio, "spec_kv_source": model.spec_kv_source},
             "ddiff_probe": {"path": str(Path(a.ddiff_probe).resolve()), "sha256": T.file_sha256(a.ddiff_probe)},
             "t_load_s": time.perf_counter() - t0}
+    if fast_on:  # b20fast (absent = the original run.json)
+        meta["fast"] = dict(fast_on)
+    if a.trim_tail or a.stream or a.offpath_reads:  # PLAN_B20 section 13 (absent = the section-10 run)
+        meta["speedups"] = {"trim_tail": a.trim_tail, "stream": stream_rec, "offpath_reads": a.offpath_reads,
+                            "train_bindings": allowed}
     (out / "run.json").write_text(json.dumps(meta, indent=1, default=str))
-    log({"event": "start", "arm": a.arm, "mode": mode, "groups": len(groups), "rows": len(rows), "data_sha256": dsha,
-         "perm_sha256": perm_sha, "init_sha256": init_sha, "ref_reused": reused, "masked_tokens_per_epoch": masked_per_epoch})
+    log({"event": "start", "arm": a.arm, "mode": mode, "groups": len(groups), "rows": len(rows), "data_sha256": ds.dsha,
+         "perm_sha256": ds.perm_sha, "init_sha256": init_sha, "ref_reused": reused, "masked_tokens_per_epoch": masked_per_epoch})
 
-    def full_read(step):
-        lps, _ = reader(hrows, lora, scale, f"heldout:{step}")
-        rd = heldout_read(ho, lps, ref, ho_masks, dd, s_ho)
-        tl, _ = reader(trows, lora, scale, f"train_subset:{step}")
-        rd["train"] = train_read(tr_sub, tl, ref, tr_masks, dd)
-        rd["train"]["dose_zone"] = dose_zone(rd["train"]["train_D_diff"])
-        rd["step"] = step
-        return rd
-
-    # step-0 reference check (REVIEW_ROUND1 B3): B == 0 -> c_r == 0 and c_full == 0 exactly on EVERY held-out row
-    rd0 = full_read(0)
-    bad = [(r["i"], r["c"], r["c_full"]) for r in rd0["rows"] if r["c"] != 0.0 or r["c_full"] != 0.0]
-    if bad or len(rd0["rows"]) != len(hrows):
-        raise SystemExit(f"step-0 reference check: {len(bad)} of {len(hrows)} held-out rows have c_r != 0 with B = 0 "
-                         f"(first {bad[:5]})")
-    if rd0["train"]["train_D"] != 0.0 or rd0["train"]["train_D_diff"] != 0.0:
-        raise SystemExit("step-0 reference check: train subset D / D_diff != 0 with B = 0")
-    nll0 = rd0["train"]["masked_nll"]["mean"]
-    (out / "heldout-step-000000.json").write_text(json.dumps(rd0, indent=1, default=float))
-    log({"event": "heldout_read", "step": 0, "D": rd0["heldout"]["D"], "D_diff": rd0["ddiff"]["D_diff"],
-         "masked_nll": nll0, **rd0["style"]})
+    ck_state = {"init_sha256": init_sha, "arm": a.arm, "data_sha256": ds.dsha, "mode": mode}
+    if a.offpath_reads:  # the reader runs the step-0 read and its exact-zero check on the exported init
+        d0 = R0.save_ckpt(out, 0, lora, opt, dict(step=0, epoch=0, **ck_state, init_export=True), _Args(), base_identity)
+        write_read_request(d0, 0, a, out, ds, init_sha, allowed, chip)
+        log({"event": "read_request", "step": 0, "ckpt": str(d0)})
+    else:
+        rd0 = full_read(reader, lora, scale, ds, ref, dd, 0)
+        step0_check(rd0, len(hrows))
+        nll0 = rd0["train"]["masked_nll"]["mean"]
+        (out / "heldout-step-000000.json").write_text(json.dumps(rd0, indent=1, default=float))
+        log(read_log_record(rd0))
     step, cursor, epoch = 0, 0, 0
     gps, rpp = PREREG["groups_per_step"], PREREG["rows_per_pass"]
+    if fast_on:
+        rpp = apply_fast(fast_on, model)
+    groups_e1 = [groups[k] for k in order_e1]
     while step < steps_total:
         if cursor >= len(groups):
             cursor, epoch = 0, epoch + 1
-        chunk = groups[cursor:cursor + gps]
+        seq = groups_e1 if epoch == 0 else groups  # --stream: epoch 1 cached-first; otherwise both are the permutation
+        chunk = seq[cursor:cursor + gps]
         cursor += len(chunk)
+        wait_s = waiter.ensure([g[0] for g in chunk], step=step + 1, what="train") if a.stream else 0.0  # positives only (F6)
         t_step = time.perf_counter()
         step_rows = [g[0] for g in chunk]  # positives only: negatives are never forwarded
+        trim = {"tokens_untrimmed": 0, "tail_removed": 0, "ids": 0, "ids_untrimmed": 0}
+        if a.trim_tail:
+            cut = [trim_row(r) for r in step_rows]
+            step_rows = [t for t, _ in cut]
+            for _, info in cut:
+                for k in trim:
+                    trim[k] += info[k]
         fns = [sft_diff_scale(r["mask"]) for r in step_rows]
-        acc, loss, toks, masked = None, 0.0, 0, 0
-        for b0 in range(0, len(step_rows), rpp):
-            sub, subf = step_rows[b0:b0 + rpp], fns[b0:b0 + rpp]
-            res = model.rows_grads(sub, lora, scale, subf)  # row_grads refuses comp_wkv; rows_grads carries it
-            for r, fn, (grads, info) in zip(sub, subf, res):
-                if info["route_flips_recompute"]:
-                    raise SystemExit(f"router/replay mismatch on recompute (row {r['i']})")
-                gt = T.lora_to_tensors(grads)
-                acc = gt if acc is None else {k: (acc[k] + gt[k]).astype(np.float32) for k in acc}
-                lp = np.asarray(info["logp"], np.float64)
-                w = fn(None).astype(np.float64)
-                loss += float(-(lp * w).sum())
-                toks += len(lp)
-                masked += int(r["mask"].sum())
+        acc, loss, toks, masked = step_grads(model, step_rows, fns, lora, scale, rpp)
         params = T.lora_to_tensors(lora)
         try:
             params, opt, st = T.clip_and_adam(params, acc, len(chunk), opt, lr=a.lr)
@@ -553,31 +946,36 @@ def main(argv=None):
             raise SystemExit(f"divergence at step {step + 1}: {e}")
         lora = T.tensors_to_lora(params, model.layers, sites)
         step += 1
-        log({"event": "step", "step": step, "epoch": epoch, "loss": loss / len(chunk), "grad_norm": st["grad_norm"],
-             "clip_scale": st["clip_scale"], "tokens": toks, "masked_tokens": masked, "rows": len(step_rows),
-             "groups": len(chunk), "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
-             "bytes_read": block.STATS["bytes_read"], "t_read": block.STATS["t_read"]})
+        rec = {"event": "step", "step": step, "epoch": epoch, "loss": loss / len(chunk), "grad_norm": st["grad_norm"],
+               "clip_scale": st["clip_scale"], "tokens": toks, "masked_tokens": masked, "rows": len(step_rows),
+               "groups": len(chunk), "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
+               "bytes_read": block.STATS["bytes_read"], "t_read": block.STATS["t_read"]}
+        if a.trim_tail:
+            rec.update(trim)
+        if a.stream:
+            rec.update(wait_s=wait_s, group_ids=[g[0]["group"] for g in chunk])
+        log(rec)
         pwr = None if a.no_power_check else power.midrun()
         if pwr:
             d = R0.save_ckpt(out, step, lora, opt, {"step": step, "power_stop": pwr}, _Args(), base_identity)
             log({"event": "power_stop", "step": step, "reason": pwr, "ckpt": str(d)})
             raise SystemExit(f"power stop: {pwr}")
         if step in ckpt_steps or step == steps_total:
-            d = R0.save_ckpt(out, step, lora, opt, {"step": step, "epoch": epoch, "init_sha256": init_sha, "arm": a.arm,
-                                                    "data_sha256": dsha, "mode": mode}, _Args(), base_identity)
-            rd = full_read(step)
-            rd["train"]["masked_nll_drop"] = nll0 - rd["train"]["masked_nll"]["mean"]
-            rd["train"]["masked_nll_step0"] = nll0
+            d = R0.save_ckpt(out, step, lora, opt, dict(step=step, epoch=epoch, **ck_state), _Args(), base_identity)
+            if a.offpath_reads:
+                write_read_request(d, step, a, out, ds, init_sha, allowed, chip)
+                log({"event": "read_request", "step": step, "ckpt": str(d)})
+                continue
+            rd = add_nll_drop(full_read(reader, lora, scale, ds, ref, dd, step), nll0)
             (out / f"heldout-step-{step:06d}.json").write_text(json.dumps(rd, indent=1, default=float))
-            log({"event": "heldout_read", "step": step, "D": rd["heldout"]["D"], "p": rd["heldout"]["p_signflip"],
-                 "D_diff": rd["ddiff"]["D_diff"], "p_diff": rd["ddiff"]["p_one_sided"],
-                 "train_D": rd["train"]["train_D"], "train_D_diff": rd["train"]["train_D_diff"],
-                 "dose_zone": rd["train"]["dose_zone"], "masked_nll_drop": rd["train"]["masked_nll_drop"],
-                 **rd["style"], "ckpt": str(d)})
+            log(dict(read_log_record(rd), ckpt=str(d)))
     jd = out / "ckpt" / f"step-{step:06d}"
     (out / "JUDGED").write_text(str(jd) + "\n")
     (out / mode).write_text(f"{mode} run: {step} steps\n")
-    log({"event": "end", "step": step, "judged": str(jd), "mode": mode, "t_total_s": time.perf_counter() - t0})
+    end = {"event": "end", "step": step, "judged": str(jd), "mode": mode, "t_total_s": time.perf_counter() - t0}
+    if a.stream:
+        end.update(stream_waited_s=waiter.waited_s, entries_mix_final=waiter.mix())
+    log(end)
 
 
 class _Args:
