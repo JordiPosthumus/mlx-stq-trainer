@@ -1,0 +1,8 @@
+model-layer-36.safetensors
+model-layer-37.safetensors
+model-layer-38.safetensors
+model-layer-39.safetensors
+model-trunk-36.safetensors
+model-trunk-37.safetensors
+model-trunk-38.safetensors
+model-trunk-39.safetensors

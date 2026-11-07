@@ -23,7 +23,7 @@ while :; do
   if [ -e "$MK/B20_CACHE_DONE" ] && [ "$done_marked" = 0 ]; then
     n_s="$(find out_studio -name entry.json | wc -l | tr -d ' ')"
     n_m="$($S "find $MV/out_m5 -name entry.json | wc -l | tr -d ' '" 2>/dev/null || echo '?')"
-    esha="$( { cat out_studio/*/entry.json; $S "cat $MV/out_m5/*/entry.json" 2>/dev/null; } | python3 -c 'import sys,re,hashlib; s=sorted(re.findall(r"\"sha256\": \"([0-9a-f]{64})\"", sys.stdin.read())); print(hashlib.sha256("\n".join(s).encode()).hexdigest()[:16], len(s))' 2>/dev/null || echo '? ?')"
+    esha="$( { cat out_studio/*/entry.json; $S "cat $MV/out_m5/*/entry.json" 2>/dev/null; } | python3 -c 'import sys,re,hashlib; s=sorted(re.findall(r"\"sha256\":\s*\"([0-9a-f]{64})\"", sys.stdin.read())); print(hashlib.sha256("\n".join(s).encode()).hexdigest()[:16], len(s))' 2>/dev/null || echo '? ?')"
     echo "$(date '+%F %T') B20 cache complete: $(wc -l < keys_all.txt | tr -d ' ') rows (studio $n_s on $B/out_studio + rsynced to $MV/out_studio; m5 $n_m on $MV/out_m5); rows_b20.npz sha256 0ba1686526677b8c2752262ce50b3379aff9e1d1663df795ad0de63583d318ca; entry-sha digest $esha; producer dsv41-cpu boundary 20 (classes apple-m1-ultra, apple-m5-max; EQ gate: $(cat "$MK/B20_PRODUCER_EQ" 2>/dev/null | cut -c1-60))" > "$MK/B20_CACHE_DONE"
     log "MARK B20_CACHE_DONE (rewritten with counts)"; done_marked=1; exit 0
   fi

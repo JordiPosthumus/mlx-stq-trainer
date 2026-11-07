@@ -114,7 +114,10 @@ def main():
         logf.write(line + "\n")
         logf.flush()
 
-    todo = [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists()]
+    # entries moved to the M5 Mover and removed here by the verified rolling delete are listed in <out>/.moved_elsewhere
+    moved_file = out / ".moved_elsewhere"
+    moved = set(moved_file.read_text().split()) if moved_file.exists() else set()
+    todo = [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists() and entry_name(rows[k]) not in moved]
     log(f"{len(keys)} rows, {len(todo)} to produce, group {a.group}, threads {a.threads}, binding producer dsv41-cpu, boundary {a.boundary}, class {producer_class}")
     if not todo:
         log("nothing to produce")
