@@ -20,6 +20,8 @@ gradients summed in bf16 (torch autograd), e.g. h and h_mid.
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
 import numpy as np
@@ -34,6 +36,63 @@ from .stq_linear import stq_base
 
 STATS = {"evals": 0, "t_decode": 0.0, "t_read": 0.0, "bytes_read": 0, "route_flips_recompute": 0}
 PROF = {}  # wall seconds per segment (each ends at an ev() sync); see _tick
+
+# ---------- fast-path flags (ported from b20-fast 5558c34; kforge B20_FASTPATH). Every default is OFF = the original
+# code path, op for op. Each item below was byte-identical to OFF on the M5 GPU (B20 config, 4 real rows); the repair
+# pilot config is re-checked by tools/rt_fastpath_check.py (driver tools/rt_fastpath_driver.sh).
+#   prefetch N        read the next N experts' packed banks (numpy, disk/page cache) in a background thread while the GPU
+#                     works; the same bytes reach the same decode (only the CPU read overlaps).
+#   lazy_decode       no per-expert eval after the decode: the decode joins the routed GEMMs' graph (fewer syncs).
+#   expert_f32        decode each expert to fp32 ONCE per pass (fp16 -> fp32 is exact) instead of casting the fp16 M to
+#                     fp32 inside every per-row GEMM call (stq_base's astype is then a no-op).
+#   expert_cache_gb   LRU of decoded expert banks (keyed by layer file + expert, bounded in GB): a bank decoded in one
+#                     pass (forward / backward / next sub-batch) is reused, not re-read and re-decoded.
+#   compile           mx.compile(shapeless) of the swiglu activation core (clamp, silu, product, route weight).
+# NOT ported (b20-fast only): group_rows (routes differed on the GPU), the fp16/bf16 GEMM precision variant (not exact),
+# the GEMM probe instrumentation.
+FAST_DEFAULTS = {"prefetch": 0, "lazy_decode": False, "expert_f32": False, "expert_cache_gb": 0.0, "compile": False}
+FAST = dict(FAST_DEFAULTS)
+_ECACHE = OrderedDict()  # (banks_path, expert, f32) -> [STQ x3]
+_ECACHE_BYTES = [0]
+_POOL = []
+
+
+def set_fast(**kw):
+    """Set fast-path flags (unknown names refused); clears the expert cache. set_fast() restores every default."""
+    bad = set(kw) - set(FAST_DEFAULTS)
+    if bad:
+        raise ValueError(f"unknown fast flags {sorted(bad)}")
+    new = dict(FAST_DEFAULTS, **kw)
+    if int(new["prefetch"]) < 0 or float(new["expert_cache_gb"]) < 0:
+        raise ValueError("prefetch / expert_cache_gb must be >= 0")
+    FAST.clear()
+    FAST.update(new)
+    clear_expert_cache()
+    return dict(FAST)
+
+
+def clear_expert_cache():
+    _ECACHE.clear()
+    _ECACHE_BYTES[0] = 0
+
+
+# ---------- LoRA rounding mode (--lora-round). Default "trainer" = the original formula, op for op. ----------
+#   trainer  y = (base_f32(x) + scale * z).astype(x.dtype)                       one rounding (spec LoRALinear)
+#   sushi    y = base_f32(x).astype(x.dtype) + (scale * z).astype(x.dtype)       what sushi serves (dsv41_model.zig
+#            loraAdd / loraAddZ: base = the projection rounded to x's dtype, d = astype(z * scale, x.dtype), base + d
+#            in x's dtype, i.e. bf16(f32(bf16 base) + f32(bf16 d)) for bf16 x), with z = (f32(x) @ a) @ b in fp32.
+#            astype is the identity in the backward (its VJP casts the cotangent back), so the gradient formula is the
+#            trainer's; only the forward values (and through them the cotangents) change.
+LORA_ROUNDS = ("trainer", "sushi")
+LORA_ROUND = ["trainer"]
+
+
+def set_lora_round(mode="trainer"):
+    """Select the LoRA rounding mode for every LoRA site (lora_apply). set_lora_round() restores the default."""
+    if mode not in LORA_ROUNDS:
+        raise ValueError(f"lora round {mode!r} not in {LORA_ROUNDS}")
+    LORA_ROUND[0] = mode
+    return mode
 
 
 def _tick(key, t0):
@@ -62,7 +121,11 @@ class STQ:
 
 
 def lora_apply(base: STQ, x, a, b, scale):
+    """Every LoRA site of the trainer goes through here (block.site, the grouped wo_a, stqtrain's comp_wkv hook and
+    comp_tail). The rounding follows LORA_ROUND (see set_lora_round)."""
     z = (x.astype(mx.float32) @ a) @ b
+    if LORA_ROUND[0] == "sushi":
+        return base.f32(x).astype(x.dtype) + (scale * z).astype(x.dtype)
     return (base.f32(x) + scale * z).astype(x.dtype)
 
 
@@ -151,18 +214,48 @@ class LayerWeights:
              for a in (t.m,)])
 
     def expert(self, e):
+        return self.decode_raw(self.read_raw(e))  # w1 (gate), w3 (up), w2 (down)
+
+    def read_raw(self, e):
+        """The packed banks of expert e (numpy; the disk / page-cache read). Thread-safe (the prefetch thread)."""
         g, b = stq.expert_bank(self.group_sizes, e)
         t0 = time.perf_counter()
         raw = [stq.read_stq_linear(self.banks_path, f"model.layers.{self.layer}.mlp.switch_mlp.{p}.g{g}", b)
                for p in ("gate_proj", "up_proj", "down_proj")]
         STATS["t_read"] += time.perf_counter() - t0
         STATS["bytes_read"] += sum(t.nbytes + s.nbytes + v.nbytes for t, s, v in raw)
+        return raw
+
+    def decode_raw(self, raw):
         t0 = time.perf_counter()
         ms = [STQ(stq.decode(mx.array(t), self.expert_dec), mx.array(s.astype(np.float32)),
                   mx.array(v.astype(np.float32))) for t, s, v in raw]
-        ev(*[m.m for m in ms])
+        if FAST["expert_f32"]:  # exact widening, once per pass (stq_base's astype(float32) is then a no-op)
+            for m in ms:
+                m.m = m.m.astype(mx.float32)
+        if not FAST["lazy_decode"]:
+            ev(*[m.m for m in ms])
         STATS["t_decode"] += time.perf_counter() - t0
-        return ms  # w1 (gate), w3 (up), w2 (down)
+        return ms
+
+
+_ACT = {}
+
+
+def _act_compiled(limit, has_w):
+    """--compile: the swiglu activation core of swiglu_expert, op for op, as one mx.compile(shapeless) function."""
+    key = (limit, has_w)
+    if key not in _ACT:
+        def act(gate, up, *w):
+            if limit > 0:
+                gate = mx.where(gate < limit, gate, limit)
+                up = mx.clip(up, -limit, limit)
+            hidden = (gate * mx.sigmoid(gate)) * up
+            if w:
+                hidden = hidden * w[0]
+            return hidden
+        _ACT[key] = mx.compile(act, shapeless=True)
+    return _ACT[key]
 
 
 def swiglu_expert(x, w, ms, limit, lora=None, scale=0.0):
@@ -171,6 +264,9 @@ def swiglu_expert(x, w, ms, limit, lora=None, scale=0.0):
     lora = lora or {}
     gate = site(ms[0], x, lora, "w1", scale).astype(mx.float32)
     up = site(ms[1], x, lora, "w3", scale).astype(mx.float32)
+    if FAST["compile"]:
+        hidden = _act_compiled(float(limit), w is not None)(gate, up, *(() if w is None else (w,)))
+        return site(ms[2], hidden.astype(x.dtype), lora, "w2", scale)
     if limit > 0:
         gate = mx.where(gate < limit, gate, limit)
         up = mx.clip(up, -limit, limit)
@@ -300,6 +396,8 @@ class Layer:
         """xlora: {expert id: {w1, w3, w2: (a, b)}} - those experts run the spec LoRALinear on each projection (the
         down delta sees the route-weighted hidden, as the base w2 does); every other expert is unchanged."""
         outs = [mx.zeros((x.shape[0], x.shape[1]), dtype=mx.float32) for x in xs]
+        if self._fast_moe(xlora):
+            return self._moe_forward_fast(slots, xs, ws, outs)
         for k in range(self.n_exp):
             if not any(len(sl[k][0]) for sl in slots):
                 continue
@@ -451,6 +549,8 @@ class Layer:
         xg = [{e: {p: (mx.zeros(xlora[e][p][0].shape, dtype=mx.float32), mx.zeros(xlora[e][p][1].shape,
                                                                                     dtype=mx.float32))
                    for p in XPROJ} for e in xlora} for _ in xs] if xlora else None
+        if self._fast_moe(xlora):
+            return self._moe_backward_fast(slots, xs, ws, cots, dxs, dws)
         for k in range(self.n_exp):
             if not any(len(sl[k][0]) for sl in slots):
                 continue
@@ -480,3 +580,112 @@ class Layer:
                 ev(*dxs, *dws, *([t for g in xg for d in g.values() for ab in d.values() for t in ab] if xg else []))
         ev(*dxs, *dws, *([t for g in xg for d in g.values() for ab in d.values() for t in ab] if xg else []))
         return dxs, dws, xg
+
+    # ---------- fast routed-MoE paths (prefetch / expert cache); FAST all off -> never entered ----------
+    # The per-row GEMMs, adds and evals are the default loop's, in the same order; only where an expert's banks come
+    # from changes (prefetched bytes, or a cached decode of the same bytes).
+    def _fast_moe(self, xlora):
+        on = bool(FAST["prefetch"]) or float(FAST["expert_cache_gb"]) > 0
+        if on and xlora:
+            raise ValueError("fast prefetch / expert_cache_gb do not support xexp LoRA (per-row xexp grads)")
+        return on
+
+    def _experts(self, ks):
+        """Yield (k, [w1, w3, w2]) for the experts ks in order. Banks come from the decoded-expert cache (expert_cache_gb)
+        or W.expert; with prefetch N the next N uncached experts' packed banks are read by a background thread (numpy;
+        the same bytes as W.read_raw in the main thread) while the GPU works."""
+        W = self.W
+        budget = float(FAST["expert_cache_gb"]) * 1e9
+        pf = int(FAST["prefetch"]) if hasattr(W, "read_raw") else 0
+        path = (getattr(W, "banks_path", None) or f"id{id(W)}", bool(FAST["expert_f32"]))
+        todo = [k for k in ks if (path, k) not in _ECACHE] if budget > 0 else list(ks)
+        it, futs = iter(todo), {}
+        pool = _pool() if pf else None
+
+        def submit():
+            while len(futs) < pf:
+                nk = next(it, None)
+                if nk is None:
+                    return
+                futs[nk] = pool.submit(W.read_raw, nk)
+
+        try:
+            for k in ks:
+                key = (path, k)
+                ms = _ECACHE.get(key) if budget > 0 else None
+                if ms is not None:
+                    _ECACHE.move_to_end(key)
+                    STATS["cache_hits"] = STATS.get("cache_hits", 0) + 1
+                    yield k, ms
+                    continue
+                if pf:
+                    submit()
+                    fut = futs.pop(k, None)
+                    t0 = time.perf_counter()
+                    raw = fut.result() if fut is not None else W.read_raw(k)
+                    STATS["t_read_wait"] = STATS.get("t_read_wait", 0.0) + (time.perf_counter() - t0)
+                    submit()
+                    ms = W.decode_raw(raw)
+                else:
+                    ms = W.expert(k)
+                if budget > 0:
+                    _cache_put(key, ms, budget)
+                yield k, ms
+        finally:
+            for f in futs.values():
+                f.result()  # let in-flight reads finish (no dangling thread work into the next pass)
+
+    def _moe_forward_fast(self, slots, xs, ws, outs):
+        ks = [k for k in range(self.n_exp) if any(len(sl[k][0]) for sl in slots)]
+        for k, ms in self._experts(ks):
+            for r, sl in enumerate(slots):
+                tok, slot = sl[k]
+                if len(tok):
+                    ti = mx.array(tok.astype(np.int32))
+                    wk = ws[r][ti, mx.array(slot.astype(np.int32))][:, None]
+                    y = swiglu_expert(mx.take(xs[r], ti, axis=0), wk, ms, self.W.limit)
+                    outs[r] = outs[r].at[ti].add(y.astype(mx.float32))
+            if k % self.ec == self.ec - 1:
+                ev(*outs)
+        ev(*outs)
+        return outs
+
+    def _moe_backward_fast(self, slots, xs, ws, cots, dxs, dws):
+        ks = [k for k in range(self.n_exp) if any(len(sl[k][0]) for sl in slots)]
+        for k, ms in self._experts(ks):
+            for r, sl in enumerate(slots):
+                tok, slot = sl[k]
+                if len(tok):
+                    ti, si = mx.array(tok.astype(np.int32)), mx.array(slot.astype(np.int32))
+                    wk = ws[r][ti, si][:, None]
+                    _, (di, dr) = mx.vjp(lambda z, w_: swiglu_expert(z, w_, ms, self.W.limit),
+                                         [mx.take(xs[r], ti, axis=0), wk], [mx.take(cots[r], ti, axis=0)])
+                    dxs[r] = dxs[r].at[ti].add(di.astype(mx.float32))
+                    dws[r] = dws[r].at[ti, si].add(dr[:, 0].astype(mx.float32))
+            if k % self.ec == self.ec - 1:
+                ev(*dxs, *dws)
+        ev(*dxs, *dws)
+        return dxs, dws, None
+
+
+def _pool():
+    if not _POOL:
+        _POOL.append(ThreadPoolExecutor(max_workers=1, thread_name_prefix="b20fast-prefetch"))
+    return _POOL[0]
+
+
+def _cache_put(key, ms, budget):
+    """Insert a decoded bank; evict least-recently-used banks of OTHER layer files first. A bank is not cached when only
+    banks of its own layer pass could make room (evicting the pass's not-yet-reached cached banks would defeat reuse)."""
+    nb = sum(int(m.m.nbytes) + int(m.suh.nbytes) + int(m.svh.nbytes) for m in ms)
+    if nb > budget:
+        return False
+    while _ECACHE_BYTES[0] + nb > budget:
+        victim = next((kk for kk in _ECACHE if kk[0] != key[0]), None)
+        if victim is None:
+            return False
+        old = _ECACHE.pop(victim)
+        _ECACHE_BYTES[0] -= sum(int(m.m.nbytes) + int(m.suh.nbytes) + int(m.svh.nbytes) for m in old)
+    _ECACHE[key] = ms
+    _ECACHE_BYTES[0] += nb
+    return True

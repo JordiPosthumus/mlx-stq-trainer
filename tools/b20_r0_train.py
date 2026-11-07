@@ -52,6 +52,16 @@ the measurement-only repair held-out set (--repair-heldout, strata ho_solve / ho
 per-row mean delta log-prob over the Turn-2 tokens, the solve mean (one-sided sign-flip p) and the solve-minus-fail
 contrast (label-permutation p). The train-subset read is masked NLL + dP (no train D / D_diff: no negatives).
 
+Fast path (branch repair-rt-m5-fast; ported from b20-fast 5558c34; every flag defaults OFF = the code above op for op,
+and run.json carries no trace of an OFF flag): --fast-rpp 4, --fast-prefetch N, --fast-lazy-decode, --fast-expert-f32,
+--fast-expert-cache-gb G, --fast-spec-batch, --fast-compile. Each was byte-identical to OFF on the M5 GPU in the B20
+config (kforge runs/r1-markers/B20_FASTPATH); the repair pilot config is re-checked by tools/rt_fastpath_check.py
+(driver tools/rt_fastpath_driver.sh). Not ported: --fast-group-rows (routes differed), the fp16/bf16 GEMM variants.
+LoRA rounding (--lora-round, default trainer = the spec LoRALinear rounded once): `sushi` makes every LoRA site's
+forward value what sushi serves (block.set_lora_round; dsv41_model.zig loraAdd): bf16(base) + bf16(scale * z) in bf16.
+A non-default mode is recorded in run.json (lora_round) and in every checkpoint's state.json; --resume refuses a mode
+that differs from the original run's.
+
 """
 import argparse
 import hashlib
@@ -167,6 +177,63 @@ def trim_row(r):
         raise AssertionError("trim dropped a supervised token of M")
     return t, {"tokens": tmax + 1, "tokens_untrimmed": n, "tail_removed": n - tmax - 1, "ids": keep - 1,
                "ids_untrimmed": len(r["input_ids"]) - 1}
+
+
+def step_grads(model, step_rows, fns, lora, scale, rpp, row_hook=None):
+    """One training step's gradient computation (the trainer's loop; tools/rt_fastpath_check.py runs this very
+    function): rows_grads over sub-batches of rpp rows, each row's grads folded into acc in ROW ORDER (D19), the masked
+    loss summed. row_hook(i, row, per-row tensors, info) (instrumentation) sees every row's grads before the fold.
+    Returns (acc {key: fp32}, loss sum, tokens, masked tokens)."""
+    acc, loss, toks, masked = None, 0.0, 0, 0
+    i = 0
+    for b0 in range(0, len(step_rows), rpp):
+        sub, subf = step_rows[b0:b0 + rpp], fns[b0:b0 + rpp]
+        res = model.rows_grads(sub, lora, scale, subf)  # row_grads refuses comp_wkv; rows_grads carries it
+        for r, fn, (grads, info) in zip(sub, subf, res):
+            if info["route_flips_recompute"]:
+                raise SystemExit(f"router/replay mismatch on recompute (row {r['i']})")
+            gt = T.lora_to_tensors(grads)
+            if row_hook is not None:
+                row_hook(i, r, gt, info)
+            i += 1
+            acc = gt if acc is None else {k: (acc[k] + gt[k]).astype(np.float32) for k in acc}
+            lp = np.asarray(info["logp"], np.float64)
+            w = fn(None).astype(np.float64)
+            loss += float(-(lp * w).sum())
+            toks += len(lp)
+            masked += int(r["mask"].sum())
+    return acc, loss, toks, masked
+
+
+# Fast-path exact speedups (default OFF = the behaviour above). Adopting a set for a run is the coordinator's call after
+# tools/rt_fastpath_check.py shows it byte-identical on the GPU for that run's config.
+FAST_ARGS = ("fast_rpp", "fast_prefetch", "fast_lazy_decode", "fast_expert_f32", "fast_expert_cache_gb",
+             "fast_spec_batch", "fast_compile")
+
+
+def fast_config(a):
+    """{flag: value} of the --fast-* flags that are ON (empty = the original behaviour)."""
+    on = {k: getattr(a, k) for k in FAST_ARGS if getattr(a, k, None) not in (None, False, 0, 0.0)}
+    if "fast_rpp" in on and on["fast_rpp"] not in (1, 2, 4):
+        raise SystemExit(f"--fast-rpp {on['fast_rpp']}: 1, 2 or 4 (rows per pass within a 4-group step)")
+    return on
+
+
+def apply_fast(on, model):
+    """Set the block / Model switches for the --fast-* flags in `on` (fast_config); returns rows per pass."""
+    block.set_fast(prefetch=int(on.get("fast_prefetch", 0)), lazy_decode=bool(on.get("fast_lazy_decode", False)),
+                   expert_f32=bool(on.get("fast_expert_f32", False)),
+                   expert_cache_gb=float(on.get("fast_expert_cache_gb", 0.0)), compile=bool(on.get("fast_compile", False)))
+    model.fast_spec_batch = bool(on.get("fast_spec_batch", False))
+    return int(on.get("fast_rpp", PREREG["rows_per_pass"]))
+
+
+def run_args_record(a):
+    """vars(a) as run.json records it: an OFF --fast-* flag and the default --lora-round are left out, so a run without
+    them writes the original run.json."""
+    on = fast_config(a)
+    return {k: v for k, v in vars(a).items()
+            if (k not in FAST_ARGS or k in on) and not (k == "lora_round" and v == "trainer")}
 
 
 # ------------------------------------------------------------------------------------------------ data (CPU)
@@ -795,6 +862,17 @@ def parse_args(argv=None):
     ap.add_argument("--variant", default=None, help="sft_full only: RT1-Q (no comp_wkv) or RT1-KV (--comp-wkv)")
     ap.add_argument("--repair-heldout", default=None, help="sft_full only: rt-ho.rows.jsonl (measurement-only read)")
     ap.add_argument("--repair-heldout-sha", default=None, help="sha256 of --repair-heldout (pre-registered)")
+    ap.add_argument("--lora-round", choices=block.LORA_ROUNDS, default="trainer",
+                    help="LoRA rounding: trainer = (base_f32 + scale z) rounded once (default); sushi = what sushi "
+                         "serves, bf16(base) + bf16(scale z) (block.set_lora_round)")
+    fa = ap.add_argument_group("fast-path exact speedups (default off; see tools/rt_fastpath_check.py)")
+    fa.add_argument("--fast-rpp", type=int, default=None, help="rows per pass in a training step (PREREG 2)")
+    fa.add_argument("--fast-prefetch", type=int, default=0, help="read N experts ahead in a background thread")
+    fa.add_argument("--fast-lazy-decode", action="store_true", help="no per-expert eval after the decode")
+    fa.add_argument("--fast-expert-f32", action="store_true", help="decode experts to fp32 once per pass")
+    fa.add_argument("--fast-expert-cache-gb", type=float, default=0.0, help="decoded expert-bank LRU budget (GB)")
+    fa.add_argument("--fast-spec-batch", action="store_true", help="layer 20 (spec) over the sub-batch, not per row")
+    fa.add_argument("--fast-compile", action="store_true", help="mx.compile the swiglu activation core")
     return ap.parse_args(argv)
 
 
@@ -982,8 +1060,19 @@ def draw_or_load_init(a, model, sites, out):
 
 
 def main(argv=None):
+    """The trainer; the process-wide block switches (--fast-*, --lora-round) are restored to their defaults on exit."""
+    try:
+        return _main(argv)
+    finally:
+        block.set_fast()
+        block.set_lora_round()
+
+
+def _main(argv=None):
     a = parse_args(argv)
     steps_total, ckpt_steps, judged, mode = check_prereg(a)
+    fast_on = fast_config(a)  # refuse a bad --fast-rpp before any work
+    block.set_lora_round(a.lora_round)  # before any forward (references, reads, steps)
     dd = load_ddiff(a.ddiff_probe)
     mx.set_cache_limit(int(a.mlx_cache_limit_gb) << 30)
     tier = require_tier_a()
@@ -998,6 +1087,10 @@ def main(argv=None):
         raise SystemExit("--resume-validate-steps needs --resume")
     if a.resume and a.offpath_reads:
         raise SystemExit("--resume supports the inline-read run only")
+    if a.resume:
+        orig = json.loads((Path(a.resume_run) / "run.json").read_text()).get("lora_round", "trainer")
+        if orig != a.lora_round:
+            raise SystemExit(f"--resume: --lora-round {a.lora_round} != the original run's {orig}")
     if a.resume and a.ref_dir is None:
         a.ref_dir = str(Path(a.resume_run) / "ref")
     out.mkdir(parents=True, exist_ok=bool(a.resume))
@@ -1074,7 +1167,7 @@ def main(argv=None):
         reader = Reader(dd, model, a.read_batch, log)
         ref, reused = compute_references(reader, lora, out, a.ref_dir, chip, ds, entry_sha)
     masked_per_epoch = int(sum(g[0]["mask_info"]["m_size"] for g in groups))
-    meta = {"env": env, "tier": tier, "args": vars(a), "prereg": {k: (list(v) if isinstance(v, tuple) else v)
+    meta = {"env": env, "tier": tier, "args": run_args_record(a), "prereg": {k: (list(v) if isinstance(v, tuple) else v)
                                                                   for k, v in (PREREG_RT if rt else PREREG).items()},
             "mode": mode, "steps_total": steps_total, "ckpt_steps": list(ckpt_steps), "judged": judged,
             "data_sha256": ds.dsha, "perm_sha256": ds.perm_sha, "groups": len(groups), "rows": len(rows),
@@ -1096,6 +1189,10 @@ def main(argv=None):
     if rt:
         meta["rt"] = {"variant": a.variant, "read_steps": list(read_steps), "e1": e1, "e2": e2,
                       "drift_max": PREREG_RT["drift_max"], "repair_heldout": ds.rho_rec}
+    if fast_on:  # fast path (absent = the original run.json)
+        meta["fast"] = dict(fast_on)
+    if a.lora_round != "trainer":  # absent = the trainer rounding
+        meta["lora_round"] = a.lora_round
     if a.trim_tail or a.stream or a.offpath_reads:  # PLAN_B20 section 13 (absent = the section-10 run)
         meta["speedups"] = {"trim_tail": a.trim_tail, "stream": stream_rec, "offpath_reads": a.offpath_reads,
                             "train_bindings": allowed}
@@ -1112,6 +1209,8 @@ def main(argv=None):
     ck_args = _ArgsRT() if rt else _Args()
     if rt:
         ck_state["variant"] = a.variant
+    if a.lora_round != "trainer":
+        ck_state["lora_round"] = a.lora_round
     drift = {}
     if rt and a.resume:  # the reads before the resume point live in the original run dir
         for s_ in read_steps:
@@ -1132,6 +1231,8 @@ def main(argv=None):
         log(read_log_record(rd0))
     step, cursor, epoch = 0, 0, 0
     gps, rpp = PREREG["groups_per_step"], PREREG["rows_per_pass"]
+    if fast_on:
+        rpp = apply_fast(fast_on, model)
     groups_e1 = [groups[k] for k in order_e1]
     for _ in range(resume_step):  # replay the data cursor exactly as the loop below advances it
         if cursor >= len(groups):
@@ -1160,20 +1261,7 @@ def main(argv=None):
                 for k in trim:
                     trim[k] += info[k]
         fns = [sft_diff_scale(r["mask"]) for r in step_rows]
-        acc, loss, toks, masked = None, 0.0, 0, 0
-        for b0 in range(0, len(step_rows), rpp):
-            sub, subf = step_rows[b0:b0 + rpp], fns[b0:b0 + rpp]
-            res = model.rows_grads(sub, lora, scale, subf)  # row_grads refuses comp_wkv; rows_grads carries it
-            for r, fn, (grads, info) in zip(sub, subf, res):
-                if info["route_flips_recompute"]:
-                    raise SystemExit(f"router/replay mismatch on recompute (row {r['i']})")
-                gt = T.lora_to_tensors(grads)
-                acc = gt if acc is None else {k: (acc[k] + gt[k]).astype(np.float32) for k in acc}
-                lp = np.asarray(info["logp"], np.float64)
-                w = fn(None).astype(np.float64)
-                loss += float(-(lp * w).sum())
-                toks += len(lp)
-                masked += int(r["mask"].sum())
+        acc, loss, toks, masked = step_grads(model, step_rows, fns, lora, scale, rpp)
         params = T.lora_to_tensors(lora)
         try:
             params, opt, st = T.clip_and_adam(params, acc, len(chunk), opt, lr=a.lr)
@@ -1198,7 +1286,9 @@ def main(argv=None):
             power.recharge_pause(log)  # on AC with a low battery: wait for the charger to catch up (GPU idle)
         pwr = None if a.no_power_check else power.midrun()
         if pwr:
-            d = R0.save_ckpt(out, step, lora, opt, {"step": step, "power_stop": pwr}, ck_args, base_identity)
+            d = R0.save_ckpt(out, step, lora, opt, dict({"step": step, "power_stop": pwr},
+                                                         **({} if a.lora_round == "trainer" else {"lora_round": a.lora_round})),
+                             ck_args, base_identity)
             log({"event": "power_stop", "step": step, "reason": pwr, "ckpt": str(d)})
             raise SystemExit(f"power stop: {pwr}")
         if step in ckpt_steps or step == steps_total:
