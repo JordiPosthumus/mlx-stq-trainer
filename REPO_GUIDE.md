@@ -39,11 +39,16 @@ workspace (`~/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge`
 | `c1-xexp` | 272ddb6 | r0b +18 | C1: per-expert LoRA `xexp`, expert selection, routing dump, dose calibration and verdict tools, run_guard RSS trigger | c1-* and c1d2-* runs (run.json git 650dd09, df1af82, f913eb0, a79fb17, 6c972a3, all in this history) |
 | `round1-sft` | 272ddb6 | = c1-xexp | **Same commit as c1-xexp.** The R1 SFT trainer was never committed here; see section 4. | none directly |
 | `b20-compwkv` | d70b9f7 | c1-xexp +2 | B20 arm: frozen spec L20, comp_wkv, `b20_r0_train.py`, smoke, `tools/prefix/b20/` producer driver, plus r1sft_r0_train.py (Nov 4 version) | **B20 pilot** (script sha 8f6a91d1 = this branch), b20-smoke |
-| `b20-full` | da540b7 + this guide | b20-compwkv +1 | Section-13 speedups (`--trim-tail/--stream/--offpath-reads`, default off, **all three FAILED their Nov 5 tests and were never used**), `--resume*`, `power.recharge_pause`, `b20_adapter_variants.py` | **B20 main steps 81-224** (resume, script sha 38fef977), b20-resume-val(2) |
-| `b20-fast` | 5558c34 + this guide | b20-compwkv +1 | Section-13 tree plus the exact **fastpath** speedups (`--fast-*`), `b20_fastpath_check.py`, `b20_profile_step.py`, `tests/test_b20fast.py`. **Lacks** --resume and recharge_pause. | Fastpath and profile measurements only. Never used for a training run. |
+| `b20-full` | da540b7 + guide + 51a9281 + 664d827 | b20-compwkv +1 | Section-13 speedups (`--trim-tail/--stream/--offpath-reads`, default off, **all three FAILED their Nov 5 tests and were never used**), `--resume*`, `power.recharge_pause`, `b20_adapter_variants.py`. Also `tools/adoption/` (the M5 launch helpers, 51a9281) and the B20 chain drivers from prefix-work in `tools/prefix/` and `tools/prefix/b20/` (664d827). | **B20 main steps 81-224** (resume, script sha 38fef977), b20-resume-val(2) |
+| `b20-fast` | 5558c34 + guide | b20-compwkv +1 | Section-13 tree plus the exact **fastpath** speedups (`--fast-*`), `b20_fastpath_check.py`, `b20_profile_step.py`, `tests/test_b20fast.py`. **Lacks** --resume and recharge_pause. | Fastpath and profile measurements only. Never used for a training run. |
 
-Lineage: `main` and `r0-pin` split at 2a5f112. The chain is r0-pin -> r0b -> {round1, c1-xexp (= round1-sft) -> b20-compwkv -> {b20-full, b20-fast}}.
-Only b20-fast and the guide commits are local. Push is still pending Jason's OK.
+| `b20-main-s1-80` | cc3f5fa | b20-compwkv +1 | The exact tree that ran **B20 main steps 1-80**: Studio `mlx-stq-trainer-b20full`, before the resume patch | **B20 main steps 1-80** (script sha c4ee5e4a) |
+| `r1sft-nov2` | 83bb7d2 | 272ddb6 (round1-sft) +1 | The Nov 2 `r1sft_r0_train.py` and `test_r1sft.py` from M5 `tree-r1sft` | **r1-pilot, r1-A, r1-B, r1-C** (script sha 4643a458) |
+| `repair-rt` | b238711 | b20-compwkv +1 | Repair-trajectory SFT (`--objective sft_full`, pos_only loader) plus `REPAIRTRAIN_2026-11-07.patch`, from Studio `mlx-stq-trainer-repair` | prep only, not launched |
+| `repair-rt-m5` | db2bb76 | b20-full (c536eaa) +1 | The same features on the resume-capable tree, plus `REPAIRTRAIN_M5_2026-11-07.patch`, from Studio `mlx-stq-trainer-repair-m5` | prep only, not launched |
+
+Lineage: `main` and `r0-pin` split at 2a5f112. The chain is r0-pin -> r0b -> {round1, c1-xexp (= round1-sft) -> {r1sft-nov2, b20-compwkv -> {b20-full -> repair-rt-m5, b20-fast, b20-main-s1-80, repair-rt}}}.
+All branches above are on `private` (pushed 2026-11-07).
 
 ## 3. Worktrees (all on the Studio, `git worktree list`)
 
@@ -59,13 +64,17 @@ Only b20-fast and the guide commits are local. Push is still pending Jason's OK.
 | `~/experiments/mlx-stq-trainer-b20-git` | b20-compwkv | clean |
 | `~/experiments/mlx-stq-trainer-b20full-git` | b20-full | clean |
 | `~/experiments/mlx-stq-trainer-b20fast-git` | b20-fast | Created 2026-11-07 from the M5 tree-b20fast |
+| `~/experiments/mlx-stq-trainer-b20main-s1-80-git` | b20-main-s1-80 | Created 2026-11-07 |
+| `~/experiments/mlx-stq-trainer-r1sft-nov2-git` | r1sft-nov2 | Created 2026-11-07 |
+| `~/experiments/mlx-stq-trainer-repair-rt-git` | repair-rt | Created 2026-11-07 |
+| `~/experiments/mlx-stq-trainer-repair-rt-m5-git` | repair-rt-m5 | Created 2026-11-07 |
 | scratchpad `wt-c1v`, `wt-r0b` (/private/tmp) | detached | Stale and prunable. Their commits are on branches. |
 
-## 4. Plain copies (no .git). Is their code in git?
+## 4. Plain copies (no .git) and where their code now lives in git
 
 The comparison was run on 2026-11-07. Each tree was hashed and compared against every branch tip, and every
 remaining file against all reachable git objects. It excluded runs/, .venv, `__pycache__`, .DS_Store, *.bak*, *.pyc
-and BUILD_STAMP.json. **Caution:** in the b20* trees, BUILD_STAMP.json `git: 272ddb6` names the base the tree was
+and BUILD_STAMP.json. All code found only in plain copies was committed on 2026-11-07; the last column names the branch. **Caution:** in the b20* trees, BUILD_STAMP.json `git: 272ddb6` names the base the tree was
 rsynced from, not the code it holds. Identify the code a run used by `env.script_sha256` in its run.json.
 
 ### Studio (`~/experiments/`)
@@ -73,12 +82,12 @@ rsynced from, not the code it holds. Identify the code a run used by `env.script
 | Copy | What it is | Used by | Code status |
 |---|---|---|---|
 | `mlx-stq-trainer-b20` | B20 pilot tree, after the comp_wkv patch | B20 pilot launch (synced to M5 tree-b20) | in git (= b20-compwkv) |
-| `mlx-stq-trainer-compwkv` | Pilot tree **before** the comp_wkv patch (backup) | none | **NOT in git**: `tools/b20_r0_train.py` (sha f0e37fae), `tools/b20_smoke.sh`, `tests/test_b20_sft_diff.py`. Superseded by b20-compwkv. |
-| `mlx-stq-trainer-b20full` | Section-13 tree, Nov 4 17:54, **before the resume patches**. `launch_guarded.sh` ran from here. | **B20 main steps 1-80** (script sha c4ee5e4a) | **NOT in git**: `tools/b20_r0_train.py` (c4ee5e4a). This is the only copy of the code that trained B20 main steps 1-80. It is b20-full minus the --resume patch. |
+| `mlx-stq-trainer-compwkv` | Pilot tree **before** the comp_wkv patch (backup) | none | **Not versioned on purpose.** It differs from git in `tools/b20_r0_train.py` (sha f0e37fae), `tools/b20_smoke.sh` and `tests/test_b20_sft_diff.py`. It is superseded by b20-compwkv. |
+| `mlx-stq-trainer-b20full` | Section-13 tree, Nov 4 17:54, **before the resume patches**. `launch_guarded.sh` ran from here. | **B20 main steps 1-80** (script sha c4ee5e4a) | branch **`b20-main-s1-80`** (cc3f5fa). Its `tools/b20_r0_train.py` (c4ee5e4a) is b20-full minus the --resume patch. |
 | `mlx-stq-trainer-b20fast` | Same code as b20-fast. Also holds `runs/fastpath/` results. | fastpath check | in git (b20-fast) |
-| `mlx-stq-trainer-repair` | b20-compwkv + `REPAIRTRAIN_2026-11-07.patch` applied (`--objective sft_full`, `--repair-heldout(-sha)`, `--variant`, pos_only loader) | repair-train prep (not launched) | **NOT in git**: the patch file, `tools/b20_r0_train.py`, `tools/r0_train.py`, `tests/test_rt_sft_full.py` |
-| `mlx-stq-trainer-repair-m5` | b20-full + `REPAIRTRAIN_M5_2026-11-07.patch` applied (same features, on the resume-capable tree) | repair-train prep for the M5 (not launched) | **NOT in git**: the patch file, `tools/b20_r0_train.py`, `tools/r0_train.py`, `tests/test_rt_sft_full.py` |
-| `mlx-stq-trainer-cache` (131 GB) | Work dir, not a tree. `prefix-work/` holds the pack `view/`, `venv-mlx/`, `out_studio` entries, and `b20/` drivers and logs. Also `b20reader/`, `ddiff/`, `r0-smoke-*`. | B20 cache production, all B20 chain drivers | Mostly **NOT in git**. Only 11 files in `prefix-work/b20` match `tools/prefix/b20/`. **Unversioned:** `b20_full*.sh` (v1-v4), `b20_resume_main.sh`, `b20_pilot2.sh`, `b20_at112*.sh`, `b20_early_dev40*.sh`, `b20_k3_gen.sh`, `b20_offpath_test.sh`, `b20_reader_daemon.sh`, `b20_rolling*.{sh,py}`, `b20_classsplit_watch.sh`, `b20_dev40_compare.py`, `classsplit.py`, `heldout_summary.py`, `verdict112.py`, `pilot_stratum_nll.py`, `ref_crosscheck.py`, `rebalance_keys.py`, `takeover_m5_keys.py`, `stream_*.{py,sh}`, `studio_fill_1105.sh`, `qwen_after_*.sh`, newer `done_keys.py`/`b20_eta_watch.sh`/`cpu_spec_produce_swap.py`, `b20_args.txt` and key lists. In `prefix-work/`: `check_val_coverage.py`, `move_loop.sh`, `sync_loop.sh`. |
+| `mlx-stq-trainer-repair` | b20-compwkv + `REPAIRTRAIN_2026-11-07.patch` applied (`--objective sft_full`, `--repair-heldout(-sha)`, `--variant`, pos_only loader) | repair-train prep (not launched) | branch **`repair-rt`** (b238711), including the patch file |
+| `mlx-stq-trainer-repair-m5` | b20-full + `REPAIRTRAIN_M5_2026-11-07.patch` applied (same features, on the resume-capable tree) | repair-train prep for the M5 (not launched) | branch **`repair-rt-m5`** (db2bb76), including the patch file |
+| `mlx-stq-trainer-cache` (131 GB) | Work dir, not a tree. `prefix-work/` holds the pack `view/`, `venv-mlx/`, `out_studio` entries, and `b20/` drivers and logs. Also `b20reader/`, `ddiff/`, `r0-smoke-*`. | B20 cache production, all B20 chain drivers | Scripts and small lists are on **`b20-full`** (664d827): `prefix-work/*` is in `tools/prefix/` and `prefix-work/b20/*` is in `tools/prefix/b20/`. That covers 68 files: all `*.sh`, `*.py`, `*.txt` and `b20_args.txt`, with `done_keys.py`, `b20_eta_watch.sh`, `cpu_spec_produce_swap.py` and the key lists refreshed. Not versioned: files > 1 MB (`moved_hex.txt`, `rows_b20.npz`, `sweep_engram_sample_records.npz`), logs/`*.out`, backups, output json, and all subdirectories (entries, sidecars, view, venvs). |
 
 ### M5 Max (`ssh Jason-M5-MacBook.local`, `~/kforge-mlxtrainer/`)
 
@@ -89,16 +98,26 @@ rsynced from, not the code it holds. Identify the code a run used by `env.script
 | `tree-r0b` | = r0b | r0b-off-A/B/C | in git |
 | `tree-c1`, `tree-c1b` | c1 @e1c3526 / @e7793a2 (Nov 1 morning) | early C1 x-exp work (c1-select, c1-init, routing dumps) | in git history (not at the tip) |
 | `tree-c1v` | = c1-xexp tip (re-synced as C1 progressed) | c1-cal, c1d-*, c1d2-* | in git |
-| `tree-r1sft` | 272ddb6 + **Nov 2** `r1sft_r0_train.py` (sha 4643a458) and `test_r1sft.py` | **R1 arms: r1-pilot, r1-A, r1-B, r1-C** | **NOT in git**: both files. The Nov 4 versions in b20-compwkv differ. This is the only copy of the code the round-1 arms ran. |
+| `tree-r1sft` | 272ddb6 + **Nov 2** `r1sft_r0_train.py` (sha 4643a458) and `test_r1sft.py` | **R1 arms: r1-pilot, r1-A, r1-B, r1-C** | branch **`r1sft-nov2`** (83bb7d2). The Nov 4 versions in b20-compwkv differ. |
 | `tree-b20` | = b20-compwkv content | b20-pilot, b20-smoke | in git |
 | `tree-b20full` | = b20-full | B20 main resume (steps 81-224), b20-resume-val(2), trimcheck, streamsmoke | in git |
 | `tree-b20fast` | = b20-fast. Its BUILD_STAMP has no fastpath section (copied from b20full). | fastpath / profile runs | in git (since 2026-11-07) |
-| `adoption/` | Launch infrastructure: `r0_launch.sh`, `memwatch_log.sh`, `lowfree_watch.sh`, M5 gate scripts | every guarded M5 launch | **NOT in git** (`r0_launch.sh` is required by launch_guarded.sh) |
+| `adoption/` | Launch infrastructure: `r0_launch.sh`, `memwatch_log.sh`, `lowfree_watch.sh`, M5 gate scripts | every guarded M5 launch | **`b20-full` `tools/adoption/`** (51a9281): all `*.sh`/`*.py` plus `guard_stub/`. Logs, result json and output dirs were not versioned. The M5 runs still call `$H/adoption/`, not the git copy. |
 | `r1chain-tools/merge_m5.py`, `optB/`, `ref-view/`, `pack-subset/`, `entries/` | helpers, pack subset, refs | | data / helpers, not trainer code |
 
-**Unversioned code that matters:** Studio `mlx-stq-trainer-b20full` (B20 main steps 1-80), M5 `tree-r1sft` (R1 arms),
-Studio `mlx-stq-trainer-repair` and `-repair-m5` (repair-train), M5 `adoption/` (launcher), Studio
-`mlx-stq-trainer-cache/prefix-work` (B20 chain drivers). Superseded and safe to ignore: `mlx-stq-trainer-compwkv`.
+**Where the formerly unversioned code lives now:**
+
+| Plain copy | Git location |
+|---|---|
+| Studio `mlx-stq-trainer-b20full` | branch `b20-main-s1-80` |
+| M5 `tree-r1sft` | branch `r1sft-nov2` |
+| Studio `mlx-stq-trainer-repair` | branch `repair-rt` |
+| Studio `mlx-stq-trainer-repair-m5` | branch `repair-rt-m5` |
+| M5 `adoption/` | `b20-full:tools/adoption/` |
+| Studio `prefix-work` scripts | `b20-full:tools/prefix/` |
+
+Not versioned on purpose: `mlx-stq-trainer-compwkv`, which is superseded.
+The plain copies themselves were left unchanged.
 
 ## 5. Entry points and key flags
 
