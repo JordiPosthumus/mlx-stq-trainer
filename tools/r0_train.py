@@ -103,7 +103,7 @@ def _summary_sha(summary, path):
     return want
 
 
-def load_groups(path, idx, row_cap, summary=None, val=False, missing_ok=False):
+def load_groups(path, idx, row_cap, summary=None, val=False, missing_ok=False, pos_only=False):
     """Rows + meta -> groups [[pos, neg, ...], ...] with every 14:20 loader assert. Legacy pairs files (no 'group' in
     meta) load as consecutive (pos, neg) groups. val=True (round0-val.rows.jsonl): weights are 0 and a task holds up to
     3 solves and 5 fails, so groups are per task, need >= 1 pos and >= 1 neg, and weight sign / group shape / code_span
@@ -166,7 +166,13 @@ def load_groups(path, idx, row_cap, summary=None, val=False, missing_ok=False):
         for g in groups:
             if not any(x["role"] == "pos" for x in g) or not any(x["role"] == "neg" for x in g):
                 raise SystemExit(f"{path}: val task {g[0]['task']} needs >= 1 solve and >= 1 fail")
+    if pos_only and (val or legacy):
+        raise SystemExit(f"{path}: pos_only needs a grouped (non-legacy, non-val) rows file")
     for g in ([] if val else groups):
+        if pos_only:  # repair-trajectory SFT (kforge PLAN_REPAIRTRAIN): exactly ONE positive per group, no negative
+            if len(g) != 1 or g[0]["role"] != "pos":
+                raise SystemExit(f"{path}: group {g[0]['group']} is not exactly one positive (pos_only)")
+            continue
         if g[0]["role"] != "pos" or not 1 <= len(g) - 1 <= 3 or any(x["role"] != "neg" for x in g[1:]):
             raise SystemExit(f"{path}: group {g[0]['group']} is not one pos followed by 1-3 negs")
     if missing and not missing_ok:  # missing_ok (B20 --stream): such rows carry entry None, resolved before use

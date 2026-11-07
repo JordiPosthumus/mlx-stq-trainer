@@ -1,0 +1,744 @@
+--- a/tools/r0_train.py
++++ b/tools/r0_train.py
+@@ -103,7 +103,7 @@
+     return want
+ 
+ 
+-def load_groups(path, idx, row_cap, summary=None, val=False, missing_ok=False):
++def load_groups(path, idx, row_cap, summary=None, val=False, missing_ok=False, pos_only=False):
+     """Rows + meta -> groups [[pos, neg, ...], ...] with every 14:20 loader assert. Legacy pairs files (no 'group' in
+     meta) load as consecutive (pos, neg) groups. val=True (round0-val.rows.jsonl): weights are 0 and a task holds up to
+     3 solves and 5 fails, so groups are per task, need >= 1 pos and >= 1 neg, and weight sign / group shape / code_span
+@@ -166,7 +166,13 @@
+         for g in groups:
+             if not any(x["role"] == "pos" for x in g) or not any(x["role"] == "neg" for x in g):
+                 raise SystemExit(f"{path}: val task {g[0]['task']} needs >= 1 solve and >= 1 fail")
++    if pos_only and (val or legacy):
++        raise SystemExit(f"{path}: pos_only needs a grouped (non-legacy, non-val) rows file")
+     for g in ([] if val else groups):
++        if pos_only:  # repair-trajectory SFT (kforge PLAN_REPAIRTRAIN): exactly ONE positive per group, no negative
++            if len(g) != 1 or g[0]["role"] != "pos":
++                raise SystemExit(f"{path}: group {g[0]['group']} is not exactly one positive (pos_only)")
++            continue
+         if g[0]["role"] != "pos" or not 1 <= len(g) - 1 <= 3 or any(x["role"] != "neg" for x in g[1:]):
+             raise SystemExit(f"{path}: group {g[0]['group']} is not one pos followed by 1-3 negs")
+     if missing and not missing_ok:  # missing_ok (B20 --stream): such rows carry entry None, resolved before use
+--- a/tools/b20_r0_train.py
++++ b/tools/b20_r0_train.py
+@@ -40,6 +40,18 @@
+   --offpath-reads  no reads and no step-0 check in the trainer: ckpt/step-000000 holds the exported INIT adapter, and
+                    every saved read checkpoint gets a READ_REQUEST; tools/b20_offpath_read.py runs the same read
+                    functions (prepare / compute_references / full_read / step0_check) on another host.
++REPAIR-TRAJECTORY variant (kforge PLAN_REPAIRTRAIN_2026-11-07; `--objective sft_full`, default sft_diff = everything
++above, byte-for-byte the B20 behaviour): data = POSITIVE-ONLY groups (r0_train.load_groups(pos_only=True); meta stratum
++'repair_t2', anything else refused, incl. the builder's 'test_only'); M = EVERY supervised token (the whole Turn-2
++response incl. EOS), cotangent 1/|M| (sft_diff_scale on an all-true mask); no negatives, no diff mask. PREREG_RT
++(fail closed): same sites / layers / rank / alpha / gps / rpp / seeds as PREREG, variant RT1-Q (no comp_wkv) or RT1-KV
++(--comp-wkv), lr in {5e-5, 1e-4}, 2 epochs = 2 * ceil(G / 4) steps, ckpts at 0.5/1/1.5/2 epochs, reads at epochs 1 and
++2 (+ step 0), 60 <= G <= 400 groups; the judged checkpoint is chosen IN CODE by rt_judged (drift guard on the held-out
++rows' mean c_full, threshold -0.015 nats/token: E2 if within, else E1) and written to JUDGED with the reason. Reads add
++the measurement-only repair held-out set (--repair-heldout, strata ho_solve / ho_fail; tasks disjoint from training):
++per-row mean delta log-prob over the Turn-2 tokens, the solve mean (one-sided sign-flip p) and the solve-minus-fail
++contrast (label-permutation p). The train-subset read is masked NLL + dP (no train D / D_diff: no negatives).
++
+ """
+ import argparse
+ import hashlib
+@@ -73,6 +85,14 @@
+           "groups_per_step": 4, "rows_per_pass": 2, "seed": 1031, "data_seed": 1031, "steps": 224,
+           "ckpt_steps": (56, 112, 168, 224), "judged": 112, "pilot_steps": 16, "ctx_train": 10, "ctx_read": 5,
+           "train_subset_groups": 32, "train_subset_seed": 20261104, "heldout_groups": 40, "parity_tol": 1e-4}
++PREREG_RT = {"objective": "sft_full", "layers": [21, 39], "boundary": 20, "frozen_spec_layers": [20],
++             "sites": PREREG["sites"], "rank": 64, "alpha": 128.0, "variants": ("RT1-Q", "RT1-KV"),
++             "lr_choices": (5e-5, 1e-4), "groups_per_step": 4, "rows_per_pass": 2, "seed": 1031, "data_seed": 1031,
++             "epochs": 2, "ckpt_epochs": (0.5, 1.0, 1.5, 2.0), "read_epochs": (1.0, 2.0), "judged": "rt_judged",
++             "drift_max": -0.015, "min_groups": 60, "max_groups": 400, "strata": ("repair_t2",),
++             "heldout_strata": ("ho_solve", "ho_fail"), "train_subset_groups": PREREG["train_subset_groups"],
++             "train_subset_seed": PREREG["train_subset_seed"], "heldout_groups": PREREG["heldout_groups"],
++             "perm_n": 20000, "perm_seed": 20261107}
+ EOS = 1
+ DDIFF_DEFAULT = Path.home() / "Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge/tools/round1/ddiff_probe.py"
+ 
+@@ -196,6 +216,143 @@
+     return [groups[int(k)] for k in sorted(rng.choice(len(groups), size=min(n, len(groups)), replace=False))]
+ 
+ 
++# ------------------------------------------------------------------------------------------------ repair trajectories (RT)
++def sft_full_mask(row):
++    """The whole supervised span (Turn-2 response + EOS): the sft_full objective's M."""
++    return np.ones(len(row["input_ids"]) - row["loss_start"], bool)
++
++
++def _load_pos_only(path, idx, row_cap, strata):
++    """r0_train.load_groups(pos_only=True) + the RT row contract: positive ends in EOS, code_span inside the answer
++    (EOS excluded; kept for the style reads only), meta stratum in `strata`. Returns (groups, sha256, strata counts)."""
++    path = Path(path)
++    raw = path.read_bytes()
++    groups = R0.load_groups(path, idx, row_cap, pos_only=True)
++    meta = json.loads(Path(str(path) + ".meta.json").read_text())
++    meta = meta["rows"] if isinstance(meta, dict) else meta
++    counts = {}
++    for g in groups:
++        p = g[0]
++        m = meta[p["i"]]
++        n = len(p["input_ids"]) - p["loss_start"]
++        if p["input_ids"][-1] != EOS:
++            raise SystemExit(f"{path} row {p['i']}: positive does not end in EOS")
++        cs = p["code_span"]
++        if cs is None or not (0 <= cs[0] < cs[1] <= n - 1):
++            raise SystemExit(f"{path} row {p['i']}: code_span {cs} invalid for n={n}")
++        if m.get("stratum") not in strata:
++            raise SystemExit(f"{path} row {p['i']}: stratum {m.get('stratum')!r} not in {strata} (refused)")
++        p["stratum"] = str(m["stratum"])
++        p["mask"] = sft_full_mask(p)
++        p["mask_info"] = {"m_size": n, "diff_tokens": n, "code_tokens": int(cs[1] - cs[0]), "nc_tokens": None,
++                          "ops": 0, "diff_frac": 1.0}
++        counts[p["stratum"]] = counts.get(p["stratum"], 0) + 1
++    return groups, hashlib.sha256(raw).hexdigest(), counts
++
++
++def load_rt_groups(path, idx, row_cap):
++    """Training rows of the repair-trajectory run (stratum repair_t2 only)."""
++    return _load_pos_only(path, idx, row_cap, PREREG_RT["strata"])
++
++
++def load_rt_heldout(path, idx, row_cap):
++    """The measurement-only repair read set (strata ho_solve / ho_fail, each >= 3 rows)."""
++    groups, sha, counts = _load_pos_only(path, idx, row_cap, PREREG_RT["heldout_strata"])
++    if any(counts.get(s, 0) < 3 for s in PREREG_RT["heldout_strata"]):
++        raise SystemExit(f"{path}: repair held-out set needs >= 3 rows per stratum, has {counts}")
++    return groups, sha, counts
++
++
++def rt_schedule(n_groups, gps=PREREG_RT["groups_per_step"]):
++    """-> (steps_total, ckpt_steps, read_steps, e1_step) for G groups: 2 epochs of ceil(G / gps) steps (the last step
++    of an epoch may hold fewer groups, as the loop's cursor does), ckpts at 0.5/1/1.5/2 epochs, reads at 1 and 2."""
++    if not PREREG_RT["min_groups"] <= n_groups <= PREREG_RT["max_groups"]:
++        raise SystemExit(f"{n_groups} groups outside the pre-registered [{PREREG_RT['min_groups']}, "
++                         f"{PREREG_RT['max_groups']}] (UNDERPOWERED-DATA or a different data set)")
++    spe = math.ceil(n_groups / gps)
++    ck = tuple(sorted({max(1, int(round(f * spe))) for f in PREREG_RT["ckpt_epochs"]}))
++    reads = tuple(int(round(f * spe)) for f in PREREG_RT["read_epochs"])
++    return PREREG_RT["epochs"] * spe, ck, reads, spe
++
++
++def label_perm_p(a, b, n=PREREG_RT["perm_n"], seed=PREREG_RT["perm_seed"]):
++    """One-sided label-permutation p of mean(a) - mean(b) >= observed ((count + 1) / (n + 1), seeded)."""
++    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
++    if len(a) == 0 or len(b) == 0 or not (np.isfinite(a).all() and np.isfinite(b).all()):
++        return float("nan")
++    x = np.concatenate([a, b])
++    obs = a.mean() - b.mean()
++    rng = np.random.default_rng(seed)
++    cnt = 0
++    for _ in range(n):
++        q = rng.permutation(x)
++        cnt += int(q[:len(a)].mean() - q[len(a):].mean() >= obs - 1e-12)
++    return (cnt + 1) / (n + 1)
++
++
++def _deltas(r, lps, ref):
++    return np.asarray(lps[R0.row_id(r)], np.float64) - ref[R0.row_id(r)].astype(np.float64)
++
++
++def train_read_rt(tr_sub, lps, ref):
++    """RT dose readouts on the fixed training subset: masked NLL (= mean Turn-2 NLL incl. EOS) and dP full / code /
++    prose (prose = answer tokens outside the code span, EOS excluded)."""
++    nll, full, code, prose = [], [], [], []
++    for g in tr_sub:
++        p = g[0]
++        lp = np.asarray(lps[R0.row_id(p)], np.float64)
++        nll.append(float(-lp[p["mask"]].mean()))
++        d = _deltas(p, lps, ref)
++        a, b = p["code_span"]
++        pm = np.ones(len(d), bool)
++        pm[a:b] = False
++        pm[-1] = False
++        full.append(float(d.mean()))
++        code.append(float(d[a:b].mean()))
++        prose.append(float(d[pm].mean()) if pm.any() else 0.0)
++    return {"masked_nll": {"mean": float(np.mean(nll)), "rows": nll}, "dP_full": float(np.mean(full)),
++            "dP_code": float(np.mean(code)), "dP_prose": float(np.mean(prose))}
++
++
++def repair_ho_read(rows, lps, ref):
++    """Measurement-only repair read: per row the mean delta log-prob over the whole Turn-2 response (and its code span);
++    solve mean with a one-sided sign-flip p (H1: verified held-out repairs got MORE likely), fail mean, and the
++    solve-minus-fail contrast with a one-sided label-permutation p."""
++    per = []
++    for r in rows:
++        d = _deltas(r, lps, ref)
++        a, b = r["code_span"]
++        per.append({"i": r["i"], "task": r["task"], "stratum": r["stratum"], "dP_full": float(d.mean()),
++                    "dP_code": float(d[a:b].mean()), "n": int(len(d))})
++    sol = [x["dP_full"] for x in per if x["stratum"] == "ho_solve"]
++    fail = [x["dP_full"] for x in per if x["stratum"] == "ho_fail"]
++    return {"n_solve": len(sol), "n_fail": len(fail),
++            "dP_solve": float(np.mean(sol)) if sol else float("nan"), "p_solve_up": OB.sign_flip_p(sol) if sol else None,
++            "dP_fail": float(np.mean(fail)) if fail else float("nan"),
++            "contrast": float(np.mean(sol) - np.mean(fail)) if sol and fail else float("nan"),
++            "p_contrast": label_perm_p(sol, fail), "rows": per}
++
++
++def drift_of(rd):
++    """The pre-registered drift meter: mean c_full (whole-answer mean delta log-prob) over every held-out row."""
++    return float(np.mean([r["c_full"] for r in rd["rows"]]))
++
++
++def rt_judged(drift_by_step, e1, e2, drift_max=PREREG_RT["drift_max"]):
++    """Judged checkpoint (fail closed, every branch tested): E2 if its drift >= drift_max, else E1 if E1's is, else E1
++    labelled DRIFTED; a missing / non-finite drift at E1 or E2 -> E1, UNDECIDABLE. Returns (step, label, reason)."""
++    d1, d2 = drift_by_step.get(e1), drift_by_step.get(e2)
++    fin = lambda x: isinstance(x, (int, float)) and math.isfinite(x)  # noqa: E731
++    if not fin(d1) or not fin(d2):
++        return e1, "UNDECIDABLE", f"drift E1 {d1} / E2 {d2} missing or non-finite; E1 judged"
++    if d2 >= drift_max:
++        return e2, "E2", f"E2 drift {d2:+.4f} >= {drift_max}"
++    if d1 >= drift_max:
++        return e1, "E1", f"E2 drift {d2:+.4f} < {drift_max}; E1 drift {d1:+.4f} within"
++    return e1, "DRIFTED", f"E1 {d1:+.4f} and E2 {d2:+.4f} both < {drift_max}; E1 judged, labelled DRIFTED"
++
++
++
+ # ------------------------------------------------------------------------------------------------ --stream
+ def order_sha(idx):
+     return hashlib.sha256(np.asarray(idx, dtype="<i8").tobytes()).hexdigest()
+@@ -535,8 +692,10 @@
+ 
+ def compute_references(reader, lora, out, ref_dir, chip, ds, entry_sha):
+     """The scale-0 references of the held-out rows and the training subset (reference_cache over B = 0)."""
+-    return reference_cache(reader, {"heldout": ds.hrows, "train_subset": ds.trows}, zero_b(lora), out, ref_dir, chip,
+-                           entry_sha)
++    lists = {"heldout": ds.hrows, "train_subset": ds.trows}
++    if getattr(ds, "rho_rows", None):
++        lists["repair_ho"] = ds.rho_rows
++    return reference_cache(reader, lists, zero_b(lora), out, ref_dir, chip, entry_sha)
+ 
+ 
+ def full_read(reader, lora, scale, ds, ref, dd, step):
+@@ -544,8 +703,15 @@
+     lps, _ = reader(ds.hrows, lora, scale, f"heldout:{step}")
+     rd = heldout_read(ds.ho, lps, ref, ds.ho_masks, dd, ds.s_ho)
+     tl, _ = reader(ds.trows, lora, scale, f"train_subset:{step}")
+-    rd["train"] = train_read(ds.tr_sub, tl, ref, ds.tr_masks, dd)
+-    rd["train"]["dose_zone"] = dose_zone(rd["train"]["train_D_diff"])
++    if getattr(ds, "rt", False):
++        rd["train"] = train_read_rt(ds.tr_sub, tl, ref)
++        rd["drift"] = drift_of(rd)
++        if ds.rho_rows:
++            rl, _ = reader(ds.rho_rows, lora, scale, f"repair_ho:{step}")
++            rd["repair_ho"] = repair_ho_read(ds.rho_rows, rl, ref)
++    else:
++        rd["train"] = train_read(ds.tr_sub, tl, ref, ds.tr_masks, dd)
++        rd["train"]["dose_zone"] = dose_zone(rd["train"]["train_D_diff"])
+     rd["step"] = step
+     return rd
+ 
+@@ -557,7 +723,10 @@
+     if bad or len(rd0["rows"]) != n_hrows:
+         raise SystemExit(f"step-0 reference check: {len(bad)} of {n_hrows} held-out rows have c_r != 0 with B = 0 "
+                          f"(first {bad[:5]})")
+-    if rd0["train"]["train_D"] != 0.0 or rd0["train"]["train_D_diff"] != 0.0:
++    if "dP_full" in rd0["train"]:  # RT: no train D; the train subset and the repair held-out rows must read 0 too
++        if rd0["train"]["dP_full"] != 0.0 or any(x["dP_full"] != 0.0 for x in rd0.get("repair_ho", {}).get("rows", [])):
++            raise SystemExit("step-0 reference check: train subset / repair held-out dP != 0 with B = 0")
++    elif rd0["train"]["train_D"] != 0.0 or rd0["train"]["train_D_diff"] != 0.0:
+         raise SystemExit("step-0 reference check: train subset D / D_diff != 0 with B = 0")
+ 
+ 
+@@ -569,6 +738,11 @@
+ 
+ def read_log_record(rd):
+     """The one-line 'heldout_read' log summary of a read."""
++    if "drift" in rd:  # RT
++        return {"event": "heldout_read", "step": rd["step"], "D": rd["heldout"]["D"], "D_diff": rd["ddiff"]["D_diff"],
++                "drift": rd["drift"], "masked_nll": rd["train"]["masked_nll"]["mean"],
++                "masked_nll_drop": rd["train"].get("masked_nll_drop"),
++                "repair_ho": {k: v for k, v in rd.get("repair_ho", {}).items() if k != "rows"}, **rd["style"]}
+     if rd["step"] == 0:
+         return {"event": "heldout_read", "step": 0, "D": rd["heldout"]["D"], "D_diff": rd["ddiff"]["D_diff"],
+                 "masked_nll": rd["train"]["masked_nll"]["mean"], **rd["style"]}
+@@ -616,11 +790,42 @@
+     ap.add_argument("--stream-poll-s", type=float, default=60.0, help="--stream: poll interval (seconds)")
+     ap.add_argument("--offpath-reads", action="store_true",
+                     help="section 13.3: no reads in the trainer; READ_REQUESTs for tools/b20_offpath_read.py")
++    ap.add_argument("--objective", choices=("sft_diff", "sft_full"), default="sft_diff",
++                    help="sft_full = repair-trajectory SFT (PREREG_RT); default = B20 exactly")
++    ap.add_argument("--variant", default=None, help="sft_full only: RT1-Q (no comp_wkv) or RT1-KV (--comp-wkv)")
++    ap.add_argument("--repair-heldout", default=None, help="sft_full only: rt-ho.rows.jsonl (measurement-only read)")
++    ap.add_argument("--repair-heldout-sha", default=None, help="sha256 of --repair-heldout (pre-registered)")
+     return ap.parse_args(argv)
+ 
+ 
++def check_prereg_rt(a):
++    """Fail-closed checks of the repair-trajectory variant; steps depend on the frozen data (rt_schedule), so this
++    returns (None, None, None, mode)."""
++    if a.variant not in PREREG_RT["variants"]:
++        raise SystemExit(f"--objective sft_full needs --variant in {PREREG_RT['variants']}")
++    if (a.variant == "RT1-KV") != bool(a.comp_wkv):
++        raise SystemExit(f"--variant {a.variant} and --comp-wkv {a.comp_wkv} disagree (RT1-KV <=> --comp-wkv)")
++    if a.lr not in PREREG_RT["lr_choices"]:
++        raise SystemExit(f"--lr must be one of {PREREG_RT['lr_choices']} (pre-registered)")
++    if a.trim_tail or a.stream or a.offpath_reads:
++        raise SystemExit("--trim-tail / --stream / --offpath-reads are B20 speedups; refused for the RT variant")
++    if a.pilot:
++        raise SystemExit("--pilot is a B20 mode; the RT variant has no pilot (use --smoke --max-steps for the gate)")
++    if (a.max_steps is not None or a.smoke_groups is not None or a.smoke_heldout is not None) and not a.smoke:
++        raise SystemExit("--max-steps / --smoke-groups / --smoke-heldout are smoke-only flags")
++    if not a.smoke and not a.repair_heldout:
++        raise SystemExit("--repair-heldout is pre-registered for the full RT run")
++    if a.repair_heldout and not a.repair_heldout_sha:
++        raise SystemExit("--repair-heldout needs --repair-heldout-sha")
++    return None, None, None, ("SMOKE" if a.smoke else "FULL")
++
++
+ def check_prereg(a):
+     """Fail-closed argument checks; returns (steps_total, ckpt_steps, judged, mode)."""
++    if getattr(a, "objective", "sft_diff") == "sft_full":
++        return check_prereg_rt(a)
++    if getattr(a, "variant", None) or getattr(a, "repair_heldout", None):
++        raise SystemExit("--variant / --repair-heldout belong to --objective sft_full")
+     if a.lr not in PREREG["lr_choices"]:
+         raise SystemExit(f"--lr must be one of {PREREG['lr_choices']} (pre-registered pilot choice)")
+     if (a.max_steps is not None or a.smoke_groups is not None or a.smoke_heldout is not None) and not a.smoke:
+@@ -682,7 +887,11 @@
+     checked), the listed held-out groups of the round-0 file (+ S_ho), the leak check, the data-seed permutation (smoke
+     truncation after it), the fixed training subset and the ctx-5 read masks. `a` needs data, data_sha, row_cap,
+     heldout_data, heldout_summary, heldout_groups, s_ho, smoke, smoke_groups, smoke_heldout."""
+-    groups, dsha, strata = load_b20_groups(a.data, idx, a.row_cap, dd, missing_ok=train_missing_ok)
++    rt = getattr(a, "objective", "sft_diff") == "sft_full"
++    if rt:
++        groups, dsha, strata = load_rt_groups(a.data, idx, a.row_cap)
++    else:
++        groups, dsha, strata = load_b20_groups(a.data, idx, a.row_cap, dd, missing_ok=train_missing_ok)
+     if dsha != a.data_sha:
+         raise SystemExit(f"--data sha {dsha} != pre-registered --data-sha {a.data_sha}")
+     # held-out: the listed groups of the round-0 file (this host holds entries for those rows only)
+@@ -703,6 +912,16 @@
+     leak = sorted({r["task"] for g in groups for r in g} & ho_tasks)
+     if leak:
+         raise SystemExit(f"training rows on held-out tasks: {leak}")
++    rho_rows, rho_rec = [], None
++    if rt and getattr(a, "repair_heldout", None):
++        rho, rho_sha, rho_counts = load_rt_heldout(a.repair_heldout, idx, a.row_cap)
++        if rho_sha != a.repair_heldout_sha:
++            raise SystemExit(f"--repair-heldout sha {rho_sha} != pre-registered {a.repair_heldout_sha}")
++        rleak = sorted({r["task"] for g in groups for r in g} & {g[0]["task"] for g in rho})
++        if rleak:
++            raise SystemExit(f"training rows on repair held-out tasks: {rleak}")
++        rho_rows = [g[0] for g in rho]
++        rho_rec = {"path": a.repair_heldout, "sha256": rho_sha, "strata": rho_counts, "rows": len(rho_rows)}
+     s_ho = None
+     if a.s_ho is not None:
+         s_ho = set(json.loads(Path(a.s_ho).read_text())["S_ho"])
+@@ -719,7 +938,8 @@
+     return SimpleNamespace(groups=groups, perm=perm, perm_sha=perm_sha, dsha=dsha, strata=strata, ho=ho,
+                            hrows=[r for g in ho for r in g], ho_rec=ho_rec, ho_sha=ho_sha, s_ho=s_ho, tr_sub=tr_sub,
+                            trows=[r for g in tr_sub for r in g], ho_masks=dd.pair_masks(ho, PREREG["ctx_read"]),
+-                           tr_masks=dd.pair_masks(tr_sub, PREREG["ctx_read"]))
++                           tr_masks=None if rt else dd.pair_masks(tr_sub, PREREG["ctx_read"]), rt=rt,
++                           rho_rows=rho_rows, rho_rec=rho_rec)
+ 
+ 
+ READ_ARGS = ("pack", "entries", "data", "data_sha", "heldout_data", "heldout_groups", "heldout_summary", "s_ho",
+@@ -794,6 +1014,15 @@
+     ds = prepare(a, dd, idx, work, train_missing_ok=a.stream)
+     groups, hrows, tr_sub, trows = ds.groups, ds.hrows, ds.tr_sub, ds.trows
+     rows = [r for g in groups for r in g]
++    rt, read_steps = ds.rt, None
++    if rt:  # the schedule follows the frozen data size (PREREG_RT); smoke = --max-steps, read at the end only
++        if a.smoke:
++            steps_total = a.max_steps or 1
++            ckpt_steps, read_steps, e1, e2 = (), (), steps_total, steps_total
++        else:
++            steps_total, ckpt_steps, read_steps, e1 = rt_schedule(len(groups))
++            e2 = steps_total
++        judged = "rt_judged"
+     allowed = json.loads(Path(a.train_bindings).read_text())
+     waiter, stream_rec = None, None
+     order_e1 = list(range(len(groups)))
+@@ -814,7 +1043,7 @@
+                       "max_wait_h": a.stream_max_wait_h, "poll_s": a.stream_poll_s,
+                       "entries_mix_at_launch": waiter.mix()}
+     else:
+-        trec = T.verify_training_entries(sorted({str(r["entry"]) for r in rows + hrows}), allowed,
++        trec = T.verify_training_entries(sorted({str(r["entry"]) for r in rows + hrows + ds.rho_rows}), allowed,
+                                          boundary=model.boundary)
+     lora, init_sha, init_src = draw_or_load_init(a, model, sites, out)
+     scale = PREREG["alpha"] / PREREG["rank"]
+@@ -841,12 +1070,12 @@
+     if not a.offpath_reads:
+         if a.stream:  # the inline reads need the training subset's entries (references now, reads at every ckpt)
+             waiter.ensure(trows, step=0, what="train_subset")
+-        entry_sha = entry_shas(r["entry"] for r in hrows + trows)
++        entry_sha = entry_shas(r["entry"] for r in hrows + trows + ds.rho_rows)
+         reader = Reader(dd, model, a.read_batch, log)
+         ref, reused = compute_references(reader, lora, out, a.ref_dir, chip, ds, entry_sha)
+     masked_per_epoch = int(sum(g[0]["mask_info"]["m_size"] for g in groups))
+     meta = {"env": env, "tier": tier, "args": vars(a), "prereg": {k: (list(v) if isinstance(v, tuple) else v)
+-                                                                  for k, v in PREREG.items()},
++                                                                  for k, v in (PREREG_RT if rt else PREREG).items()},
+             "mode": mode, "steps_total": steps_total, "ckpt_steps": list(ckpt_steps), "judged": judged,
+             "data_sha256": ds.dsha, "perm_sha256": ds.perm_sha, "groups": len(groups), "rows": len(rows),
+             "positives_forwarded_per_epoch": len(groups), "masked_tokens_per_epoch": masked_per_epoch,
+@@ -864,6 +1093,9 @@
+                       "kv_ratio": model.kv_ratio, "spec_kv_source": model.spec_kv_source},
+             "ddiff_probe": {"path": str(Path(a.ddiff_probe).resolve()), "sha256": T.file_sha256(a.ddiff_probe)},
+             "t_load_s": time.perf_counter() - t0}
++    if rt:
++        meta["rt"] = {"variant": a.variant, "read_steps": list(read_steps), "e1": e1, "e2": e2,
++                      "drift_max": PREREG_RT["drift_max"], "repair_heldout": ds.rho_rec}
+     if a.trim_tail or a.stream or a.offpath_reads:  # PLAN_B20 section 13 (absent = the section-10 run)
+         meta["speedups"] = {"trim_tail": a.trim_tail, "stream": stream_rec, "offpath_reads": a.offpath_reads,
+                             "train_bindings": allowed}
+@@ -877,6 +1109,15 @@
+          "perm_sha256": ds.perm_sha, "init_sha256": init_sha, "ref_reused": reused, "masked_tokens_per_epoch": masked_per_epoch})
+ 
+     ck_state = {"init_sha256": init_sha, "arm": a.arm, "data_sha256": ds.dsha, "mode": mode}
++    ck_args = _ArgsRT() if rt else _Args()
++    if rt:
++        ck_state["variant"] = a.variant
++    drift = {}
++    if rt and a.resume:  # the reads before the resume point live in the original run dir
++        for s_ in read_steps:
++            f = Path(a.resume_run) / f"heldout-step-{s_:06d}.json"
++            if s_ <= resume_step and f.exists():
++                drift[s_] = json.loads(f.read_text())["drift"]
+     if a.offpath_reads:  # the reader runs the step-0 read and its exact-zero check on the exported init
+         d0 = R0.save_ckpt(out, 0, lora, opt, dict(step=0, epoch=0, **ck_state, init_export=True), _Args(), base_identity)
+         write_read_request(d0, 0, a, out, ds, init_sha, allowed, chip)
+@@ -957,19 +1198,31 @@
+             power.recharge_pause(log)  # on AC with a low battery: wait for the charger to catch up (GPU idle)
+         pwr = None if a.no_power_check else power.midrun()
+         if pwr:
+-            d = R0.save_ckpt(out, step, lora, opt, {"step": step, "power_stop": pwr}, _Args(), base_identity)
++            d = R0.save_ckpt(out, step, lora, opt, {"step": step, "power_stop": pwr}, ck_args, base_identity)
+             log({"event": "power_stop", "step": step, "reason": pwr, "ckpt": str(d)})
+             raise SystemExit(f"power stop: {pwr}")
+         if step in ckpt_steps or step == steps_total:
+-            d = R0.save_ckpt(out, step, lora, opt, dict(step=step, epoch=epoch, **ck_state), _Args(), base_identity)
++            d = R0.save_ckpt(out, step, lora, opt, dict(step=step, epoch=epoch, **ck_state), ck_args, base_identity)
++            if rt and not (step in read_steps or step == steps_total):
++                continue  # RT: half-epoch ckpts are saved, not read
+             if a.offpath_reads:
+                 write_read_request(d, step, a, out, ds, init_sha, allowed, chip)
+                 log({"event": "read_request", "step": step, "ckpt": str(d)})
+                 continue
+             rd = add_nll_drop(full_read(reader, lora, scale, ds, ref, dd, step), nll0)
++            if rt:
++                drift[step] = rd["drift"]
+             (out / f"heldout-step-{step:06d}.json").write_text(json.dumps(rd, indent=1, default=float))
+             log(dict(read_log_record(rd), ckpt=str(d)))
+     jd = out / "ckpt" / f"step-{step:06d}"
++    if rt and mode == "FULL":
++        js, label, why = rt_judged(drift, e1, e2)
++        base = out if ((out / "ckpt" / f"step-{js:06d}").exists() or not a.resume) else Path(a.resume_run)
++        jd = base / "ckpt" / f"step-{js:06d}"
++        (out / "RT_JUDGED.json").write_text(json.dumps({"step": js, "label": label, "reason": why, "drift": drift,
++                                                       "e1": e1, "e2": e2, "drift_max": PREREG_RT["drift_max"],
++                                                       "ckpt": str(jd)}, indent=1))
++        log({"event": "rt_judged", "step": js, "label": label, "reason": why})
+     (out / "JUDGED").write_text(str(jd) + "\n")
+     (out / mode).write_text(f"{mode} run: {step} steps\n")
+     end = {"event": "end", "step": step, "judged": str(jd), "mode": mode, "t_total_s": time.perf_counter() - t0}
+@@ -984,5 +1237,11 @@
+     objective = "sft_diff"
+ 
+ 
++class _ArgsRT:
++    rank = PREREG_RT["rank"]
++    alpha = PREREG_RT["alpha"]
++    objective = "sft_full"
++
++
+ if __name__ == "__main__":
+     main()
+--- a/tests/test_rt_sft_full.py
++++ b/tests/test_rt_sft_full.py
+@@ -0,0 +1,286 @@
++"""CPU tests for the repair-trajectory variant of tools/b20_r0_train.py (`--objective sft_full`, PREREG_RT; kforge
++PLAN_REPAIRTRAIN_2026-11-07): B20's PREREG / default path unchanged, the fail-closed RT argument checks, the full-Turn-2
++mask and cotangent, the positive-only loader (+ refusals), the schedule, every branch of the judged-checkpoint rule,
++the RT reads, and END-TO-END main() runs of the RT path on test_b20_sft_diff's FakeB20 harness, incl. a
++power-stop + --resume continuation (no pack, no GPU)."""
++import json
++import math
++import sys
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
++import b20_r0_train as B  # noqa: E402
++from exl3_mlx import stqtrain as T  # noqa: E402
++
++DD = B.load_ddiff(B.DDIFF_DEFAULT)
++B20_PREREG = {"objective": "sft_diff", "layers": [21, 39], "boundary": 20, "frozen_spec_layers": [20],
++              "sites": "wq_a,wq_b,wkv,wo_a,wo_b,w1,w2,w3", "rank": 64, "alpha": 128.0, "lr_choices": (1e-4, 3e-4),
++              "groups_per_step": 4, "rows_per_pass": 2, "seed": 1031, "data_seed": 1031, "steps": 224,
++              "ckpt_steps": (56, 112, 168, 224), "judged": 112, "pilot_steps": 16, "ctx_train": 10, "ctx_read": 5,
++              "train_subset_groups": 32, "train_subset_seed": 20261104, "heldout_groups": 40, "parity_tol": 1e-4}
++
++
++def _argv(**over):
++    base = {"--pack": "p", "--entries": "e", "--data": "d", "--arm": "RT1", "--data-sha": "x",
++            "--train-bindings": "b", "--heldout-data": "h", "--heldout-groups": "g", "--base-identity": "i",
++            "--out": "o", "--lr": "5e-5", "--objective": "sft_full", "--variant": "RT1-Q",
++            "--repair-heldout": "rho", "--repair-heldout-sha": "s"}
++    base.update(over)
++    return [t for k, v in base.items() for t in (k, v) if v is not None]
++
++
++# ------------------------------------------------------------------------------------------------ B20 unchanged
++def test_b20_prereg_and_default_path_unchanged():
++    assert B.PREREG == B20_PREREG
++    a = B.parse_args(_argv(**{"--objective": None, "--variant": None, "--repair-heldout": None,
++                              "--repair-heldout-sha": None, "--lr": "1e-4"}))
++    assert a.objective == "sft_diff" and B.check_prereg(a) == (224, (56, 112, 168, 224), 112, "FULL")
++    with pytest.raises(SystemExit, match="belong to --objective sft_full"):
++        B.check_prereg(B.parse_args(_argv(**{"--objective": None, "--repair-heldout": None,
++                                             "--repair-heldout-sha": None, "--lr": "1e-4"})))
++    assert B._Args.objective == "sft_diff" and B._ArgsRT.objective == "sft_full"
++
++
++def test_b20_loader_still_refuses_positive_only_groups(tmp_path):
++    path, idx = _write_rt(tmp_path, 3)
++    with pytest.raises(SystemExit, match="1-3 negs"):
++        B.R0.load_groups(path, idx, 8192)
++
++
++# ------------------------------------------------------------------------------------------------ RT args
++def test_rt_prereg_and_checks():
++    P = B.PREREG_RT
++    for k in ("layers", "boundary", "frozen_spec_layers", "sites", "rank", "alpha", "groups_per_step", "rows_per_pass",
++              "seed", "data_seed", "train_subset_groups", "train_subset_seed", "heldout_groups"):
++        assert P[k] == B.PREREG[k], k
++    assert P["lr_choices"] == (5e-5, 1e-4) and P["epochs"] == 2 and P["drift_max"] == -0.015
++    assert B.check_prereg(B.parse_args(_argv())) == (None, None, None, "FULL")
++    assert B.check_prereg(B.parse_args(_argv(**{"--variant": "RT1-KV"}) + ["--comp-wkv"]))[3] == "FULL"
++    assert B.check_prereg(B.parse_args(_argv(**{"--lr": "1e-4"})))[3] == "FULL"
++    smoke = _argv(**{"--repair-heldout": None, "--repair-heldout-sha": None}) + ["--smoke", "--max-steps", "2"]
++    assert B.check_prereg(B.parse_args(smoke))[3] == "SMOKE"
++    bad = [_argv(**{"--variant": None}), _argv(**{"--variant": "B20-39-KV"}), _argv(**{"--variant": "RT1-KV"}),
++           _argv() + ["--comp-wkv"], _argv(**{"--lr": "3e-4"}), _argv(**{"--lr": "2e-5"}), _argv() + ["--pilot"],
++           _argv(**{"--repair-heldout": None, "--repair-heldout-sha": None}), _argv(**{"--repair-heldout-sha": None}),
++           _argv() + ["--max-steps", "3"], _argv() + ["--smoke-groups", "3"]]
++    for argv in bad:
++        with pytest.raises(SystemExit):
++            B.check_prereg(B.parse_args(argv))
++
++
++# ------------------------------------------------------------------------------------------------ mask / loader
++def _rt_row(k, n_prompt=8, pre=3, code=12, post=2):
++    ids = list(range(100 + k, 100 + k + n_prompt)) + list(range(900, 900 + pre)) + \
++        list(range(2000 + 31 * k, 2000 + 31 * k + code)) + list(range(950, 950 + post)) + [B.EOS]
++    return {"input_ids": ids, "loss_start": n_prompt}, (pre, pre + code)
++
++
++def _write_rt(tmp, n, stratum="repair_t2", over=None, name="rt", task0=0):
++    rows, meta = [], []
++    for k in range(n):
++        r, span = _rt_row(k + task0)
++        rows.append(r)
++        meta.append({"task": f"t{k + task0}", "group": k, "role": "pos", "weight": 1.0,
++                     "tokens": len(r["input_ids"]) - r["loss_start"], "code_span": list(span),
++                     "code_spans_nocomment": [list(span)], "stratum": stratum if not callable(stratum) else stratum(k)})
++    for i, o in (over or {}).items():
++        meta[i].update(o)
++    path = tmp / f"{name}.rows.jsonl"
++    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
++    Path(str(path) + ".meta.json").write_text(json.dumps(meta))
++    idx = {T.tokens_hex(r["input_ids"][:-1]): tmp / "entries" / f"{name}{i}" for i, r in enumerate(rows)}
++    return path, idx
++
++
++def test_sft_full_mask_covers_every_turn2_token_incl_eos(tmp_path):
++    path, idx = _write_rt(tmp_path, 3)
++    groups, sha, strata = B.load_rt_groups(path, idx, 8192)
++    assert len(groups) == 3 and all(len(g) == 1 for g in groups) and strata == {"repair_t2": 3} and len(sha) == 64
++    for g in groups:
++        p = g[0]
++        n = len(p["input_ids"]) - p["loss_start"]
++        assert p["mask"].all() and p["mask"].shape == (n,) and p["mask_info"]["m_size"] == n
++        w = B.sft_diff_scale(p["mask"])(None)  # the training loop's cotangent on this row
++        assert np.allclose(w, 1.0 / n) and w[-1] == np.float32(1.0 / n)  # EOS supervised too
++        assert p["code_span"][0] > 0  # prose before the code is inside the supervised span
++
++
++def test_rt_loader_refusals(tmp_path):
++    for over, match in (({0: {"stratum": "test_only"}}, "test_only"), ({1: {"stratum": "ho_solve"}}, "ho_solve"),
++                        ({2: {"stratum": None}}, "stratum"), ({0: {"code_span": [0, 999]}}, "code_span")):
++        path, idx = _write_rt(tmp_path, 3, over=over)
++        with pytest.raises(SystemExit, match=match):
++            B.load_rt_groups(path, idx, 8192)
++    path, idx = _write_rt(tmp_path, 3, over={1: {"group": 0}})  # two rows in one group
++    with pytest.raises(SystemExit, match="exactly one positive"):
++        B.load_rt_groups(path, idx, 8192)
++    path, idx = _write_rt(tmp_path, 3, over={1: {"role": "neg", "weight": -1.0, "group": 0}})
++    with pytest.raises(SystemExit):
++        B.load_rt_groups(path, idx, 8192)
++    path, idx = _write_rt(tmp_path, 3)
++    idx.pop(next(iter(idx)))
++    with pytest.raises(SystemExit, match="no prefix entry"):
++        B.load_rt_groups(path, idx, 8192)
++    rows = [json.loads(l) for l in path.read_text().splitlines()]
++    rows[0]["input_ids"][-1] = 5  # no EOS
++    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
++    meta = json.loads(Path(str(path) + ".meta.json").read_text())
++    idx = {T.tokens_hex(r["input_ids"][:-1]): tmp_path / f"e{i}" for i, r in enumerate(rows)}
++    with pytest.raises(SystemExit, match="EOS"):
++        B.load_rt_groups(path, idx, 8192)
++    assert meta[0]["stratum"] == "repair_t2"
++
++
++def test_rt_heldout_loader(tmp_path):
++    path, idx = _write_rt(tmp_path, 6, stratum=lambda k: "ho_solve" if k < 3 else "ho_fail", name="ho")
++    groups, sha, counts = B.load_rt_heldout(path, idx, 8192)
++    assert counts == {"ho_solve": 3, "ho_fail": 3}
++    path, idx = _write_rt(tmp_path, 4, stratum=lambda k: "ho_solve" if k < 3 else "ho_fail", name="ho2")
++    with pytest.raises(SystemExit, match=">= 3 rows per stratum"):
++        B.load_rt_heldout(path, idx, 8192)
++    path, idx = _write_rt(tmp_path, 6, name="ho3")  # training stratum in the held-out file
++    with pytest.raises(SystemExit):
++        B.load_rt_heldout(path, idx, 8192)
++
++
++# ------------------------------------------------------------------------------------------------ schedule / judged
++def test_rt_schedule():
++    assert B.rt_schedule(150) == (76, (19, 38, 57, 76), (38, 76), 38)
++    assert B.rt_schedule(60) == (30, (8, 15, 22, 30), (15, 30), 15)
++    assert B.rt_schedule(200) == (100, (25, 50, 75, 100), (50, 100), 50)
++    for g in (59, 401):
++        with pytest.raises(SystemExit):
++            B.rt_schedule(g)
++
++
++def test_rt_judged_every_branch():
++    assert B.rt_judged({38: -0.001, 76: -0.010}, 38, 76)[:2] == (76, "E2")
++    assert B.rt_judged({38: -0.010, 76: -0.015}, 38, 76)[:2] == (76, "E2")  # the bar itself is within
++    assert B.rt_judged({38: -0.010, 76: -0.020}, 38, 76)[:2] == (38, "E1")
++    assert B.rt_judged({38: -0.030, 76: -0.020}, 38, 76)[:2] == (38, "DRIFTED")
++    assert B.rt_judged({38: -0.001}, 38, 76)[:2] == (38, "UNDECIDABLE")
++    assert B.rt_judged({38: float("nan"), 76: 0.0}, 38, 76)[:2] == (38, "UNDECIDABLE")
++    assert B.rt_judged({38: None, 76: 0.0}, 38, 76)[:2] == (38, "UNDECIDABLE")
++
++
++# ------------------------------------------------------------------------------------------------ reads
++def test_rt_reads(tmp_path):
++    path, idx = _write_rt(tmp_path, 8, stratum=lambda k: "ho_solve" if k < 4 else "ho_fail", name="ho")
++    groups, _, _ = B.load_rt_heldout(path, idx, 8192)
++    rows = [g[0] for g in groups]
++    ref = {B.R0.row_id(r): -np.ones(len(r["input_ids"]) - r["loss_start"], np.float32) for r in rows}
++    lps = {}
++    for r in rows:
++        lp = -np.ones(len(r["input_ids"]) - r["loss_start"], np.float32)
++        lp += 0.2 if r["stratum"] == "ho_solve" else -0.1
++        lps[B.R0.row_id(r)] = lp
++    rd = B.repair_ho_read(rows, lps, ref)
++    assert rd["n_solve"] == 4 and rd["n_fail"] == 4
++    assert rd["dP_solve"] == pytest.approx(0.2, abs=1e-6) and rd["dP_fail"] == pytest.approx(-0.1, abs=1e-6)
++    assert rd["contrast"] == pytest.approx(0.3, abs=1e-6) and rd["p_solve_up"] == pytest.approx(1 / 16)
++    assert rd["p_contrast"] < 0.05  # 1 / C(8, 4) = 0.014 exactly; seeded estimate
++    z = B.repair_ho_read(rows, {k: v.copy() for k, v in ref.items()}, ref)
++    assert z["dP_solve"] == 0.0 and all(x["dP_full"] == 0.0 for x in z["rows"]) and z["p_contrast"] > 0.5
++    tr = B.train_read_rt(groups, lps, ref)
++    assert tr["masked_nll"]["mean"] == pytest.approx(0.95, abs=1e-6)
++    assert tr["dP_full"] == pytest.approx(0.05, abs=1e-6) and tr["dP_code"] == pytest.approx(0.05, abs=1e-6)
++    assert B.label_perm_p([1.0, 1.0], []) != B.label_perm_p([1.0, 1.0], [])  # nan when a side is empty
++    assert B.drift_of({"rows": [{"c_full": -0.01}, {"c_full": -0.03}]}) == pytest.approx(-0.02)
++
++
++# ------------------------------------------------------------------------------------------------ end-to-end (FakeB20)
++def _rt_setup(tmp, n_train=60, n_rho=6):
++    """test_b20_sft_diff's harness (real init_lora / export / save_ckpt / entry receipts) with RT data: positive-only
++    training groups, the 40 round-0 held-out groups, and a repair held-out file (3 ho_solve + 3 ho_fail)."""
++    import hashlib
++    import test_b20_sft_diff as H
++    ents = tmp / "entries"
++    counter = [0]
++    ho, hmeta = H._groups_file(tmp, "round0.rows.jsonl", 40, "ho", counter, ents, 20, training=False)
++    (tmp / "ho-groups.txt").write_text("".join(f"{m['group']}\t{m['task']}\n" for m in hmeta if m["role"] == "pos"))
++
++    def pos_file(name, n, strat, task):
++        rows, meta = [], []
++        for k in range(n):
++            base_tok = 50000 + 100 * counter[0]
++            counter[0] += 1
++            ids = list(range(base_tok, base_tok + 8)) + [900, 901, 902] + list(range(base_tok + 20, base_tok + 40)) + [950, B.EOS]
++            rows.append({"input_ids": ids, "loss_start": 8})
++            meta.append({"task": task(k), "group": k, "role": "pos", "weight": 1.0, "tokens": len(ids) - 8,
++                         "code_span": [3, 23], "code_spans_nocomment": [[3, 23]], "stratum": strat(k)})
++            H._entry_dir(ents / f"rt{counter[0]}", ids, 20)
++        p = tmp / name
++        p.write_text("".join(json.dumps(r) + "\n" for r in rows))
++        Path(str(p) + ".meta.json").write_text(json.dumps(meta))
++        return p
++    data = pos_file("rt.rows.jsonl", n_train, lambda k: "repair_t2", lambda k: f"tr{k}")
++    rho = pos_file("rt-ho.rows.jsonl", n_rho, lambda k: "ho_solve" if k < n_rho // 2 else "ho_fail", lambda k: f"dv{k}")
++    (tmp / "bind.json").write_text(json.dumps([{"producer": "dsv41-cpu", "binding_sha256": "b" * 64}]))
++    (tmp / "base.json").write_text(json.dumps({"base_identity": {"fake": True}}))
++    sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()  # noqa: E731
++    return ["--pack", str(tmp / "pack"), "--entries", str(ents), "--data", str(data), "--arm", "RT1-TEST",
++            "--data-sha", sha(data), "--train-bindings", str(tmp / "bind.json"), "--heldout-data", str(ho),
++            "--heldout-groups", str(tmp / "ho-groups.txt"), "--base-identity", str(tmp / "base.json"), "--lr", "5e-5",
++            "--no-power-check", "--objective", "sft_full", "--variant", "RT1-Q", "--repair-heldout", str(rho),
++            "--repair-heldout-sha", sha(rho)]
++
++
++def test_main_rt_full_end_to_end_fakeb20(tmp_path, monkeypatch):
++    import test_b20_sft_diff as H
++    H._patch(monkeypatch)
++    out = tmp_path / "run"
++    B.main(_rt_setup(tmp_path) + ["--out", str(out)])
++    run = json.loads((out / "run.json").read_text())
++    assert run["mode"] == "FULL" and run["steps_total"] == 30 and run["ckpt_steps"] == [8, 15, 22, 30]
++    assert run["judged"] == "rt_judged" and run["rt"]["read_steps"] == [15, 30] and run["prereg"]["objective"] == "sft_full"
++    assert run["strata"] == {"repair_t2": 60} and run["masked_tokens_per_epoch"] == 60 * 25 and run["mask_frac"]["mean"] == 1.0
++    assert run["ref_reused"] == {"heldout": False, "train_subset": False, "repair_ho": False}
++    assert run["init"]["source"] == "fresh" and run["init"]["comp_wkv"] == []
++    assert set(H.FakeB20.calls) == {"pos"} and len(H.FakeB20.calls) == 2 * 60
++    assert sorted(p.name for p in out.glob("heldout-step-*.json")) == [f"heldout-step-{s:06d}.json" for s in (0, 15, 30)]
++    cfg = json.loads((out / "ckpt" / "step-000030" / "adapter" / "adapter_config.json").read_text())
++    assert cfg["training"]["objective"] == "sft_full" and cfg["adapter_layers"] == list(range(21, 40))
++    rd0 = json.loads((out / "heldout-step-000000.json").read_text())
++    assert rd0["drift"] == 0.0 and rd0["train"]["dP_full"] == 0.0 and rd0["repair_ho"]["n_solve"] == 3
++    rd = json.loads((out / "heldout-step-000030.json").read_text())
++    assert rd["train"]["masked_nll_drop"] != 0.0 and rd["drift"] != 0.0 and rd["repair_ho"]["dP_solve"] != 0.0
++    j = json.loads((out / "RT_JUDGED.json").read_text())
++    d15 = json.loads((out / "heldout-step-000015.json").read_text())["drift"]
++    assert (j["step"], j["label"]) == B.rt_judged({15: d15, 30: rd["drift"]}, 15, 30)[:2]
++    assert (out / "JUDGED").read_text().strip().endswith(f"step-{j['step']:06d}") and (out / "FULL").exists()
++
++
++def test_main_rt_resume_matches_uninterrupted_run(tmp_path, monkeypatch):
++    """The RT run power-stopped after step 17 (past the E1 read at 15) and resumed with --resume / --resume-run ends in
++    the SAME step-30 adapter as the uninterrupted run, judges with the original run's E1 drift, and skips nothing."""
++    import test_b20_sft_diff as H
++    H._patch(monkeypatch)
++    argv = _rt_setup(tmp_path)
++    full = tmp_path / "full"
++    B.main(argv + ["--out", str(full)])
++    H._patch(monkeypatch)
++    calls = {"n": 0}
++
++    def midrun(rec=None, stop_pct=15):
++        calls["n"] += 1
++        return "battery 14%" if calls["n"] == 17 else None
++    monkeypatch.setattr(B.power, "midrun", midrun)
++    monkeypatch.setattr(B.power, "recharge_pause", lambda log: 0.0)
++    monkeypatch.setattr(B.power, "preflight", lambda: None)
++    a1 = [x for x in argv if x != "--no-power-check"]
++    with pytest.raises(SystemExit, match="power stop"):
++        B.main(a1 + ["--out", str(tmp_path / "r")])
++    assert (tmp_path / "r" / "heldout-step-000015.json").exists() and (tmp_path / "r" / "ckpt" / "step-000017").exists()
++    B.main(argv + ["--out", str(tmp_path / "r2"), "--resume", str(tmp_path / "r" / "ckpt" / "step-000017"),
++                   "--resume-run", str(tmp_path / "r")])
++    fa = T.load_tensors(full / "ckpt" / "step-000030" / "adapter" / "adapter.safetensors")
++    ra = T.load_tensors(tmp_path / "r2" / "ckpt" / "step-000030" / "adapter" / "adapter.safetensors")
++    assert set(fa) == set(ra) and all(np.array_equal(fa[k], ra[k]) for k in fa)
++    j = json.loads((tmp_path / "r2" / "RT_JUDGED.json").read_text())
++    jf = json.loads((full / "RT_JUDGED.json").read_text())
++    assert j["drift"] == jf["drift"] and (j["step"], j["label"]) == (jf["step"], jf["label"])
++    assert Path(j["ckpt"]).exists() and (tmp_path / "r2" / "JUDGED").read_text().strip() == j["ckpt"]
