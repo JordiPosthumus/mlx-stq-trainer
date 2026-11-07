@@ -103,11 +103,12 @@ def _summary_sha(summary, path):
     return want
 
 
-def load_groups(path, idx, row_cap, summary=None, val=False):
+def load_groups(path, idx, row_cap, summary=None, val=False, pos_only=False):
     """Rows + meta -> groups [[pos, neg, ...], ...] with every 14:20 loader assert. Legacy pairs files (no 'group' in
     meta) load as consecutive (pos, neg) groups. val=True (round0-val.rows.jsonl): weights are 0 and a task holds up to
     3 solves and 5 fails, so groups are per task, need >= 1 pos and >= 1 neg, and weight sign / group shape / code_span
-    are not checked (val is mean-token lbar only)."""
+    are not checked (val is mean-token lbar only). pos_only=True (repair-trajectory SFT, kforge PLAN_REPAIRTRAIN): every
+    group is exactly ONE positive (weight > 0) and no negative; every other check is unchanged."""
     path = Path(path)
     raw = path.read_bytes()
     rows = [json.loads(l) for l in raw.decode().splitlines() if l.strip()]
@@ -166,7 +167,13 @@ def load_groups(path, idx, row_cap, summary=None, val=False):
         for g in groups:
             if not any(x["role"] == "pos" for x in g) or not any(x["role"] == "neg" for x in g):
                 raise SystemExit(f"{path}: val task {g[0]['task']} needs >= 1 solve and >= 1 fail")
+    if pos_only and (val or legacy):
+        raise SystemExit(f"{path}: pos_only needs a grouped (non-legacy, non-val) rows file")
     for g in ([] if val else groups):
+        if pos_only:
+            if len(g) != 1 or g[0]["role"] != "pos":
+                raise SystemExit(f"{path}: group {g[0]['group']} is not exactly one positive (pos_only)")
+            continue
         if g[0]["role"] != "pos" or not 1 <= len(g) - 1 <= 3 or any(x["role"] != "neg" for x in g[1:]):
             raise SystemExit(f"{path}: group {g[0]['group']} is not one pos followed by 1-3 negs")
     if missing:
