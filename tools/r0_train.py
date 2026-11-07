@@ -103,7 +103,7 @@ def _summary_sha(summary, path):
     return want
 
 
-def load_groups(path, idx, row_cap, summary=None, val=False):
+def load_groups(path, idx, row_cap, summary=None, val=False, missing_ok=False):
     """Rows + meta -> groups [[pos, neg, ...], ...] with every 14:20 loader assert. Legacy pairs files (no 'group' in
     meta) load as consecutive (pos, neg) groups. val=True (round0-val.rows.jsonl): weights are 0 and a task holds up to
     3 solves and 5 fails, so groups are per task, need >= 1 pos and >= 1 neg, and weight sign / group shape / code_span
@@ -169,7 +169,7 @@ def load_groups(path, idx, row_cap, summary=None, val=False):
     for g in ([] if val else groups):
         if g[0]["role"] != "pos" or not 1 <= len(g) - 1 <= 3 or any(x["role"] != "neg" for x in g[1:]):
             raise SystemExit(f"{path}: group {g[0]['group']} is not one pos followed by 1-3 negs")
-    if missing:
+    if missing and not missing_ok:  # missing_ok (B20 --stream): such rows carry entry None, resolved before use
         raise SystemExit(f"{path}: {len(missing)} rows have no prefix entry (first {missing[:10]})")
     return groups
 

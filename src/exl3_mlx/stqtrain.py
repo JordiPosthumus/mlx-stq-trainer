@@ -241,11 +241,18 @@ ENTRY_FORMAT = "exl3-frozen-prefix-disk-v1"
 PRODUCERS = ("dsv41-cpu", "dsv41-cuda", "mlx-stq")
 
 
-def index_entries(*roots):
-    """tokens_hex of the entry key (= input_ids[:-1]) -> entry dir."""
+RSYNC_TMP = ".~tmp~"  # rsync --delay-updates staging directory name
+
+
+def index_entries(*roots, skip_rsync_tmp=False):
+    """tokens_hex of the entry key (= input_ids[:-1]) -> entry dir. skip_rsync_tmp (the B20 --stream poll only): an
+    entry.json under an rsync --delay-updates staging directory (.~tmp~) is not yet an entry and is not indexed; two
+    real directories holding the same key are still refused."""
     idx = {}
     for root in roots:
         for d in sorted(Path(root).rglob("entry.json")):  # also <root>/<producer-class>/<entry>/ layouts
+            if skip_rsync_tmp and RSYNC_TMP in d.relative_to(root).parts:
+                continue
             key = json.loads(d.read_text())["key"]["tokens_hex"]
             if key in idx:
                 raise ValueError(f"row key found in two entry directories: {idx[key]} and {d.parent} (refused)")
