@@ -610,3 +610,127 @@ def test_main_mb1_resume_matches_uninterrupted_run(tmp_path, monkeypatch):
     ra = T.load_tensors(tmp_path / "r2" / "ckpt" / "step-000010" / "adapter" / "adapter.safetensors")
     assert set(fa) == set(ra) and all(np.array_equal(fa[k], ra[k]) for k in fa)
     assert _steps(tmp_path / "r2") == _steps(tmp_path / "full")[6:]
+
+
+# ------------------------------------------------------------------------------------------------ wall-time options
+def _passes(out):
+    return [e["pass"] for e in H._log(out) if e["event"] == "read_pass"]
+
+
+def test_main_mb1_step0_from_refs_equals_the_full_step0_read(tmp_path, monkeypatch):
+    _patch(monkeypatch)
+    argv = _mb_setup(tmp_path)
+    B.main(argv + ["--out", str(tmp_path / "refs")])
+    _patch(monkeypatch)
+    B.main(argv + ["--out", str(tmp_path / "full"), "--full-step0-read"])
+    p = _passes(tmp_path / "refs")
+    assert p[:3] == ["ref:heldout", "ref:train_subset", "ref:pair_ho"] and p[3] == "step0_check"
+    assert not [x for x in p if x.endswith(":0")] and {"heldout:10", "train_subset:10", "pair_ho:10"} <= set(p)
+    assert {"heldout:0", "train_subset:0", "pair_ho:0"} <= set(_passes(tmp_path / "full"))
+    chk = [e for e in H._log(tmp_path / "refs") if e["event"] == "step0_check"][0]
+    assert chk["bitwise"] and chk["max_abs_diff"] == 0.0 and len(chk["rows"]) == 2
+    r0a = json.loads((tmp_path / "refs" / "heldout-step-000000.json").read_text())
+    r0b = json.loads((tmp_path / "full" / "heldout-step-000000.json").read_text())
+    assert r0a.pop("step0")["source"].startswith("references") and "step0" not in r0b
+    assert r0a == r0b  # the step-0 read computed from the references IS the full step-0 read
+    run = json.loads((tmp_path / "refs" / "run.json").read_text())
+    assert run["ipo"]["step0"] == "from refs" and run["ipo"]["r0_heldout_read"] == "end"
+    fa, fb = (T.load_tensors(tmp_path / d / "ckpt" / "step-000010" / "adapter" / "adapter.safetensors") for d in ("refs", "full"))
+    assert all(np.array_equal(fa[k], fb[k]) for k in fa)
+    rd = json.loads((tmp_path / "refs" / "heldout-step-000010.json").read_text())
+    assert rd["r0_heldout"] and "drift" in rd and isinstance(rd["pair_ho"]["displacement_ok"], bool)
+
+
+def test_main_mb1_step0_check_fails_closed(tmp_path, monkeypatch):
+    _patch(monkeypatch)
+    real = FakeIPO.logprob
+
+    def lp(self, row, lora, scale):  # at B = 0 the run scale reads differently from scale 0 (not the base)
+        return (real(self, row, lora, scale) + np.float32(1e-3 if scale else 0.0)).astype(np.float32)
+    monkeypatch.setattr(FakeIPO, "logprob", lp)
+    with pytest.raises(SystemExit, match="step-0 check"):
+        B.main(_mb_setup(tmp_path) + ["--out", str(tmp_path / "run")])
+    assert not (tmp_path / "run" / "heldout-step-000000.json").exists()
+
+
+def test_main_mb1_r0_heldout_off(tmp_path, monkeypatch):
+    _patch(monkeypatch)
+    out = tmp_path / "run"
+    B.main(_mb_setup(tmp_path) + ["--out", str(out), "--r0-heldout-read", "off"])
+    assert not [x for x in _passes(out) if "heldout:" in x and "pair" not in x]
+    run = json.loads((out / "run.json").read_text())
+    assert run["ref_reused"] == {"train_subset": False, "pair_ho": False} and run["ipo"]["r0_heldout_read"] == "off"
+    rd = json.loads((out / "heldout-step-000010.json").read_text())
+    assert not rd["r0_heldout"] and "heldout" not in rd and "drift" not in rd and rd["pair_ho"]["prompts"] == 4
+    with pytest.raises(SystemExit, match="--ref-from excludes"):
+        B.check_prereg(B.parse_args(_argv(**{"--ref-from": "x", "--r0-heldout-read": "off"})))
+    with pytest.raises(SystemExit, match="--ref-from excludes"):
+        B.check_prereg(B.parse_args(_argv(**{"--ref-from": "x", "--ref-dir": "y"})))
+    for extra in (["--ref-from", "x"], ["--r0-heldout-read", "end"], ["--full-step0-read"]):
+        with pytest.raises(SystemExit, match="ipo_code only"):
+            B.check_prereg(B.parse_args(_argv(**{"--objective": None, "--variant": None, "--pair-heldout": None,
+                                                 "--pair-heldout-sha": None, "--lr": "1e-4"}) + extra))
+
+
+def test_main_mb1_ref_from_an_rt_run(tmp_path, monkeypatch):
+    """The RT1-P case: an sft_full run's round-0 held-out references (same rows, groups, pack, chip, base identity,
+    entry bytes) are reused by MB1 after the provenance checks and a 2-row bitwise spot check; tampering refuses."""
+    import shutil
+
+    import test_rt_sft_full as RTT
+    pack = str(tmp_path / "pack")
+    H._patch(monkeypatch)
+    (tmp_path / "rt").mkdir()
+    rargv = RTT._rt_setup(tmp_path / "rt")
+    rargv[rargv.index("--pack") + 1] = pack
+    B.main(rargv + ["--out", str(tmp_path / "rt" / "run"), "--smoke", "--max-steps", "1"])
+    src = tmp_path / "rt" / "run"
+    assert (src / "ckpt" / "step-000001" / "adapter" / "adapter_config.json").exists()
+    (tmp_path / "mb").mkdir()
+    argv = _mb_setup(tmp_path / "mb")
+    argv[argv.index("--pack") + 1] = pack
+    _patch(monkeypatch)
+    out = tmp_path / "mb" / "run"
+    B.main(argv + ["--out", str(out), "--ref-from", str(src)])
+    run = json.loads((out / "run.json").read_text())
+    assert run["ref_reused"] == {"heldout": True, "train_subset": False, "pair_ho": False}
+    ev = [e for e in H._log(out) if e["event"] == "ref_from"][0]
+    assert ev["spot_bitwise"] and len(ev["spot_rows"]) == 2 and run["ipo"]["ref_from"]["run"] == str(src)
+    assert "ref:heldout" not in _passes(out) and "ref_from_spot" in _passes(out)
+    # a different pack path / base identity / tampered reference: refused
+    for name, edit in (("pack", lambda d: _edit_run(d, ["args", "pack"], "/elsewhere")),
+                       ("base", lambda d: _edit_cfgs(d)),
+                       ("spot", lambda d: _tamper_ref(d))):
+        bad = tmp_path / f"src-{name}"
+        shutil.copytree(src, bad)
+        edit(bad)
+        _patch(monkeypatch)
+        with pytest.raises(SystemExit, match="not the same held-out reference setup" if name != "spot" else "differ bitwise"):
+            B.main(argv + ["--out", str(tmp_path / "mb" / f"run-{name}"), "--ref-from", str(bad)])
+
+
+def _edit_run(d, keys, v):
+    run = json.loads((d / "run.json").read_text())
+    run[keys[0]][keys[1]] = v
+    (d / "run.json").write_text(json.dumps(run))
+
+
+def _edit_cfgs(d):
+    for c in d.glob("ckpt/step-*/adapter/adapter_config.json"):
+        cfg = json.loads(c.read_text())
+        cfg["base_identity"] = {"other": True}
+        c.write_text(json.dumps(cfg))
+
+
+def _tamper_ref(d):
+    """One ulp off on every reference of the held-out list (sidecars untouched: they still pass reference_cache)."""
+    run = json.loads((d / "run.json").read_text())
+    by = {}
+    for f in (d / "ref").glob("*.json"):
+        by.setdefault(json.loads(f.read_text())["list_sha256"], []).append(f)
+    hl = [fs for fs in by.values() if len(fs) == run["heldout"]["rows"]]
+    assert len(hl) == 1
+    for f in hl[0]:
+        arr = np.load(f.with_suffix(".npy"))
+        arr[0] = np.nextafter(arr[0], np.float32(0))
+        np.save(f.with_suffix(".npy"), arr)

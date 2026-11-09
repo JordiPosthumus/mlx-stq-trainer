@@ -70,7 +70,11 @@ epoch = ceil(G / 4) steps, 32 <= G <= 800; the only checkpoint is the end of epo
 step 0 and the end: the round-0 held-out read (classic D, D_diff, style, drift) + on the fixed 32-group train subset the
 masked NLL (positives' code spans) and pos-vs-neg c / per-group contrast / sign-flip p, + on --pair-heldout (roles
 ho_solve / ho_fail grouped per prompt, tasks disjoint from training) mean c of solves and fails, the per-prompt contrast
-(solve c - fail c) and its one-sided sign-flip p over prompts. The --fast-* flags are objective-agnostic and accepted;
+(solve c - fail c) and its one-sided sign-flip p over prompts (+ the reported displacement flag solve c >= -0.05).
+Wall time (2026-11-08): step 0 is NOT a full read - the init is B = 0, so it is computed from the references after a
+2-row bitwise check (--full-step0-read restores the read); --r0-heldout-read off drops the round-0 held-out read (default
+end: read at the end only, a diagnostic); --ref-from <run> reuses an earlier run's round-0 held-out references after
+provenance checks and a 2-row bitwise spot check. The --fast-* flags are objective-agnostic and accepted;
 --comp-wkv / --trim-tail / --stream / --offpath-reads / --pilot / --repair-heldout are refused.
 LoRA rounding (--lora-round, default trainer = the spec LoRALinear rounded once): `sushi` makes every LoRA site's
 forward value what sushi serves (block.set_lora_round; dsv41_model.zig loraAdd): bf16(base) + bf16(scale * z) in bf16.
@@ -137,10 +141,12 @@ PREREG_MB = {"objective": "ipo_code", "layers": PREREG["layers"], "boundary": PR
              "pair_heldout_roles": ("ho_solve", "ho_fail"), "pair_heldout_min_prompts": 3,
              "coef_pass_choices": ("fwd", "grads"), "coef_pass_default": "fwd",
              "train_subset_groups": PREREG["train_subset_groups"], "train_subset_seed": PREREG["train_subset_seed"],
-             "heldout_groups": PREREG["heldout_groups"]}
+             "heldout_groups": PREREG["heldout_groups"], "pair_solve_c_min": -0.05,
+             "step0": "from refs + 2-row bitwise check (B = 0)", "r0_heldout_read_choices": ("end", "off")}
 # ipo-only flags: refused (when set) by the sft objectives; run.json args records them as null there, as it records the
 # sft_full flags for a B20 run
-IPO_ARGS = ("pair_heldout", "pair_heldout_sha", "ipo_tau", "ipo_anchor_lambda", "ipo_coef_pass")
+IPO_ARGS = ("pair_heldout", "pair_heldout_sha", "ipo_tau", "ipo_anchor_lambda", "ipo_coef_pass", "ref_from",
+            "r0_heldout_read", "full_step0_read")
 EOS = 1
 DDIFF_DEFAULT = Path.home() / "Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge/tools/round1/ddiff_probe.py"
 
@@ -1016,6 +1022,8 @@ def zero_b(lora):
 def compute_references(reader, lora, out, ref_dir, chip, ds, entry_sha):
     """The scale-0 references of the held-out rows and the training subset (reference_cache over B = 0)."""
     lists = {"heldout": ds.hrows, "train_subset": ds.trows}
+    if not getattr(ds, "r0_read", True):  # MB1 --r0-heldout-read off: no round-0 held-out read, no reference
+        del lists["heldout"]
     if getattr(ds, "rho_rows", None):
         lists["repair_ho"] = ds.rho_rows
     if getattr(ds, "pho_rows", None):
@@ -1023,19 +1031,82 @@ def compute_references(reader, lora, out, ref_dir, chip, ds, entry_sha):
     return reference_cache(reader, lists, zero_b(lora), out, ref_dir, chip, entry_sha)
 
 
+def ipo_read(reader, lora, scale, ds, ref, dd, step):
+    """Move B read: the round-0 held-out read (classic D, D_diff, style, drift) only when ds.r0_read (a reported
+    diagnostic for MB1), the train subset (masked NLL + pos-vs-neg pair read) and --pair-heldout (solve-vs-fail pair
+    read + the reported displacement flag: prompt-equal solve c >= PREREG_MB pair_solve_c_min)."""
+    rd = {"objective": "ipo_code", "r0_heldout": bool(ds.r0_read)}
+    if ds.r0_read:
+        lps, _ = reader(ds.hrows, lora, scale, f"heldout:{step}")
+        rd.update(heldout_read(ds.ho, lps, ref, ds.ho_masks, dd, ds.s_ho))
+        rd["drift"] = drift_of(rd)
+    tl, _ = reader(ds.trows, lora, scale, f"train_subset:{step}")
+    rd["train"] = train_read_ipo(ds.tr_sub, tl, ref)
+    if ds.pho_rows:
+        pl, _ = reader(ds.pho_rows, lora, scale, f"pair_ho:{step}")
+        rd["pair_ho"] = pair_read(ds.pho, pl, ref, PREREG_MB["pair_heldout_roles"])
+        rd["pair_ho"]["displacement_ok"] = bool(rd["pair_ho"]["c_win"] >= PREREG_MB["pair_solve_c_min"])
+    rd["step"] = step
+    return rd
+
+
+def ipo_step0_from_refs(reader, lora, scale, ds, ref, dd, log, n=2):
+    """MB1 step 0 without the full read: the adapter is B = 0 exactly (checked here), so every read row's log pi IS its
+    scale-0 reference. A 2-row bitwise check (the first reader batch of the pair held-out list, else the train subset:
+    the same batch the reference pass ran) of the init adapter at the run scale against the references, then the
+    step-0 read is computed FROM the references (no forward) and marked so. Mismatch -> stop."""
+    if any(np.any(v) for k, v in T.lora_to_tensors(lora).items() if k.endswith("lora_b")):
+        raise SystemExit("step 0 from references needs B == 0 exactly")
+    rows = (ds.pho_rows or ds.trows)[:n]
+    lps, mode = reader(rows, lora, scale, "step0_check")
+    ok = all(np.array_equal(np.asarray(lps[R0.row_id(r)], np.float32), ref[R0.row_id(r)]) for r in rows)
+    d = max(float(np.abs(np.asarray(lps[R0.row_id(r)], np.float64) - ref[R0.row_id(r)]).max()) for r in rows)
+    rec = {"event": "step0_check", "rows": [r["i"] for r in rows], "mode": mode, "bitwise": ok, "max_abs_diff": d}
+    log(rec)
+    if not ok:
+        raise SystemExit(f"step-0 check: B = 0 init at scale {scale} != the scale-0 references (max abs {d})")
+    from_refs = lambda rs, lo, sc, tag: ({R0.row_id(r): ref[R0.row_id(r)] for r in rs}, "refs")  # noqa: E731
+    rd0 = ipo_read(from_refs, lora, scale, ds, ref, dd, 0)
+    rd0["step0"] = dict(rec, source="references (B = 0: log pi == the scale-0 reference)")
+    return rd0
+
+
+def ref_from_dir(run_dir, a, ds, base_identity, chip):
+    """--ref-from <run dir>: the round-0 held-out references of an earlier run, accepted only when its run.json shows
+    the same held-out rows file (sha), group list (sha, n), rows, reader batch, pack, chip, and every exported adapter
+    of that run carries this run's base identity. Per row the reference_cache sidecar check (chip, reader mode, batch,
+    list sha, entry state sha) still applies, and main() spot-checks 2 rows bitwise. Returns (ref dir, record)."""
+    run_dir = Path(run_dir)
+    run = json.loads((run_dir / "run.json").read_text())
+    h = run.get("heldout") or {}
+    want = {"data_sha256": ds.ho_sha, "sha256": ds.ho_rec["sha256"], "n": ds.ho_rec["n"], "rows": len(ds.hrows),
+            "groups_used": len(ds.ho)}
+    bad = {k: [h.get(k), v] for k, v in want.items() if h.get(k) != v}
+    got = {"chip": ((run.get("env") or {}).get("device") or {}).get("device_name"),
+           "pack": (run.get("args") or {}).get("pack"), "read_batch": (run.get("args") or {}).get("read_batch")}
+    for k, v in (("chip", chip), ("pack", a.pack), ("read_batch", a.read_batch)):
+        if got[k] != v:
+            bad[k] = [got[k], v]
+    cfgs = sorted(run_dir.glob("ckpt/step-*/adapter/adapter_config.json"))
+    ids = [json.loads(c.read_text()).get("base_identity") for c in cfgs]
+    if not cfgs or any(x != base_identity for x in ids):
+        bad["base_identity"] = f"{len(cfgs)} adapters, {sum(x == base_identity for x in ids)} with this base identity"
+    if not (run_dir / "ref").is_dir():
+        bad["ref"] = "no ref/ directory"
+    if bad:
+        raise SystemExit(f"--ref-from {run_dir}: not the same held-out reference setup: {bad}")
+    return str(run_dir / "ref"), {"run": str(run_dir), "checked": sorted(want) + sorted(got) + ["base_identity"],
+                                  "adapters_checked": len(cfgs)}
+
+
 def full_read(reader, lora, scale, ds, ref, dd, step):
     """One read: held-out (classic D, S_ho, style, D_diff) and the training-subset dose readouts."""
+    if getattr(ds, "ipo", False):  # Move B
+        return ipo_read(reader, lora, scale, ds, ref, dd, step)
     lps, _ = reader(ds.hrows, lora, scale, f"heldout:{step}")
     rd = heldout_read(ds.ho, lps, ref, ds.ho_masks, dd, ds.s_ho)
     tl, _ = reader(ds.trows, lora, scale, f"train_subset:{step}")
-    if getattr(ds, "ipo", False):  # Move B: pos-vs-neg on the train subset, solve-vs-fail on --pair-heldout
-        rd["objective"] = "ipo_code"
-        rd["train"] = train_read_ipo(ds.tr_sub, tl, ref)
-        rd["drift"] = drift_of(rd)
-        if ds.pho_rows:
-            pl, _ = reader(ds.pho_rows, lora, scale, f"pair_ho:{step}")
-            rd["pair_ho"] = pair_read(ds.pho, pl, ref, PREREG_MB["pair_heldout_roles"])
-    elif getattr(ds, "rt", False):
+    if getattr(ds, "rt", False):
         rd["train"] = train_read_rt(ds.tr_sub, tl, ref)
         rd["drift"] = drift_of(rd)
         if ds.rho_rows:
@@ -1051,16 +1122,20 @@ def full_read(reader, lora, scale, ds, ref, dd, step):
 def step0_check(rd0, n_hrows):
     """REVIEW_ROUND1 B3: with B == 0, c_r == 0 and c_full == 0 exactly on EVERY held-out row and the train subset's D /
     D_diff == 0 (fail closed)."""
+    if rd0.get("objective") == "ipo_code":  # Move B: every read row (round-0 held-out if read, train subset, pair
+        hr = rd0.get("rows", [])            # held-out) has c == c_full == 0
+        if rd0.get("r0_heldout") and len(hr) != n_hrows:
+            raise SystemExit(f"step-0 reference check: {len(hr)} held-out rows read, {n_hrows} expected")
+        bad = [(x["i"], x["c"], x["c_full"]) for x in hr + rd0["train"]["pair"]["rows"] + rd0.get("pair_ho", {}).get("rows", [])
+               if x["c"] != 0.0 or x["c_full"] != 0.0]
+        if bad:
+            raise SystemExit(f"step-0 reference check: {len(bad)} rows with c != 0 with B = 0 (first {bad[:5]})")
+        return
     bad = [(r["i"], r["c"], r["c_full"]) for r in rd0["rows"] if r["c"] != 0.0 or r["c_full"] != 0.0]
     if bad or len(rd0["rows"]) != n_hrows:
         raise SystemExit(f"step-0 reference check: {len(bad)} of {n_hrows} held-out rows have c_r != 0 with B = 0 "
                          f"(first {bad[:5]})")
-    if rd0.get("objective") == "ipo_code":  # Move B: every train-subset and pair held-out row reads c == c_full == 0
-        bad = [(x["i"], x["c"], x["c_full"]) for x in rd0["train"]["pair"]["rows"] + rd0.get("pair_ho", {}).get("rows", [])
-               if x["c"] != 0.0 or x["c_full"] != 0.0]
-        if bad:
-            raise SystemExit(f"step-0 reference check: train subset / pair held-out c != 0 with B = 0 (first {bad[:5]})")
-    elif "dP_full" in rd0["train"]:  # RT: no train D; the train subset and the repair held-out rows must read 0 too
+    if "dP_full" in rd0["train"]:  # RT: no train D; the train subset and the repair held-out rows must read 0 too
         if rd0["train"]["dP_full"] != 0.0 or any(x["dP_full"] != 0.0 for x in rd0.get("repair_ho", {}).get("rows", [])):
             raise SystemExit("step-0 reference check: train subset / repair held-out dP != 0 with B = 0")
     elif rd0["train"]["train_D"] != 0.0 or rd0["train"]["train_D_diff"] != 0.0:
@@ -1077,10 +1152,11 @@ def read_log_record(rd):
     """The one-line 'heldout_read' log summary of a read."""
     if rd.get("objective") == "ipo_code":  # Move B
         summ = lambda x: {k: v for k, v in x.items() if k not in ("rows", "per_prompt")}  # noqa: E731
-        return {"event": "heldout_read", "step": rd["step"], "D": rd["heldout"]["D"], "D_diff": rd["ddiff"]["D_diff"],
-                "drift": rd["drift"], "masked_nll": rd["train"]["masked_nll"]["mean"],
+        r0 = ({"D": rd["heldout"]["D"], "D_diff": rd["ddiff"]["D_diff"], "drift": rd["drift"], **rd["style"]}
+              if rd.get("r0_heldout") else {})
+        return {"event": "heldout_read", "step": rd["step"], **r0, "masked_nll": rd["train"]["masked_nll"]["mean"],
                 "masked_nll_drop": rd["train"].get("masked_nll_drop"), "train_pair": summ(rd["train"]["pair"]),
-                "pair_ho": summ(rd["pair_ho"]) if "pair_ho" in rd else None, **rd["style"]}
+                "pair_ho": summ(rd["pair_ho"]) if "pair_ho" in rd else None, "step0": rd.get("step0")}
     if "drift" in rd:  # RT
         return {"event": "heldout_read", "step": rd["step"], "D": rd["heldout"]["D"], "D_diff": rd["ddiff"]["D_diff"],
                 "drift": rd["drift"], "masked_nll": rd["train"]["masked_nll"]["mean"],
@@ -1147,6 +1223,14 @@ def parse_args(argv=None):
     ap.add_argument("--ipo-coef-pass", choices=PREREG_MB["coef_pass_choices"], default=None,
                     help="ipo_code only: coefficient pass on the grad pass's sub-batches: fwd = Model.logprobs_batched "
                          "(default), grads = rows_grads with a zero cotangent (same function as the grad pass, +1 backward)")
+    ap.add_argument("--ref-from", default=None,
+                    help="ipo_code only: an earlier run dir whose round-0 held-out references are reused (provenance-"
+                         "checked: rows / groups sha, pack, chip, reader batch, base identity; 2 rows re-checked bitwise)")
+    ap.add_argument("--r0-heldout-read", choices=PREREG_MB["r0_heldout_read_choices"], default=None,
+                    help="ipo_code only: end (default) = the round-0 held-out read as a reported diagnostic at the end "
+                         "(step 0 from references); off = no round-0 held-out read and no reference for it")
+    ap.add_argument("--full-step0-read", action="store_const", const=True, default=None,
+                    help="ipo_code only: run the full step-0 read instead of the references + 2-row bitwise check")
     ap.add_argument("--lora-round", choices=block.LORA_ROUNDS, default="trainer",
                     help="LoRA rounding: trainer = (base_f32 + scale z) rounded once (default); sushi = what sushi "
                          "serves, bf16(base) + bf16(scale z) (block.set_lora_round)")
@@ -1202,6 +1286,10 @@ def check_prereg_ipo(a):
         raise SystemExit("--pair-heldout is pre-registered for the full ipo_code run")
     if bool(a.pair_heldout) != bool(a.pair_heldout_sha):
         raise SystemExit("--pair-heldout and --pair-heldout-sha go together")
+    if a.r0_heldout_read is None:
+        a.r0_heldout_read = "end"
+    if a.ref_from and (a.ref_dir or a.resume or a.r0_heldout_read == "off"):
+        raise SystemExit("--ref-from excludes --ref-dir / --resume / --r0-heldout-read off")
     return None, None, None, ("SMOKE" if a.smoke else "FULL")
 
 
@@ -1387,7 +1475,8 @@ def prepare(a, dd, idx, work, train_missing_ok=False):
                            hrows=[r for g in ho for r in g], ho_rec=ho_rec, ho_sha=ho_sha, s_ho=s_ho, tr_sub=tr_sub,
                            trows=[r for g in tr_sub for r in g], ho_masks=dd.pair_masks(ho, PREREG["ctx_read"]),
                            tr_masks=None if (rt or ipo) else dd.pair_masks(tr_sub, PREREG["ctx_read"]), rt=rt,
-                           rho_rows=rho_rows, rho_rec=rho_rec, ipo=ipo, pho=pho, pho_rows=pho_rows, pho_rec=pho_rec)
+                           rho_rows=rho_rows, rho_rec=rho_rec, ipo=ipo, pho=pho, pho_rows=pho_rows, pho_rec=pho_rec,
+                           r0_read=not (ipo and getattr(a, "r0_heldout_read", None) == "off"))
 
 
 READ_ARGS = ("pack", "entries", "data", "data_sha", "heldout_data", "heldout_groups", "heldout_summary", "s_ho",
@@ -1545,7 +1634,20 @@ def _main(argv=None):
             waiter.ensure(trows, step=0, what="train_subset")
         entry_sha = entry_shas(r["entry"] for r in hrows + trows + ds.rho_rows + ds.pho_rows)
         reader = Reader(dd, model, a.read_batch, log)
+        ref_from_rec = None
+        if getattr(a, "ref_from", None):  # MB1: the round-0 held-out references of an earlier run (provenance-checked)
+            a.ref_dir, ref_from_rec = ref_from_dir(a.ref_from, a, ds, base_identity, chip)
         ref, reused = compute_references(reader, lora, out, a.ref_dir, chip, ds, entry_sha)
+        if ref_from_rec is not None:
+            if not reused.get("heldout"):
+                raise SystemExit(f"--ref-from {a.ref_from}: the held-out references were not reusable (sidecars)")
+            spot = ds.hrows[:2]  # the reference pass's first batch, recomputed now at B = 0 / scale 0
+            sl, smode = reader(spot, zero_b(lora), 0.0, "ref_from_spot")
+            same = all(np.array_equal(np.asarray(sl[R0.row_id(r)], np.float32), ref[R0.row_id(r)]) for r in spot)
+            ref_from_rec.update(spot_rows=[r["i"] for r in spot], spot_mode=smode, spot_bitwise=same)
+            log(dict(ref_from_rec, event="ref_from"))
+            if not same:
+                raise SystemExit(f"--ref-from {a.ref_from}: spot-check rows {[r['i'] for r in spot]} differ bitwise")
     masked_per_epoch = int(sum(g[0]["mask_info"]["m_size"] for g in groups))
     meta = {"env": env, "tier": tier, "args": run_args_record(a), "prereg": {k: (list(v) if isinstance(v, tuple) else v)
                                                                   for k, v in (PREREG_MB if ipo else PREREG_RT if rt else PREREG).items()},
@@ -1572,7 +1674,9 @@ def _main(argv=None):
     if ipo:
         meta["ipo"] = {"variant": a.variant, "rank": rank_, "alpha": alpha_, "tau": a.ipo_tau,
                        "anchor_lambda": a.ipo_anchor_lambda, "coef_pass": a.ipo_coef_pass, "epochs": 1,
-                       "judged_step": judged, "rows_forwarded_per_epoch": len(rows), "pair_heldout": ds.pho_rec}
+                       "judged_step": judged, "rows_forwarded_per_epoch": len(rows), "pair_heldout": ds.pho_rec,
+                       "r0_heldout_read": a.r0_heldout_read, "step0": "full read" if a.full_step0_read else "from refs",
+                       "ref_from": ref_from_rec if not a.offpath_reads else None}
     if fast_on:  # fast path (absent = the original run.json)
         meta["fast"] = dict(fast_on)
     if a.lora_round != "trainer":  # absent = the trainer rounding
@@ -1608,7 +1712,8 @@ def _main(argv=None):
     elif a.resume:  # the original run did the step-0 read; its train masked NLL is the drop baseline
         nll0 = json.loads((Path(a.resume_run) / "heldout-step-000000.json").read_text())["train"]["masked_nll"]["mean"]
     else:
-        rd0 = full_read(reader, lora, scale, ds, ref, dd, 0)
+        rd0 = (ipo_step0_from_refs(reader, lora, scale, ds, ref, dd, log) if ipo and not a.full_step0_read
+               else full_read(reader, lora, scale, ds, ref, dd, 0))
         step0_check(rd0, len(hrows))
         nll0 = rd0["train"]["masked_nll"]["mean"]
         (out / "heldout-step-000000.json").write_text(json.dumps(rd0, indent=1, default=float))
