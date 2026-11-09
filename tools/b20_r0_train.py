@@ -57,6 +57,21 @@ and run.json carries no trace of an OFF flag): --fast-rpp 4, --fast-prefetch N, 
 --fast-expert-cache-gb G, --fast-spec-batch, --fast-compile. Each was byte-identical to OFF on the M5 GPU in the B20
 config (kforge runs/r1-markers/B20_FASTPATH); the repair pilot config is re-checked by tools/rt_fastpath_check.py
 (driver tools/rt_fastpath_driver.sh). Not ported: --fast-group-rows (routes differed), the fp16/bf16 GEMM variants.
+MOVE B (2026-11-08; `--objective ipo_code --variant MB1`; PREREG_MB, fail closed): the round-0b pairwise code-span IPO
+of tools/r0b_objective.py (imported unchanged: code_c, group_terms, IPOTokenScale, sign_flip_p, upper_bound) on grouped
+rows [pos, neg1..negk] (r0_train group format; code_span on EVERY row; one task and one prompt per group; 1 <= k <= 3).
+Step (ipo_step_grads, r0_train's design (a)): coefficient pass on the grad pass's own sub-batches (Model.logprobs_batched,
+or --ipo-coef-pass grads = rows_grads with a zero cotangent) -> c_r = mean over the code span of (log pi - log pi_ref);
+OB.group_terms(tau 0.05, lambda 1.0) -> dL/dc; rows_grads with cot_t = -(dL/dc_r)/|C_r| on C_r; per row the grad pass's
+c_r must equal the coefficient pass's bitwise (else stop); step 1 (B = 0) must read every c_r == 0.0 exactly. Training
+references: B = 0, scale 0, on the coefficient path and the same sub-batch, made lazily before a row's first step
+(<out>/ref-train). MB1: wq_a/wq_b/wo_b r16 / alpha 32 (RT1-P's shape and seeded draw), lr in {5e-5, 1e-4}, gps 4, ONE
+epoch = ceil(G / 4) steps, 32 <= G <= 800; the only checkpoint is the end of epoch 1 and it is the judged one; reads at
+step 0 and the end: the round-0 held-out read (classic D, D_diff, style, drift) + on the fixed 32-group train subset the
+masked NLL (positives' code spans) and pos-vs-neg c / per-group contrast / sign-flip p, + on --pair-heldout (roles
+ho_solve / ho_fail grouped per prompt, tasks disjoint from training) mean c of solves and fails, the per-prompt contrast
+(solve c - fail c) and its one-sided sign-flip p over prompts. The --fast-* flags are objective-agnostic and accepted;
+--comp-wkv / --trim-tail / --stream / --offpath-reads / --pilot / --repair-heldout are refused.
 LoRA rounding (--lora-round, default trainer = the spec LoRALinear rounded once): `sushi` makes every LoRA site's
 forward value what sushi serves (block.set_lora_round; dsv41_model.zig loraAdd): bf16(base) + bf16(scale * z) in bf16.
 A non-default mode is recorded in run.json (lora_round) and in every checkpoint's state.json; --resume refuses a mode
@@ -108,6 +123,24 @@ PREREG_RT = {"objective": "sft_full", "layers": [21, 39], "boundary": 20, "froze
              # the 8-site r64/a128 PREREG values (variant_lora has no entry for them).
              "variant_lora": {"RT1-P": {"sites": "wq_a,wq_b,wo_b", "rank": 16, "alpha": 32.0, "lr_choices": (5e-5,)}}}
 PREREG_RT["variants"] = PREREG_RT["variants"] + tuple(PREREG_RT["variant_lora"])
+# 2026-11-08 Move B (same-prompt contrastive pilot): the round-0b pairwise code-span IPO (tools/r0b_objective.py, imported,
+# never forked) on boundary-20 grouped rows [pos, neg1..negk]. MB1 = RT1-P's adapter shape (wq_a/wq_b/wo_b, r16, a32),
+# tau / lambda = ROUND0B_PREREG, lr in {5e-5, 1e-4}, gps 4, ONE judged epoch (the judged checkpoint is the end of
+# epoch 1, fixed here), reads at step 0 and the end only. Layers / boundary / rpp / seeds / read sets = PREREG.
+PREREG_MB = {"objective": "ipo_code", "layers": PREREG["layers"], "boundary": PREREG["boundary"],
+             "frozen_spec_layers": PREREG["frozen_spec_layers"], "variants": ("MB1",),
+             "variant_lora": {"MB1": {"sites": "wq_a,wq_b,wo_b", "rank": 16, "alpha": 32.0, "lr_choices": (5e-5, 1e-4)}},
+             "ipo_tau": R0.ROUND0B_PREREG["ipo_tau"], "ipo_anchor_lambda": R0.ROUND0B_PREREG["ipo_anchor_lambda"],
+             "groups_per_step": 4, "rows_per_pass": PREREG["rows_per_pass"], "seed": PREREG["seed"],
+             "data_seed": PREREG["data_seed"], "epochs": 1, "judged": "end of epoch 1", "reads": "step 0 + end",
+             "min_groups": 32, "max_groups": 800, "negs_per_group": (1, 3), "same_prompt": True,
+             "pair_heldout_roles": ("ho_solve", "ho_fail"), "pair_heldout_min_prompts": 3,
+             "coef_pass_choices": ("fwd", "grads"), "coef_pass_default": "fwd",
+             "train_subset_groups": PREREG["train_subset_groups"], "train_subset_seed": PREREG["train_subset_seed"],
+             "heldout_groups": PREREG["heldout_groups"]}
+# ipo-only flags: refused (when set) by the sft objectives; run.json args records them as null there, as it records the
+# sft_full flags for a B20 run
+IPO_ARGS = ("pair_heldout", "pair_heldout_sha", "ipo_tau", "ipo_anchor_lambda", "ipo_coef_pass")
 EOS = 1
 DDIFF_DEFAULT = Path.home() / "Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge/tools/round1/ddiff_probe.py"
 
@@ -422,6 +455,224 @@ def rt_judged(drift_by_step, e1, e2, drift_max=PREREG_RT["drift_max"]):
     if d1 >= drift_max:
         return e1, "E1", f"E2 drift {d2:+.4f} < {drift_max}; E1 drift {d1:+.4f} within"
     return e1, "DRIFTED", f"E1 {d1:+.4f} and E2 {d2:+.4f} both < {drift_max}; E1 judged, labelled DRIFTED"
+
+
+# ------------------------------------------------------------------------------------------------ Move B: pairwise IPO
+def _span_ok(r):
+    n = len(r["input_ids"]) - r["loss_start"]
+    cs = r.get("code_span")
+    return cs is not None and 0 <= int(cs[0]) < int(cs[1]) <= n
+
+
+def _same_prompt(g):
+    p = g[0]
+    return all(r["loss_start"] == p["loss_start"] and r["input_ids"][:r["loss_start"]] == p["input_ids"][:p["loss_start"]]
+               for r in g[1:])
+
+
+def load_ipo_groups(path, idx, row_cap):
+    """Move B training rows: r0_train.load_groups (grouped, NOT legacy: one positive followed by 1-3 negatives, weight
+    signs, negatives with code_span and without EOS, an entry for every row), then the IPO contract (fail closed): every
+    row (both roles) carries a code_span inside its supervised tokens, every group has exactly one positive and >= 1
+    negative, one task and ONE prompt (input_ids[:loss_start] identical: same-prompt pairs). The positive's 'mask' is its
+    code span (the masked-NLL dose read). Returns (groups, sha256, {negs_<k>: groups})."""
+    path = Path(path)
+    raw = path.read_bytes()
+    meta = json.loads(Path(str(path) + ".meta.json").read_text())
+    meta = meta["rows"] if isinstance(meta, dict) else meta
+    if not meta or "group" not in meta[0]:
+        raise SystemExit(f"{path}: ipo_code needs the grouped format (meta 'group'); legacy pair files are refused")
+    groups = R0.load_groups(path, idx, row_cap)
+    counts = {}
+    for g in groups:
+        p, ns = g[0], g[1:]
+        if p["role"] != "pos" or not ns or any(r["role"] != "neg" for r in ns):
+            raise SystemExit(f"{path}: group {p['group']} is not exactly one positive + >= 1 negative")
+        bad = [r["i"] for r in g if not _span_ok(r)]
+        if bad:
+            raise SystemExit(f"{path}: rows {bad} without a valid code_span (ipo_code needs one on every row)")
+        if len({r["task"] for r in g}) != 1:
+            raise SystemExit(f"{path}: group {p['group']} mixes tasks {sorted({str(r['task']) for r in g})}")
+        if not _same_prompt(g):
+            raise SystemExit(f"{path}: group {p['group']} rows do not share one prompt (input_ids[:loss_start])")
+        n = len(p["input_ids"]) - p["loss_start"]
+        p["mask"] = code_mask(n, [p["code_span"]])
+        code = sum(int(r["code_span"][1] - r["code_span"][0]) for r in g)
+        sup = sum(len(r["input_ids"]) - r["loss_start"] for r in g)
+        p["mask_info"] = {"m_size": code, "diff_tokens": code, "code_tokens": int(p["code_span"][1] - p["code_span"][0]),
+                          "nc_tokens": None, "ops": 0, "diff_frac": code / sup}
+        counts[f"negs_{len(ns)}"] = counts.get(f"negs_{len(ns)}", 0) + 1
+    return groups, hashlib.sha256(raw).hexdigest(), counts
+
+
+def load_pair_heldout(path, idx, row_cap, roles=PREREG_MB["pair_heldout_roles"],
+                      min_prompts=PREREG_MB["pair_heldout_min_prompts"]):
+    """--pair-heldout (measurement only): rows + .meta.json, meta per row {group, role in roles, task, code_span};
+    rows of one group = one prompt (identical input_ids[:loss_start], one task) with >= 1 ho_solve and >= 1 ho_fail;
+    every row has an entry and a code_span; >= min_prompts groups. Returns (groups, sha256, {role: rows})."""
+    path = Path(path)
+    raw = path.read_bytes()
+    rows = [json.loads(x) for x in raw.decode().splitlines() if x.strip()]
+    meta = json.loads(Path(str(path) + ".meta.json").read_text())
+    meta = meta["rows"] if isinstance(meta, dict) else meta
+    if len(meta) != len(rows):
+        raise SystemExit(f"{path}: {len(rows)} rows / {len(meta)} meta entries")
+    by, missing, counts = {}, [], {}
+    for i, (r, m) in enumerate(zip(rows, meta)):
+        if m.get("role") not in roles:
+            raise SystemExit(f"{path} row {i}: role {m.get('role')!r} not in {roles}")
+        if m.get("group") is None or m.get("task") is None:
+            raise SystemExit(f"{path} row {i}: needs group and task")
+        if len(r["input_ids"]) > row_cap:
+            raise SystemExit(f"{path} row {i}: {len(r['input_ids'])} ids > row cap {row_cap}")
+        span = m.get("code_span")
+        row = {"i": i, "input_ids": r["input_ids"], "loss_start": int(r["loss_start"]), "role": m["role"],
+               "task": m["task"], "group": m["group"], "code_span": tuple(int(v) for v in span) if span else None,
+               "neg_class": m.get("neg_class"), "format_clean": m.get("format_clean"),
+               "entry": idx.get(T.tokens_hex(r["input_ids"][:-1]))}
+        if not _span_ok(row):
+            raise SystemExit(f"{path} row {i}: code_span {span} missing or outside the supervised tokens")
+        if row["entry"] is None:
+            missing.append(i)
+        by.setdefault(row["group"], []).append(row)
+        counts[row["role"]] = counts.get(row["role"], 0) + 1
+    if missing:
+        raise SystemExit(f"{path}: {len(missing)} rows have no prefix entry (first {missing[:10]})")
+    groups = list(by.values())
+    for g in groups:
+        rs = {r["role"] for r in g}
+        if rs != set(roles):
+            raise SystemExit(f"{path}: group {g[0]['group']} has roles {sorted(rs)}; needs >= 1 of each of {roles}")
+        if len({r["task"] for r in g}) != 1 or not _same_prompt(g):
+            raise SystemExit(f"{path}: group {g[0]['group']} is not one task / one prompt")
+    if len(groups) < min_prompts:
+        raise SystemExit(f"{path}: {len(groups)} prompts < {min_prompts}")
+    return groups, hashlib.sha256(raw).hexdigest(), counts
+
+
+def mb_schedule(n_groups, gps=PREREG_MB["groups_per_step"]):
+    """-> (steps_total, ckpt_steps, judged) for G groups: ONE epoch of ceil(G / gps) steps; the end of epoch 1 is both
+    the only checkpoint and the judged one (pre-registered); reads at step 0 and there."""
+    if not PREREG_MB["min_groups"] <= n_groups <= PREREG_MB["max_groups"]:
+        raise SystemExit(f"{n_groups} groups outside the pre-registered [{PREREG_MB['min_groups']}, "
+                         f"{PREREG_MB['max_groups']}] (UNDERPOWERED-DATA or a different data set)")
+    spe = math.ceil(n_groups / gps)
+    return spe, (spe,), spe
+
+
+def ipo_coef_logps(model, sub, lora, scale, mode):
+    """Per-token log-probs of a sub-batch on the GRAD PASS's own batching (the coupling check compares them bitwise):
+    'fwd' = Model.logprobs_batched (forward-only twin of rows_grads: same _load_rows, same layer-major forward, same
+    head); 'grads' = rows_grads with a zero cotangent (r0_train's 'batched' fallback: the very function of the grad pass,
+    at the cost of a backward)."""
+    if mode == "fwd":
+        return [np.asarray(x, np.float32) for x in model.logprobs_batched(sub, lora, scale)]
+    if mode == "grads":
+        zero = lambda nll: np.zeros(nll.shape, np.float32)  # noqa: E731
+        return [np.asarray(gi["logp"], np.float32) for _, gi in model.rows_grads(sub, lora, scale, [zero] * len(sub))]
+    raise ValueError(f"coefficient pass {mode!r}")
+
+
+def ipo_step_grads(model, chunk, lora, scale, ref, rpp, tau, lam, coef="fwd", first_step=False, ref_fn=None,
+                   row_hook=None):
+    """One ipo_code step (the round-0b design (a), r0_train.ipo_step_grads, on the B20 rows_grads path):
+      1. coefficient pass over the step's rows in the grad pass's sub-batches of rpp (ipo_coef_logps): c_r = OB.code_c;
+         ref_fn(sub) (if given) first fills ref for the sub-batch's rows;
+      2. per group OB.group_terms (tau, lambda) -> dL/dc_p, dL/dc_n (the step's 1/groups is clip_and_adam's, D19);
+      3. grad pass: Model.rows_grads with OB.IPOTokenScale (cot_t = -(dL/dc_r)/|C_r| on C_r, 0 elsewhere); every row's
+         c_r recomputed from the grad pass's NLL must EQUAL the coefficient pass's bitwise, else an infrastructure stop.
+    first_step (B = 0 init): every c_r must be exactly 0.0. Grads folded in row order. Returns (acc, tokens, info)."""
+    rid = R0.row_id
+    rows = [r for g in chunk for r in g]
+    c = {}
+    for b0 in range(0, len(rows), rpp):
+        sub = rows[b0:b0 + rpp]
+        if ref_fn is not None:
+            ref_fn(sub)
+        for r, lp in zip(sub, ipo_coef_logps(model, sub, lora, scale, coef)):
+            c[rid(r)] = OB.code_c(lp, ref[rid(r)], r["code_span"])
+    if first_step:
+        bad = [(r["i"], c[rid(r)]) for r in rows if c[rid(r)] != 0.0]
+        if bad:
+            raise SystemExit(f"infra: reference provenance: c_r != 0.0 at step 1 with B = 0 for rows {bad[:8]}")
+    dldc = {}
+    info = {"loss": 0.0, "ipo": 0.0, "anchor": 0.0, "anchor_on": 0, "hs": [], "coupled": 0, "code_tokens": 0}
+    for g in chunk:
+        p, ns = g[0], g[1:]
+        gt = OB.group_terms(c[rid(p)], [c[rid(n)] for n in ns], tau=tau, lam=lam)
+        dldc[rid(p)] = gt["dL_dc_p"]
+        for n, d in zip(ns, gt["dL_dc_n"]):
+            dldc[rid(n)] = d
+        info["loss"] += gt["loss"]
+        info["ipo"] += gt["ipo"]
+        info["anchor"] += gt["anchor"]
+        info["anchor_on"] += int(gt["anchor_on"])
+        info["hs"] += gt["h"]
+    fns = [OB.IPOTokenScale(dldc[rid(r)], r["code_span"], ref[rid(r)], c[rid(r)]) for r in rows]
+    acc, toks, i = None, 0, 0
+    for b0 in range(0, len(rows), rpp):
+        sub, subf = rows[b0:b0 + rpp], fns[b0:b0 + rpp]
+        res = model.rows_grads(sub, lora, scale, subf)
+        for r, fn, (grads, ginfo) in zip(sub, subf, res):
+            if ginfo["route_flips_recompute"]:
+                raise SystemExit(f"router/replay mismatch on recompute (row {r['i']})")
+            if not fn.info.get("coupled"):
+                raise SystemExit(f"infra: coupling mismatch: row {r['i']} c_r coefficient pass "
+                                 f"{fn.info.get('c_coef')!r} != grad pass {fn.info.get('c_grad')!r}")
+            info["coupled"] += 1
+            gt_ = T.lora_to_tensors(grads)
+            if row_hook is not None:
+                row_hook(i, r, gt_, dict(ginfo, dL_dc=dldc[rid(r)], c=c[rid(r)]))
+            i += 1
+            acc = gt_ if acc is None else {k: (acc[k] + gt_[k]).astype(np.float32) for k in acc}
+            toks += len(r["input_ids"]) - r["loss_start"]
+            info["code_tokens"] += int(r["code_span"][1] - r["code_span"][0])
+    info["pairs"] = len(info["hs"])
+    info["h_mean"] = float(np.mean(info.pop("hs"))) if info["pairs"] else None
+    info["c_pos_mean"] = float(np.mean([c[rid(g[0])] for g in chunk]))
+    info["c_neg_mean"] = float(np.mean([c[rid(n)] for g in chunk for n in g[1:]]))
+    info["c"] = {r["i"]: c[rid(r)] for r in rows}
+    return acc, toks, info
+
+
+def pair_read(groups, lps, ref, roles):
+    """Same-prompt contrast read. Per row c (OB.code_c over its code span) and c_full; per prompt (group)
+    contrast = mean c of its roles[0] rows - mean c of its roles[1] rows. Reports the row means and prompt-equal means
+    of c for each role, the mean contrast with a one-sided sign-flip p over prompts (OB.sign_flip_p; H1: contrast > 0),
+    its UB90 / SE, the share of prompts with contrast > 0, and the per-prompt / per-row records."""
+    win, lose = roles
+    rows_out, per = [], []
+    for g in groups:
+        recs = []
+        for r in g:
+            k = R0.row_id(r)
+            d = np.asarray(lps[k], np.float64) - ref[k].astype(np.float64)
+            recs.append({"i": r["i"], "task": r["task"], "group": r["group"], "role": r["role"],
+                         "c": OB.code_c(lps[k], ref[k], r["code_span"]), "c_full": float(d.mean()),
+                         "code_len": int(r["code_span"][1] - r["code_span"][0]), "len": int(len(d))})
+        rows_out += recs
+        s = [x["c"] for x in recs if x["role"] == win]
+        f = [x["c"] for x in recs if x["role"] == lose]
+        if not s or not f:
+            raise ValueError(f"group {g[0]['group']}: needs >= 1 {win} and >= 1 {lose}")
+        per.append({"group": g[0]["group"], "task": g[0]["task"], "n_win": len(s), "n_lose": len(f),
+                    "c_win": float(np.mean(s)), "c_lose": float(np.mean(f)), "contrast": float(np.mean(s) - np.mean(f))})
+    con = [x["contrast"] for x in per]
+    ub, se = OB.upper_bound(con)
+    return {"roles": list(roles), "prompts": len(per),
+            "c_win_rows": float(np.mean([x["c"] for x in rows_out if x["role"] == win])),
+            "c_lose_rows": float(np.mean([x["c"] for x in rows_out if x["role"] == lose])),
+            "c_win": float(np.mean([x["c_win"] for x in per])), "c_lose": float(np.mean([x["c_lose"] for x in per])),
+            "contrast": float(np.mean(con)), "p_contrast": OB.sign_flip_p(con), "UB90": ub, "SE": se,
+            "f_plus": float(np.mean([x > 0 for x in con])), "p_win_up": OB.sign_flip_p([x["c_win"] for x in per]),
+            "per_prompt": per, "rows": rows_out}
+
+
+def train_read_ipo(tr_sub, lps, ref):
+    """ipo dose readouts on the fixed training subset: masked NLL (mean NLL over the positives' code spans; the drop
+    baseline) and the pos-vs-neg pair_read over its groups."""
+    nll = [float(-np.asarray(lps[R0.row_id(g[0])], np.float64)[g[0]["mask"]].mean()) for g in tr_sub]
+    return {"masked_nll": {"mean": float(np.mean(nll)), "rows": nll}, "pair": pair_read(tr_sub, lps, ref, ("pos", "neg"))}
 
 
 
@@ -767,6 +1018,8 @@ def compute_references(reader, lora, out, ref_dir, chip, ds, entry_sha):
     lists = {"heldout": ds.hrows, "train_subset": ds.trows}
     if getattr(ds, "rho_rows", None):
         lists["repair_ho"] = ds.rho_rows
+    if getattr(ds, "pho_rows", None):
+        lists["pair_ho"] = ds.pho_rows
     return reference_cache(reader, lists, zero_b(lora), out, ref_dir, chip, entry_sha)
 
 
@@ -775,7 +1028,14 @@ def full_read(reader, lora, scale, ds, ref, dd, step):
     lps, _ = reader(ds.hrows, lora, scale, f"heldout:{step}")
     rd = heldout_read(ds.ho, lps, ref, ds.ho_masks, dd, ds.s_ho)
     tl, _ = reader(ds.trows, lora, scale, f"train_subset:{step}")
-    if getattr(ds, "rt", False):
+    if getattr(ds, "ipo", False):  # Move B: pos-vs-neg on the train subset, solve-vs-fail on --pair-heldout
+        rd["objective"] = "ipo_code"
+        rd["train"] = train_read_ipo(ds.tr_sub, tl, ref)
+        rd["drift"] = drift_of(rd)
+        if ds.pho_rows:
+            pl, _ = reader(ds.pho_rows, lora, scale, f"pair_ho:{step}")
+            rd["pair_ho"] = pair_read(ds.pho, pl, ref, PREREG_MB["pair_heldout_roles"])
+    elif getattr(ds, "rt", False):
         rd["train"] = train_read_rt(ds.tr_sub, tl, ref)
         rd["drift"] = drift_of(rd)
         if ds.rho_rows:
@@ -795,7 +1055,12 @@ def step0_check(rd0, n_hrows):
     if bad or len(rd0["rows"]) != n_hrows:
         raise SystemExit(f"step-0 reference check: {len(bad)} of {n_hrows} held-out rows have c_r != 0 with B = 0 "
                          f"(first {bad[:5]})")
-    if "dP_full" in rd0["train"]:  # RT: no train D; the train subset and the repair held-out rows must read 0 too
+    if rd0.get("objective") == "ipo_code":  # Move B: every train-subset and pair held-out row reads c == c_full == 0
+        bad = [(x["i"], x["c"], x["c_full"]) for x in rd0["train"]["pair"]["rows"] + rd0.get("pair_ho", {}).get("rows", [])
+               if x["c"] != 0.0 or x["c_full"] != 0.0]
+        if bad:
+            raise SystemExit(f"step-0 reference check: train subset / pair held-out c != 0 with B = 0 (first {bad[:5]})")
+    elif "dP_full" in rd0["train"]:  # RT: no train D; the train subset and the repair held-out rows must read 0 too
         if rd0["train"]["dP_full"] != 0.0 or any(x["dP_full"] != 0.0 for x in rd0.get("repair_ho", {}).get("rows", [])):
             raise SystemExit("step-0 reference check: train subset / repair held-out dP != 0 with B = 0")
     elif rd0["train"]["train_D"] != 0.0 or rd0["train"]["train_D_diff"] != 0.0:
@@ -810,6 +1075,12 @@ def add_nll_drop(rd, nll0):
 
 def read_log_record(rd):
     """The one-line 'heldout_read' log summary of a read."""
+    if rd.get("objective") == "ipo_code":  # Move B
+        summ = lambda x: {k: v for k, v in x.items() if k not in ("rows", "per_prompt")}  # noqa: E731
+        return {"event": "heldout_read", "step": rd["step"], "D": rd["heldout"]["D"], "D_diff": rd["ddiff"]["D_diff"],
+                "drift": rd["drift"], "masked_nll": rd["train"]["masked_nll"]["mean"],
+                "masked_nll_drop": rd["train"].get("masked_nll_drop"), "train_pair": summ(rd["train"]["pair"]),
+                "pair_ho": summ(rd["pair_ho"]) if "pair_ho" in rd else None, **rd["style"]}
     if "drift" in rd:  # RT
         return {"event": "heldout_read", "step": rd["step"], "D": rd["heldout"]["D"], "D_diff": rd["ddiff"]["D_diff"],
                 "drift": rd["drift"], "masked_nll": rd["train"]["masked_nll"]["mean"],
@@ -862,11 +1133,20 @@ def parse_args(argv=None):
     ap.add_argument("--stream-poll-s", type=float, default=60.0, help="--stream: poll interval (seconds)")
     ap.add_argument("--offpath-reads", action="store_true",
                     help="section 13.3: no reads in the trainer; READ_REQUESTs for tools/b20_offpath_read.py")
-    ap.add_argument("--objective", choices=("sft_diff", "sft_full"), default="sft_diff",
-                    help="sft_full = repair-trajectory SFT (PREREG_RT); default = B20 exactly")
-    ap.add_argument("--variant", default=None, help="sft_full only: RT1-Q (no comp_wkv), RT1-KV (--comp-wkv) or RT1-P (q+o pilot: wq_a,wq_b,wo_b r16 a32, lr 5e-5)")
+    ap.add_argument("--objective", choices=("sft_diff", "sft_full", "ipo_code"), default="sft_diff",
+                    help="sft_full = repair-trajectory SFT (PREREG_RT); ipo_code = Move B pairwise code-span IPO "
+                         "(PREREG_MB); default = B20 exactly")
+    ap.add_argument("--variant", default=None, help="sft_full: RT1-Q (no comp_wkv), RT1-KV (--comp-wkv) or RT1-P (q+o pilot: wq_a,wq_b,wo_b r16 a32, lr 5e-5); ipo_code: MB1 (wq_a,wq_b,wo_b r16 a32, lr 5e-5 or 1e-4)")
     ap.add_argument("--repair-heldout", default=None, help="sft_full only: rt-ho.rows.jsonl (measurement-only read)")
     ap.add_argument("--repair-heldout-sha", default=None, help="sha256 of --repair-heldout (pre-registered)")
+    ap.add_argument("--pair-heldout", default=None,
+                    help="ipo_code only: measurement-only same-prompt rows (roles ho_solve / ho_fail, grouped per prompt)")
+    ap.add_argument("--pair-heldout-sha", default=None, help="sha256 of --pair-heldout (pre-registered)")
+    ap.add_argument("--ipo-tau", type=float, default=None, help="ipo_code only: must equal PREREG_MB (0.05)")
+    ap.add_argument("--ipo-anchor-lambda", type=float, default=None, help="ipo_code only: must equal PREREG_MB (1.0)")
+    ap.add_argument("--ipo-coef-pass", choices=PREREG_MB["coef_pass_choices"], default=None,
+                    help="ipo_code only: coefficient pass on the grad pass's sub-batches: fwd = Model.logprobs_batched "
+                         "(default), grads = rows_grads with a zero cotangent (same function as the grad pass, +1 backward)")
     ap.add_argument("--lora-round", choices=block.LORA_ROUNDS, default="trainer",
                     help="LoRA rounding: trainer = (base_f32 + scale z) rounded once (default); sushi = what sushi "
                          "serves, bf16(base) + bf16(scale z) (block.set_lora_round)")
@@ -881,9 +1161,54 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
+def _refuse_ipo_flags(a, what):
+    on = [k for k in IPO_ARGS if getattr(a, k, None) is not None]
+    if on:
+        raise SystemExit(f"--{', --'.join(k.replace('_', '-') for k in on)}: ipo_code only; refused for {what}")
+
+
+def check_prereg_ipo(a):
+    """Fail-closed checks of the Move B variant (PREREG_MB). Fills --ipo-tau / --ipo-anchor-lambda / --ipo-coef-pass
+    when unset and refuses any other tau / lambda; sites / rank / alpha come only from variant_lora (no flag can change
+    them; check_rank refuses an --init of another rank). The B20 / RT-only modes are refused: --comp-wkv, --trim-tail
+    (cuts at the sft mask), --stream, --offpath-reads (the off-path reader has no ipo reads), --pilot, --repair-heldout.
+    The --fast-* flags are objective-agnostic (forward/backward kernels and batching only; the coefficient pass runs on
+    the grad pass's own sub-batches, and the per-row bitwise coupling check guards them) and are accepted.
+    Steps depend on the frozen data (mb_schedule): returns (None, None, None, mode)."""
+    P = PREREG_MB
+    if a.variant not in P["variants"]:
+        raise SystemExit(f"--objective ipo_code needs --variant in {P['variants']}")
+    lrs = P["variant_lora"][a.variant]["lr_choices"]
+    if a.lr not in lrs:
+        raise SystemExit(f"--lr must be one of {lrs} for --variant {a.variant} (pre-registered)")
+    for k in ("ipo_tau", "ipo_anchor_lambda"):
+        if getattr(a, k) is None:
+            setattr(a, k, P[k])
+        if getattr(a, k) != P[k]:
+            raise SystemExit(f"--{k.replace('_', '-')} {getattr(a, k)} != pre-registered {P[k]}")
+    if a.ipo_coef_pass is None:
+        a.ipo_coef_pass = P["coef_pass_default"]
+    if a.comp_wkv:
+        raise SystemExit(f"--comp-wkv: --variant {a.variant} has no comp_wkv (pre-registered sites {P['variant_lora'][a.variant]['sites']})")
+    if a.trim_tail or a.stream or a.offpath_reads:
+        raise SystemExit("--trim-tail / --stream / --offpath-reads are B20 speedups; refused for ipo_code")
+    if a.pilot:
+        raise SystemExit("--pilot is a B20 mode; ipo_code has no pilot (use --smoke --max-steps for the gate)")
+    if a.repair_heldout or a.repair_heldout_sha:
+        raise SystemExit("--repair-heldout / --repair-heldout-sha belong to --objective sft_full")
+    if (a.max_steps is not None or a.smoke_groups is not None or a.smoke_heldout is not None) and not a.smoke:
+        raise SystemExit("--max-steps / --smoke-groups / --smoke-heldout are smoke-only flags")
+    if not a.smoke and not a.pair_heldout:
+        raise SystemExit("--pair-heldout is pre-registered for the full ipo_code run")
+    if bool(a.pair_heldout) != bool(a.pair_heldout_sha):
+        raise SystemExit("--pair-heldout and --pair-heldout-sha go together")
+    return None, None, None, ("SMOKE" if a.smoke else "FULL")
+
+
 def check_prereg_rt(a):
     """Fail-closed checks of the repair-trajectory variant; steps depend on the frozen data (rt_schedule), so this
     returns (None, None, None, mode)."""
+    _refuse_ipo_flags(a, "--objective sft_full")
     if a.variant not in PREREG_RT["variants"]:
         raise SystemExit(f"--objective sft_full needs --variant in {PREREG_RT['variants']}")
     if (a.variant == "RT1-KV") != bool(a.comp_wkv):
@@ -906,10 +1231,13 @@ def check_prereg_rt(a):
 
 def check_prereg(a):
     """Fail-closed argument checks; returns (steps_total, ckpt_steps, judged, mode)."""
+    if getattr(a, "objective", "sft_diff") == "ipo_code":
+        return check_prereg_ipo(a)
     if getattr(a, "objective", "sft_diff") == "sft_full":
         return check_prereg_rt(a)
     if getattr(a, "variant", None) or getattr(a, "repair_heldout", None):
         raise SystemExit("--variant / --repair-heldout belong to --objective sft_full")
+    _refuse_ipo_flags(a, "the B20 objective sft_diff")
     if a.lr not in PREREG["lr_choices"]:
         raise SystemExit(f"--lr must be one of {PREREG['lr_choices']} (pre-registered pilot choice)")
     if (a.max_steps is not None or a.smoke_groups is not None or a.smoke_heldout is not None) and not a.smoke:
@@ -938,9 +1266,9 @@ def build_model(pack):
 
 def lora_cfg(a=None):
     """(sites csv, rank, alpha) of the run: PREREG_RT variant_lora for an sft_full variant that has an entry (RT1-P),
-    else the B20 PREREG values (B20, RT1-Q, RT1-KV)."""
-    v = (PREREG_RT["variant_lora"].get(getattr(a, "variant", None), {})
-         if getattr(a, "objective", "sft_diff") == "sft_full" else {})
+    PREREG_MB variant_lora for an ipo_code variant (MB1), else the B20 PREREG values (B20, RT1-Q, RT1-KV)."""
+    table = {"sft_full": PREREG_RT["variant_lora"], "ipo_code": PREREG_MB["variant_lora"]}
+    v = table.get(getattr(a, "objective", "sft_diff"), {}).get(getattr(a, "variant", None), {})
     return v.get("sites", PREREG["sites"]), int(v.get("rank", PREREG["rank"])), float(v.get("alpha", PREREG["alpha"]))
 
 
@@ -990,7 +1318,10 @@ def prepare(a, dd, idx, work, train_missing_ok=False):
     truncation after it), the fixed training subset and the ctx-5 read masks. `a` needs data, data_sha, row_cap,
     heldout_data, heldout_summary, heldout_groups, s_ho, smoke, smoke_groups, smoke_heldout."""
     rt = getattr(a, "objective", "sft_diff") == "sft_full"
-    if rt:
+    ipo = getattr(a, "objective", "sft_diff") == "ipo_code"
+    if ipo:
+        groups, dsha, strata = load_ipo_groups(a.data, idx, a.row_cap)
+    elif rt:
         groups, dsha, strata = load_rt_groups(a.data, idx, a.row_cap)
     else:
         groups, dsha, strata = load_b20_groups(a.data, idx, a.row_cap, dd, missing_ok=train_missing_ok)
@@ -1024,6 +1355,21 @@ def prepare(a, dd, idx, work, train_missing_ok=False):
             raise SystemExit(f"training rows on repair held-out tasks: {rleak}")
         rho_rows = [g[0] for g in rho]
         rho_rec = {"path": a.repair_heldout, "sha256": rho_sha, "strata": rho_counts, "rows": len(rho_rows)}
+    pho, pho_rows, pho_rec = [], [], None
+    if ipo and getattr(a, "pair_heldout", None):
+        pho, pho_sha, pho_counts = load_pair_heldout(a.pair_heldout, idx, a.row_cap)
+        if pho_sha != a.pair_heldout_sha:
+            raise SystemExit(f"--pair-heldout sha {pho_sha} != pre-registered {a.pair_heldout_sha}")
+        pleak = sorted({r["task"] for g in groups for r in g} & {g[0]["task"] for g in pho})
+        if pleak:
+            raise SystemExit(f"training rows on pair held-out tasks: {pleak}")
+        pho_rows = [r for g in pho for r in g]
+        seen = {R0.row_id(r) for g in groups for r in g} | {R0.row_id(r) for g in ho for r in g}
+        dup = [r["i"] for r in pho_rows if R0.row_id(r) in seen]
+        if dup:
+            raise SystemExit(f"--pair-heldout rows {dup[:8]} duplicate training / held-out rows")
+        pho_rec = {"path": a.pair_heldout, "sha256": pho_sha, "roles": pho_counts, "prompts": len(pho),
+                   "rows": len(pho_rows)}
     s_ho = None
     if a.s_ho is not None:
         s_ho = set(json.loads(Path(a.s_ho).read_text())["S_ho"])
@@ -1040,8 +1386,8 @@ def prepare(a, dd, idx, work, train_missing_ok=False):
     return SimpleNamespace(groups=groups, perm=perm, perm_sha=perm_sha, dsha=dsha, strata=strata, ho=ho,
                            hrows=[r for g in ho for r in g], ho_rec=ho_rec, ho_sha=ho_sha, s_ho=s_ho, tr_sub=tr_sub,
                            trows=[r for g in tr_sub for r in g], ho_masks=dd.pair_masks(ho, PREREG["ctx_read"]),
-                           tr_masks=None if rt else dd.pair_masks(tr_sub, PREREG["ctx_read"]), rt=rt,
-                           rho_rows=rho_rows, rho_rec=rho_rec)
+                           tr_masks=None if (rt or ipo) else dd.pair_masks(tr_sub, PREREG["ctx_read"]), rt=rt,
+                           rho_rows=rho_rows, rho_rec=rho_rec, ipo=ipo, pho=pho, pho_rows=pho_rows, pho_rec=pho_rec)
 
 
 READ_ARGS = ("pack", "entries", "data", "data_sha", "heldout_data", "heldout_groups", "heldout_summary", "s_ho",
@@ -1141,6 +1487,13 @@ def _main(argv=None):
             steps_total, ckpt_steps, read_steps, e1 = rt_schedule(len(groups))
             e2 = steps_total
         judged = "rt_judged"
+    ipo = ds.ipo
+    if ipo:  # Move B: one epoch, judged = its end (fixed); smoke = --max-steps, read at the end only
+        if a.smoke:
+            steps_total = a.max_steps or 1
+            ckpt_steps, judged = (), steps_total
+        else:
+            steps_total, ckpt_steps, judged = mb_schedule(len(groups))
     allowed = json.loads(Path(a.train_bindings).read_text())
     waiter, stream_rec = None, None
     order_e1 = list(range(len(groups)))
@@ -1161,7 +1514,7 @@ def _main(argv=None):
                       "max_wait_h": a.stream_max_wait_h, "poll_s": a.stream_poll_s,
                       "entries_mix_at_launch": waiter.mix()}
     else:
-        trec = T.verify_training_entries(sorted({str(r["entry"]) for r in rows + hrows + ds.rho_rows}), allowed,
+        trec = T.verify_training_entries(sorted({str(r["entry"]) for r in rows + hrows + ds.rho_rows + ds.pho_rows}), allowed,
                                          boundary=model.boundary)
     lora, init_sha, init_src = draw_or_load_init(a, model, sites, out)
     _, rank_, alpha_ = lora_cfg(a)
@@ -1190,12 +1543,12 @@ def _main(argv=None):
     if not a.offpath_reads:
         if a.stream:  # the inline reads need the training subset's entries (references now, reads at every ckpt)
             waiter.ensure(trows, step=0, what="train_subset")
-        entry_sha = entry_shas(r["entry"] for r in hrows + trows + ds.rho_rows)
+        entry_sha = entry_shas(r["entry"] for r in hrows + trows + ds.rho_rows + ds.pho_rows)
         reader = Reader(dd, model, a.read_batch, log)
         ref, reused = compute_references(reader, lora, out, a.ref_dir, chip, ds, entry_sha)
     masked_per_epoch = int(sum(g[0]["mask_info"]["m_size"] for g in groups))
     meta = {"env": env, "tier": tier, "args": run_args_record(a), "prereg": {k: (list(v) if isinstance(v, tuple) else v)
-                                                                  for k, v in (PREREG_RT if rt else PREREG).items()},
+                                                                  for k, v in (PREREG_MB if ipo else PREREG_RT if rt else PREREG).items()},
             "mode": mode, "steps_total": steps_total, "ckpt_steps": list(ckpt_steps), "judged": judged,
             "data_sha256": ds.dsha, "perm_sha256": ds.perm_sha, "groups": len(groups), "rows": len(rows),
             "positives_forwarded_per_epoch": len(groups), "masked_tokens_per_epoch": masked_per_epoch,
@@ -1216,6 +1569,10 @@ def _main(argv=None):
     if rt:
         meta["rt"] = {"variant": a.variant, "rank": rank_, "alpha": alpha_, "read_steps": list(read_steps), "e1": e1, "e2": e2,
                       "drift_max": PREREG_RT["drift_max"], "repair_heldout": ds.rho_rec}
+    if ipo:
+        meta["ipo"] = {"variant": a.variant, "rank": rank_, "alpha": alpha_, "tau": a.ipo_tau,
+                       "anchor_lambda": a.ipo_anchor_lambda, "coef_pass": a.ipo_coef_pass, "epochs": 1,
+                       "judged_step": judged, "rows_forwarded_per_epoch": len(rows), "pair_heldout": ds.pho_rec}
     if fast_on:  # fast path (absent = the original run.json)
         meta["fast"] = dict(fast_on)
     if a.lora_round != "trainer":  # absent = the trainer rounding
@@ -1234,7 +1591,7 @@ def _main(argv=None):
 
     ck_state = {"init_sha256": init_sha, "arm": a.arm, "data_sha256": ds.dsha, "mode": mode}
     ck_args = _CkArgs(a)
-    if rt:
+    if rt or ipo:
         ck_state["variant"] = a.variant
     if a.lora_round != "trainer":
         ck_state["lora_round"] = a.lora_round
@@ -1261,6 +1618,19 @@ def _main(argv=None):
     if fast_on:
         rpp = apply_fast(fast_on, model)
     groups_e1 = [groups[k] for k in order_e1]
+    ref_tr, ref_tr_fill = {}, None
+    if ipo:  # training-row references: B = 0 at scale 0 on the coefficient pass's own path and sub-batch, made lazily
+        zl = zero_b(lora)  # just before a row's first step (after apply_fast), cached in <out>/ref-train
+        (out / "ref-train").mkdir(exist_ok=True)
+
+        def ref_tr_fill(sub):
+            if all(R0.row_id(r) in ref_tr for r in sub):
+                return
+            for r, lp in zip(sub, ipo_coef_logps(model, sub, zl, 0.0, a.ipo_coef_pass)):
+                k = R0.row_id(r)
+                if k not in ref_tr:
+                    ref_tr[k] = lp.astype(np.float32)
+                    np.save(out / "ref-train" / f"{k}.npy", ref_tr[k])
     for _ in range(resume_step):  # replay the data cursor exactly as the loop below advances it
         if cursor >= len(groups):
             cursor, epoch = 0, epoch + 1
@@ -1279,16 +1649,27 @@ def _main(argv=None):
         cursor += len(chunk)
         wait_s = waiter.ensure([g[0] for g in chunk], step=step + 1, what="train") if a.stream else 0.0  # positives only (F6)
         t_step = time.perf_counter()
-        step_rows = [g[0] for g in chunk]  # positives only: negatives are never forwarded
-        trim = {"tokens_untrimmed": 0, "tail_removed": 0, "ids": 0, "ids_untrimmed": 0}
-        if a.trim_tail:
-            cut = [trim_row(r) for r in step_rows]
-            step_rows = [t for t, _ in cut]
-            for _, info in cut:
-                for k in trim:
-                    trim[k] += info[k]
-        fns = [sft_diff_scale(r["mask"]) for r in step_rows]
-        acc, loss, toks, masked = step_grads(model, step_rows, fns, lora, scale, rpp)
+        if ipo:  # Move B: every row of the group is forwarded (coefficient pass + coupled grad pass)
+            step_rows = [r for g in chunk for r in g]
+            try:
+                acc, toks, ipo_info = ipo_step_grads(model, chunk, lora, scale, ref_tr, rpp, a.ipo_tau,
+                                                     a.ipo_anchor_lambda, a.ipo_coef_pass,
+                                                     first_step=(step == 0 and not a.resume), ref_fn=ref_tr_fill)
+            except SystemExit as e:
+                log({"event": "stop", "step": step, "reason": str(e)})
+                raise
+            loss, masked = ipo_info["loss"], ipo_info["code_tokens"]
+        else:
+            step_rows = [g[0] for g in chunk]  # positives only: negatives are never forwarded
+            trim = {"tokens_untrimmed": 0, "tail_removed": 0, "ids": 0, "ids_untrimmed": 0}
+            if a.trim_tail:
+                cut = [trim_row(r) for r in step_rows]
+                step_rows = [t for t, _ in cut]
+                for _, info in cut:
+                    for k in trim:
+                        trim[k] += info[k]
+            fns = [sft_diff_scale(r["mask"]) for r in step_rows]
+            acc, loss, toks, masked = step_grads(model, step_rows, fns, lora, scale, rpp)
         params = T.lora_to_tensors(lora)
         try:
             params, opt, st = T.clip_and_adam(params, acc, len(chunk), opt, lr=a.lr)
@@ -1303,6 +1684,11 @@ def _main(argv=None):
                "bytes_read": block.STATS["bytes_read"], "t_read": block.STATS["t_read"]}
         if a.trim_tail:
             rec.update(trim)
+        if ipo:
+            rec.update(term_ipo=ipo_info["ipo"] / len(chunk), term_anchor=ipo_info["anchor"] / len(chunk),
+                       h_mean=ipo_info["h_mean"], pairs=ipo_info["pairs"], c_pos_mean=ipo_info["c_pos_mean"],
+                       c_neg_mean=ipo_info["c_neg_mean"], anchor_rows_active=ipo_info["anchor_on"],
+                       coupled_rows=ipo_info["coupled"], clip_fired=bool(st["clip_scale"] < 1.0))
         if a.stream:
             rec.update(wait_s=wait_s, group_ids=[g[0]["group"] for g in chunk])
         log(rec)
