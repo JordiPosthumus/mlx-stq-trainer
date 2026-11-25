@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Score arms on the teacher-forced reasoning-read set (tools/loop_eval_build.py) from cached boundary-20 entries:
+no generation, the same frozen layer 20 + layers 21-39 chain as the trainer (exl3_mlx.loop.LoopModel; a non-loop arm
+runs it at one pass = the plain B20 chain bit for bit).
+
+Arms (repeat --arm NAME=SPEC):
+  base                    no adapter
+  adapter:<dir>           an exported adapter (ckpt/step-N or its adapter/ dir), one pass       (B20 control)
+  loop:<ckpt dir>[@T]     adapter + ckpt/step-N/loop at depth T (default: the trained passes)   (B20 + loop)
+                          @1 = the loop arm's adapter without the extra pass (ablation)
+Per item: choice -> correct (gold letter has the highest log-prob of A-D), margin; greedy -> exact (every gold token
+and the EOS is the argmax), answer_exact (the answer tokens only), nll; nll -> mean NLL. Paired comparisons of every
+arm against base and against --control: wins / losses with an exact two-sided sign test, mean NLL delta with a paired
+sign-flip p (10k permutations, seeded).
+
+  MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-eval -- python tools/loop_eval.py --pack <view> \
+      --entries <eval entries root> --items evalset/items.jsonl --out runs/loop-eval \
+      --arm base=base --arm b20=adapter:runs/b20-main/ckpt/step-000112 \
+      --arm loop=loop:runs/b20-loop/ckpt/step-000112 --arm loop_T1=loop:runs/b20-loop/ckpt/step-000112@1 \
+      --arm loop_T3=loop:runs/b20-loop/ckpt/step-000112@3 --control b20
+"""
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+
+TREE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(TREE / "src"))
+from exl3_mlx import block  # noqa: E402
+from exl3_mlx import loop as LP  # noqa: E402
+from exl3_mlx import stqtrain as T  # noqa: E402
+from exl3_mlx.hc import final_collapse  # noqa: E402
+
+LAYERS = range(21, 40)
+TARGET_SITE = {v: k for k, v in T.TARGET_OF.items()}
+
+
+# ---------------------------------------------------------------------------------------------------------------- arms
+def parse_arm(text):
+    name, _, spec = text.partition("=")
+    if not name or not spec:
+        raise SystemExit(f"--arm {text!r}: NAME=SPEC")
+    kind, _, rest = spec.partition(":")
+    if kind == "base":
+        return {"name": name, "kind": "base"}
+    if kind not in ("adapter", "loop") or not rest:
+        raise SystemExit(f"--arm {text!r}: base | adapter:<dir> | loop:<ckpt dir>[@T]")
+    path, _, depth = rest.partition("@")
+    return {"name": name, "kind": kind, "path": path, "T": int(depth) if depth else None}
+
+
+def adapter_dir(path):
+    p = Path(path)
+    return p / "adapter" if (p / "adapter" / "adapter_config.json").exists() else p
+
+
+def load_adapter(path, layers):
+    """(lora {L: {site: (a, b)}} with {} for unadapted layers, scale, config) from an exported adapter dir."""
+    d = adapter_dir(path)
+    cfg = json.loads((d / "adapter_config.json").read_text())
+    if T.file_sha256(d / "adapter.safetensors") != cfg["adapter_sha256"]:
+        raise SystemExit(f"{d}: adapter.safetensors sha256 mismatch")
+    tensors = T.load_tensors(d / "adapter.safetensors")
+    targets = cfg.get("targets", ["wq_a", "wo_b"])
+    sites = tuple(s for s in block.SITES if T.TARGET_OF[s] in targets)
+    alayers = [int(L) for L in cfg["adapter_layers"]]
+    if not set(alayers) <= set(layers):
+        raise SystemExit(f"{d}: adapter layers {alayers} outside the model's {list(layers)}")
+    lora = T.tensors_to_lora(tensors, alayers, sites)
+    if set(T.lora_to_tensors(lora)) != set(tensors):
+        raise SystemExit(f"{d}: tensors do not match layers {alayers} x sites {sites} (+ comp_wkv)")
+    for L in layers:
+        lora.setdefault(L, {})
+    return lora, float(cfg["alpha"]) / float(cfg["rank"]), cfg
+
+
+def base_lora(layers):
+    return {L: {} for L in layers}
+
+
+# ---------------------------------------------------------------------------------------------------------------- scoring
+def head_scores(model, h, pre, item, chunk=32):
+    """Per supervised position: target log-prob, argmax id; for a choice item the candidates' log-probs at the first."""
+    ids = item["input_ids"]
+    s = len(ids) - 1
+    ls = int(item["loss_start"])
+    hidden = final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])[ls - 1:s]
+    targets = np.asarray(ids[ls:], np.int64)
+    lp, am, cand = [], [], None
+    for c0 in range(0, hidden.shape[0], chunk):
+        x = hidden[c0:c0 + chunk]
+        logits = (x.astype(mx.bfloat16) @ model.head.T).astype(mx.float32)  # suffix._chunk_logits arithmetic
+        lse = mx.logsumexp(logits, axis=-1)
+        t = mx.array(targets[c0:c0 + chunk].astype(np.int32))
+        tl = mx.take_along_axis(logits, t[:, None], axis=-1)[:, 0] - lse
+        a = mx.argmax(logits, axis=-1)
+        if c0 == 0 and item["kind"] == "choice":
+            cand = np.array(logits[0, mx.array(item["candidates"])] - lse[0], np.float64)
+        mx.eval(tl, a)
+        lp.append(np.array(tl, np.float64))
+        am.append(np.array(a, np.int64))
+    lp, am = np.concatenate(lp), np.concatenate(am)
+    out = {"id": item["id"], "task": item["task"], "kind": item["kind"], "nll": float(-lp.mean()),
+           "n_tokens": int(lp.size)}
+    if item["kind"] == "choice":
+        g = int(item["gold"])
+        out.update(correct=bool(int(np.argmax(cand)) == g), pred=int(np.argmax(cand)),
+                   margin=float(cand[g] - np.max(np.delete(cand, g))), cand_logp=cand.tolist())
+    elif item["kind"] == "greedy":
+        hit = am == targets
+        na = int(item.get("answer_tokens", len(targets) - 1))
+        out.update(exact=bool(hit.all()), answer_exact=bool(hit[:na].all()), first_token_hit=bool(hit[0]))
+    return out
+
+
+def run_arm(model, arm, items, rows, batch, log):
+    if arm["kind"] == "base":
+        lora, scale = base_lora(model.layers), 0.0
+        model.passes = 1
+    else:
+        lora, scale, _ = load_adapter(arm["path"], model.layers)
+        model.passes = 1
+        if arm["kind"] == "loop":
+            spec, loop = LP.load_loop(Path(arm["path"]) / "loop", block.SITES)
+            if spec.core != model.spec.core:
+                raise SystemExit(f"arm {arm['name']}: core {spec.core} != the model's {model.spec.core}")
+            model.spec = spec
+            model.set_loop(loop)
+            model.passes = int(arm["T"] or spec.passes)
+    out, t0 = [], time.perf_counter()
+    for b0 in range(0, len(items), batch):
+        chunk_items, chunk_rows = items[b0:b0 + batch], rows[b0:b0 + batch]
+        hs, pres = model.final_states(chunk_rows, lora, scale)
+        for it, h, p in zip(chunk_items, hs, pres):
+            out.append(head_scores(model, h, p, it))
+        if (b0 // batch) % 20 == 0:
+            log({"arm": arm["name"], "done": len(out), "of": len(items), "s": round(time.perf_counter() - t0, 1)})
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------- stats
+def sign_test_p(wins, losses):
+    n = wins + losses
+    if n == 0:
+        return 1.0
+    k = min(wins, losses)
+    p = sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n
+    return min(1.0, 2 * p)
+
+
+def signflip_p(d, n_perm=10000, seed=0):
+    d = np.asarray(d, np.float64)
+    if d.size == 0 or not np.any(d):
+        return 1.0
+    obs = abs(d.mean())
+    g = np.random.default_rng(seed)
+    s = g.choice((-1.0, 1.0), size=(n_perm, d.size))
+    return float((np.abs((s * d).mean(axis=1)) >= obs - 1e-15).mean())
+
+
+def summarize(results, arms, control):
+    by = {a: {r["id"]: r for r in results[a]} for a in arms}
+    tasks = sorted({r["task"] for a in arms for r in results[a]})
+    summ = {"arms": {}, "paired": {}}
+    for a in arms:
+        s = {}
+        for t in tasks:
+            rs = [r for r in results[a] if r["task"] == t]
+            d = {"n": len(rs), "nll": float(np.mean([r["nll"] for r in rs]))}
+            if rs and rs[0]["kind"] == "choice":
+                d["acc"] = float(np.mean([r["correct"] for r in rs]))
+            if rs and rs[0]["kind"] == "greedy":
+                d["exact"] = float(np.mean([r["exact"] for r in rs]))
+                d["answer_exact"] = float(np.mean([r["answer_exact"] for r in rs]))
+            s[t] = d
+        summ["arms"][a] = s
+    refs = [x for x in ("base", control) if x in arms]
+    for ref in refs:
+        for a in arms:
+            if a == ref:
+                continue
+            key = f"{a}_vs_{ref}"
+            summ["paired"][key] = {}
+            for t in tasks:
+                ids = [i for i, r in by[ref].items() if r["task"] == t and i in by[a]]
+                rec = {"n": len(ids)}
+                kind = by[ref][ids[0]]["kind"] if ids else None
+                field = {"choice": "correct", "greedy": "exact"}.get(kind)
+                if field:
+                    w = sum(1 for i in ids if by[a][i][field] and not by[ref][i][field])
+                    l_ = sum(1 for i in ids if by[ref][i][field] and not by[a][i][field])
+                    rec.update(metric=field, wins=w, losses=l_, p_sign=sign_test_p(w, l_))
+                dn = [by[a][i]["nll"] - by[ref][i]["nll"] for i in ids]
+                rec.update(nll_delta=float(np.mean(dn)) if dn else 0.0, nll_improved=int(sum(x < 0 for x in dn)),
+                           p_nll=signflip_p(dn))
+                summ["paired"][key][t] = rec
+    return summ
+
+
+# ---------------------------------------------------------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pack", required=True)
+    ap.add_argument("--entries", required=True, help="root(s) of the eval items' boundary-20 entries")
+    ap.add_argument("--items", required=True)
+    ap.add_argument("--arm", action="append", required=True)
+    ap.add_argument("--control", default=None, help="arm name the others are also paired against (e.g. b20)")
+    ap.add_argument("--batch", type=int, default=2, help="rows per layer-major forward")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    log = lambda rec: print(json.dumps(rec), flush=True)  # noqa: E731
+    arms = [parse_arm(x) for x in a.arm]
+    names = [x["name"] for x in arms]
+    if len(set(names)) != len(names):
+        raise SystemExit("arm names must be unique")
+    items = [json.loads(line) for line in Path(a.items).read_text().splitlines() if line.strip()]
+    if a.limit:
+        items = items[:a.limit]
+    idx = T.index_entries(*[Path(r) for r in a.entries.split(",")])
+    missing = [it["id"] for it in items if T.tokens_hex(it["input_ids"][:-1]) not in idx]
+    if missing:
+        raise SystemExit(f"{len(missing)} items have no cached entry (first {missing[:5]}); run the producer first")
+    rows = [{"entry": idx[T.tokens_hex(it["input_ids"][:-1])], "input_ids": it["input_ids"],
+             "loss_start": it["loss_start"], "i": k} for k, it in enumerate(items)]
+    first_loop = next((x for x in arms if x["kind"] == "loop"), None)
+    spec = LP.load_loop(Path(first_loop["path"]) / "loop", block.SITES)[0] if first_loop else LP.LoopSpec(28, 36)
+    t0 = time.perf_counter()
+    model = LP.LoopModel(a.pack, spec, layers=LAYERS, boundary=20, frozen_spec_layers=(20,))
+    log({"event": "loaded", "s": round(time.perf_counter() - t0, 1), "items": len(items), "arms": names})
+    results = {}
+    for arm in arms:
+        f = out / f"results-{arm['name']}.jsonl"
+        if f.exists():  # resumable per arm
+            results[arm["name"]] = [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
+            if len(results[arm["name"]]) == len(items):
+                log({"arm": arm["name"], "reused": str(f)})
+                continue
+        t1 = time.perf_counter()
+        res = run_arm(model, arm, items, rows, a.batch, log)
+        f.write_text("".join(json.dumps(r) + "\n" for r in res))
+        results[arm["name"]] = res
+        log({"arm": arm["name"], "done": len(res), "s": round(time.perf_counter() - t1, 1),
+             "peak_gib": mx.get_peak_memory() / 2**30})
+    summ = summarize(results, names, a.control)
+    summ["arms_spec"] = arms
+    summ["items"] = {"path": a.items, "sha256": T.file_sha256(a.items), "n": len(items)}
+    (out / "summary.json").write_text(json.dumps(summ, indent=1) + "\n")
+    for name, s in summ["arms"].items():
+        print(name, json.dumps(s))
+    for k, s in summ["paired"].items():
+        print(k, json.dumps(s))
+
+
+if __name__ == "__main__":
+    main()

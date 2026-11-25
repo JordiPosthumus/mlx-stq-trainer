@@ -65,6 +65,7 @@ import power  # noqa: E402
 import r0_train as R0  # noqa: E402
 import r0b_objective as OB  # noqa: E402
 from exl3_mlx import block  # noqa: E402
+from exl3_mlx import loop as LP  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 from exl3_mlx.precision import require_tier_a  # noqa: E402
 
@@ -342,7 +343,10 @@ class Reader:
         for b0 in range(0, len(rows), self.batch):
             chunk = rows[b0:b0 + self.batch]
             if mode == "batched":
-                lps = self.dd.logprobs_batched(self.shim, self.model, chunk, lora, scale)
+                if isinstance(self.model, LP.LoopModel):  # ddiff_probe's own chain is not loop-aware
+                    lps = self.model.logprobs_batched(chunk, lora, scale)
+                else:
+                    lps = self.dd.logprobs_batched(self.shim, self.model, chunk, lora, scale)
                 if b0 == 0:
                     worst = 0.0
                     for r, lp in zip(chunk, lps):
@@ -534,9 +538,19 @@ def zero_b(lora):
 
 
 def compute_references(reader, lora, out, ref_dir, chip, ds, entry_sha):
-    """The scale-0 references of the held-out rows and the training subset (reference_cache over B = 0)."""
-    return reference_cache(reader, {"heldout": ds.hrows, "train_subset": ds.trows}, zero_b(lora), out, ref_dir, chip,
-                           entry_sha)
+    """The scale-0 references of the held-out rows and the training subset (reference_cache over B = 0). A looped
+    model computes them at one pass: the plain B20 chain bit for bit (tests/test_loop.py), so a B20 run's ref/ is
+    reusable and the loop arm is read against the same base."""
+    m = reader.model
+    passes = getattr(m, "passes", None)
+    if isinstance(m, LP.LoopModel):
+        m.passes = 1
+    try:
+        return reference_cache(reader, {"heldout": ds.hrows, "train_subset": ds.trows}, zero_b(lora), out, ref_dir,
+                               chip, entry_sha)
+    finally:
+        if isinstance(m, LP.LoopModel):
+            m.passes = passes
 
 
 def full_read(reader, lora, scale, ds, ref, dd, step):
@@ -616,7 +630,68 @@ def parse_args(argv=None):
     ap.add_argument("--stream-poll-s", type=float, default=60.0, help="--stream: poll interval (seconds)")
     ap.add_argument("--offpath-reads", action="store_true",
                     help="section 13.3: no reads in the trainer; READ_REQUESTs for tools/b20_offpath_read.py")
+    # B20 + loop (docs/LOOP_B20.md): the same pre-registered B20 run with a looped core span added on top
+    lg = ap.add_argument_group("loop (B20 + looped core; absent = the B20 run unchanged)")
+    lg.add_argument("--loop-core", default=None, help="inclusive core span, e.g. 28-35 (inside layers 21-39)")
+    lg.add_argument("--loop-passes", type=int, default=2, help="trained passes T over the core (>= 2)")
+    lg.add_argument("--loop-lora", choices=("tied", "separate"), default="tied",
+                    help="tied: every pass uses the layer's own LoRA (B20's parameters + the entries); separate: "
+                         "passes >= 1 get their own copy (looped-Qwen layout)")
+    lg.add_argument("--loop-entry-rank", type=int, default=64)
+    lg.add_argument("--loop-lr-mult", type=float, default=3.0,
+                    help="lr of the loop parameters = this x --lr (looped Qwen: gates 1e-4 vs LoRA 3e-5)")
+    lg.add_argument("--loop-seed", type=int, default=4242, help="the loop parameters' own PCG64 draw")
+    lg.add_argument("--loop-init", default=None, help="a loop dir (loop_config.json + loop.safetensors) to start from")
+    lg.add_argument("--loop-low-mem", action="store_true",
+                    help="recompute the FFN side in the backward (keep_ffn_side=False): ~160 MB per visit per 3k-token "
+                         "row less, slower")
     return ap.parse_args(argv)
+
+
+def loop_spec_from_args(a):
+    if not a.loop_core:
+        return None
+    try:
+        lo, hi = (int(x) for x in a.loop_core.split("-"))
+    except ValueError:
+        raise SystemExit(f"--loop-core {a.loop_core!r}: expected START-END (inclusive), e.g. 28-35")
+    lo_l, hi_l = PREREG["layers"]
+    if not lo_l <= lo <= hi <= hi_l:
+        raise SystemExit(f"--loop-core {lo}-{hi} must lie inside the trained layers {lo_l}-{hi_l}")
+    return LP.LoopSpec(lo, hi + 1, passes=a.loop_passes, lora_mode=a.loop_lora, entry_rank=a.loop_entry_rank,
+                       seed=a.loop_seed)
+
+
+def all_params(lora, loop):
+    t = T.lora_to_tensors(lora)
+    if loop is not None:
+        t.update(LP.loop_to_tensors(loop))
+    return t
+
+
+def split_params(params, model, sites):
+    lora = T.tensors_to_lora({k: v for k, v in params.items() if not LP.is_loop_key(k)}, model.layers, sites)
+    if not isinstance(model, LP.LoopModel):
+        return lora, None
+    return lora, LP.tensors_to_loop({k: v for k, v in params.items() if LP.is_loop_key(k)}, model.spec)
+
+
+def loop_init(a, model, lora, out):
+    """Fresh loop parameters (init_loop, own seed) or --loop-init, saved to <out>/loop-init (sha in run.json)."""
+    if a.loop_init:
+        spec, loop = LP.load_loop(a.loop_init, model_sites())
+        if spec != model.spec:
+            raise SystemExit(f"--loop-init {a.loop_init}: spec {spec} != {model.spec}")
+        src = {"source": "dir", "path": a.loop_init}
+    else:
+        loop = LP.init_loop(model.spec, lora, model.cfg["hidden_size"], model.cfg["hc_mult"])
+        src = {"source": "fresh", "seed": model.spec.seed, "drawn_by": "loop.init_loop"}
+    d = out / "loop-init"
+    if d.exists():  # --resume into the same out dir
+        cfg = json.loads((d / "loop_config.json").read_text())
+    else:
+        cfg = LP.save_loop(d, model.spec, loop, training={"init": True})
+    return loop, cfg["loop_sha256"], src
 
 
 def check_prereg(a):
@@ -643,8 +718,12 @@ def model_spec():
             "frozen_spec_layers": tuple(PREREG["frozen_spec_layers"])}
 
 
-def build_model(pack):
-    return T.Model(pack, **model_spec())
+def build_model(pack, spec=None, low_mem=False):
+    if spec is None:
+        return T.Model(pack, **model_spec())
+    m = LP.LoopModel(pack, spec, **model_spec())
+    m.keep_ffn_side = not low_mem
+    return m
 
 
 def model_sites():
@@ -778,6 +857,9 @@ def main(argv=None):
         raise SystemExit("--resume-validate-steps needs --resume")
     if a.resume and a.offpath_reads:
         raise SystemExit("--resume supports the inline-read run only")
+    lspec = loop_spec_from_args(a)
+    if lspec is not None and a.offpath_reads:
+        raise SystemExit("--loop-core: the off-path reader is not loop-aware (use the inline reads)")
     if a.resume and a.ref_dir is None:
         a.ref_dir = str(Path(a.resume_run) / "ref")
     out.mkdir(parents=True, exist_ok=bool(a.resume))
@@ -786,7 +868,7 @@ def main(argv=None):
     sites = model_sites()
     base_identity = json.loads(Path(a.base_identity).read_text())["base_identity"]
     t0 = time.perf_counter()
-    model = build_model(a.pack)
+    model = build_model(a.pack, lspec, a.loop_low_mem)
     roots = [Path(r) for r in a.entries.split(",")]
     idx = T.index_entries(*roots, skip_rsync_tmp=a.stream)
     work = out / "work"
@@ -818,7 +900,12 @@ def main(argv=None):
                                          boundary=model.boundary)
     lora, init_sha, init_src = draw_or_load_init(a, model, sites, out)
     scale = PREREG["alpha"] / PREREG["rank"]
-    opt = T.new_opt(T.lora_to_tensors(lora))
+    loop, loop_sha, loop_src = None, None, None
+    if lspec is not None:
+        loop, loop_sha, loop_src = loop_init(a, model, lora, out)
+        model.set_loop(loop)
+    lr_of = lambda k: a.lr * a.loop_lr_mult if LP.is_loop_key(k) else a.lr  # noqa: E731
+    opt = T.new_opt(all_params(lora, loop))
     resume_step = 0
     if a.resume:
         rdir = Path(a.resume)
@@ -831,8 +918,13 @@ def main(argv=None):
         if rst.get("init_sha256") not in (None, init_sha):
             raise SystemExit("resume: checkpoint init_sha256 differs from --init")
         lora = lora_from_file(rdir / "adapter" / "adapter.safetensors", model, sites, a.comp_wkv, label="--resume")
+        if lspec is not None:
+            rspec, loop = LP.load_loop(rdir / "loop", sites)
+            if rspec != lspec:
+                raise SystemExit(f"resume: checkpoint loop spec {rspec} != {lspec}")
+            model.set_loop(loop)
         ot = T.load_tensors(rdir / "optimizer.safetensors")
-        keys = set(T.lora_to_tensors(lora))
+        keys = set(all_params(lora, loop))
         if set(ot) != {f"m.{k}" for k in keys} | {f"v.{k}" for k in keys}:
             raise SystemExit("resume: optimizer tensors do not match the adapter")
         opt = {"t": resume_step, "m": {k: ot[f"m.{k}"] for k in keys}, "v": {k: ot[f"v.{k}"] for k in keys}}
@@ -864,6 +956,12 @@ def main(argv=None):
                       "kv_ratio": model.kv_ratio, "spec_kv_source": model.spec_kv_source},
             "ddiff_probe": {"path": str(Path(a.ddiff_probe).resolve()), "sha256": T.file_sha256(a.ddiff_probe)},
             "t_load_s": time.perf_counter() - t0}
+    if lspec is not None:
+        meta["loop"] = {"spec": lspec.to_json(), "lr_mult": a.loop_lr_mult, "low_mem": a.loop_low_mem,
+                        "init_sha256": loop_sha, "init": loop_src, "prelude": list(model.prelude),
+                        "core": list(model.core), "coda": list(model.coda),
+                        "params": int(sum(v.size for v in LP.loop_to_tensors(loop).values())),
+                        "references": "one pass (the plain B20 chain)"}
     if a.trim_tail or a.stream or a.offpath_reads:  # PLAN_B20 section 13 (absent = the section-10 run)
         meta["speedups"] = {"trim_tail": a.trim_tail, "stream": stream_rec, "offpath_reads": a.offpath_reads,
                             "train_bindings": allowed}
@@ -877,6 +975,8 @@ def main(argv=None):
          "perm_sha256": ds.perm_sha, "init_sha256": init_sha, "ref_reused": reused, "masked_tokens_per_epoch": masked_per_epoch})
 
     ck_state = {"init_sha256": init_sha, "arm": a.arm, "data_sha256": ds.dsha, "mode": mode}
+    if lspec is not None:
+        ck_state["loop"] = {"spec": lspec.to_json(), "init_sha256": loop_sha}
     if a.offpath_reads:  # the reader runs the step-0 read and its exact-zero check on the exported init
         d0 = R0.save_ckpt(out, 0, lora, opt, dict(step=0, epoch=0, **ck_state, init_export=True), _Args(), base_identity)
         write_read_request(d0, 0, a, out, ds, init_sha, allowed, chip)
@@ -927,24 +1027,36 @@ def main(argv=None):
                 if info["route_flips_recompute"]:
                     raise SystemExit(f"router/replay mismatch on recompute (row {r['i']})")
                 gt = T.lora_to_tensors(grads)
+                if loop is not None:
+                    gt.update(info["loop_grads"])
                 acc = gt if acc is None else {k: (acc[k] + gt[k]).astype(np.float32) for k in acc}
                 lp = np.asarray(info["logp"], np.float64)
                 w = fn(None).astype(np.float64)
                 loss += float(-(lp * w).sum())
                 toks += len(lp)
                 masked += int(r["mask"].sum())
-        params = T.lora_to_tensors(lora)
+        params = all_params(lora, loop)
         try:
-            params, opt, st = T.clip_and_adam(params, acc, len(chunk), opt, lr=a.lr)
+            if loop is None:  # the B20 step, unchanged
+                params, opt, st = T.clip_and_adam(params, acc, len(chunk), opt, lr=a.lr)
+            else:
+                params, opt, st = LP.clip_and_adam_groups(params, acc, len(chunk), opt, lr_of=lr_of,
+                                                          group_of=LP.is_loop_key)  # LoRA clipped as in B20
         except FloatingPointError as e:
             log({"event": "stop", "step": step, "reason": f"divergence: {e}"})
             raise SystemExit(f"divergence at step {step + 1}: {e}")
-        lora = T.tensors_to_lora(params, model.layers, sites)
+        lora, loop = split_params(params, model, sites)
+        if loop is not None:
+            model.set_loop(loop)
         step += 1
         rec = {"event": "step", "step": step, "epoch": epoch, "loss": loss / len(chunk), "grad_norm": st["grad_norm"],
                "clip_scale": st["clip_scale"], "tokens": toks, "masked_tokens": masked, "rows": len(step_rows),
                "groups": len(chunk), "t_step_s": time.perf_counter() - t_step, "peak_gb": mx.get_peak_memory() / 1e9,
                "bytes_read": block.STATS["bytes_read"], "t_read": block.STATS["t_read"]}
+        if loop is not None:
+            rec.update(grad_norm_lora=st["grad_norm_lora"], grad_norm_loop=st["grad_norm_loop"],
+                       clip_scale_loop=st["clip_scale_loop"],
+                       loop_entry=LP.entry_stats(loop))
         if a.trim_tail:
             rec.update(trim)
         if a.stream:
@@ -958,10 +1070,14 @@ def main(argv=None):
         pwr = None if a.no_power_check else power.midrun()
         if pwr:
             d = R0.save_ckpt(out, step, lora, opt, {"step": step, "power_stop": pwr}, _Args(), base_identity)
+            if loop is not None:
+                LP.save_loop(d / "loop", lspec, loop, training={"step": step, "run": str(out)})
             log({"event": "power_stop", "step": step, "reason": pwr, "ckpt": str(d)})
             raise SystemExit(f"power stop: {pwr}")
         if step in ckpt_steps or step == steps_total:
             d = R0.save_ckpt(out, step, lora, opt, dict(step=step, epoch=epoch, **ck_state), _Args(), base_identity)
+            if loop is not None:
+                LP.save_loop(d / "loop", lspec, loop, training={"step": step, "run": str(out)})
             if a.offpath_reads:
                 write_read_request(d, step, a, out, ds, init_sha, allowed, chip)
                 log({"event": "read_request", "step": step, "ckpt": str(d)})

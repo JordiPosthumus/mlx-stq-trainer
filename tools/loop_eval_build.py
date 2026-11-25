@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Build the teacher-forced reasoning-read set for B20 + loop (docs/LOOP_B20.md section 5): thinking-OFF chat rows
+whose boundary-20 entries the existing producer chain caches (rows.npz -> sidecars -> cpu_spec_produce_swap.py), then
+tools/loop_eval.py scores every arm on them without generating.
+
+Item kinds (all in DeepSeek-V4.1 chat mode, the release encoding sushi pins in src/fixtures/dsv41_chat_template.jinja:
+  <bos><|User|>{prompt}<|Assistant|></think>{answer}<eos>):
+  choice  MMLU-style: the answer letter's log-prob against A/B/C/D at the first assistant position (one token each).
+  greedy  GSM8K direct answer: prompt + gold number + EOS; 'exact' = every gold token (and the EOS) is the argmax given
+          the gold prefix, i.e. greedy decoding emits exactly the gold answer and stops (a conservative stand-in for
+          greedy exact match: another tokenization of the same string is counted wrong).
+  nll     held-out responses (jsonl {"prompt", "response"}): mean per-token NLL of the response.
+
+  python tools/loop_eval_build.py --tokenizer <pack dir or tokenizer.json> --mmlu mmlu_redux.parquet \
+      --gsm8k gsm8k_test.parquet [--nll traces.jsonl] --n-mmlu 300 --n-gsm8k 300 --out evalset/
+Outputs: items.jsonl (one item per line), rows.npz (row_<key> = int64 input_ids[:-1], the producer's input),
+keys.txt, manifest.json (counts, sha256 of items/rows/tokenizer, prompts).
+"""
+import argparse
+import hashlib
+import json
+import random
+import re
+from pathlib import Path
+
+import numpy as np
+
+BOS, USER, ASSISTANT, THINK_END, EOS = "<｜begin▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "</think>", \
+    "<｜end▁of▁sentence｜>"
+LETTERS = "ABCD"
+MMLU_PROMPT = "{question}\n\n{options}\n\nAnswer with only the letter (A, B, C or D) of the correct option."
+GSM8K_PROMPT = "{question}\n\nRespond with only the final numeric answer, with no words or working."
+
+
+def sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def load_table(path):
+    p = Path(path)
+    if p.suffix == ".parquet":
+        import pyarrow.parquet as pq
+        return pq.read_table(p).to_pylist()
+    return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
+
+
+class Enc:
+    def __init__(self, path):
+        from tokenizers import Tokenizer
+        p = Path(path)
+        self.path = p / "tokenizer.json" if p.is_dir() else p
+        self.tok = Tokenizer.from_file(str(self.path))
+        self.eos = self.single(EOS)
+        self.think_end = self.single(THINK_END)
+
+    def ids(self, text):
+        return self.tok.encode(text, add_special_tokens=False).ids
+
+    def single(self, text):
+        ids = self.ids(text)
+        if len(ids) != 1:
+            raise SystemExit(f"{text!r} is not one token: {ids}")
+        return ids[0]
+
+    def prompt(self, content):
+        """Chat-mode prompt through the opened assistant turn (the answer follows </think>)."""
+        ids = self.ids(BOS + USER + content + ASSISTANT + THINK_END)
+        if ids[-1] != self.think_end:
+            raise SystemExit("chat prompt does not end in </think>")
+        return ids
+
+
+def mmlu_items(rows, enc, n, rng, ok_only):
+    cands = [enc.single(c) for c in LETTERS]
+    pool = []
+    for r in rows:
+        if ok_only and r.get("error_type", "ok") != "ok":
+            continue
+        ch = list(r["choices"])
+        ans = r["answer"]
+        gold = LETTERS.index(ans) if isinstance(ans, str) else int(ans)
+        if len(ch) != 4 or not 0 <= gold < 4:
+            continue
+        opts = "\n".join(f"{LETTERS[i]}. {c}" for i, c in enumerate(ch))
+        p = enc.prompt(MMLU_PROMPT.format(question=str(r["question"]).strip(), options=opts))
+        pool.append({"kind": "choice", "task": "mmlu", "subject": r.get("subject"), "input_ids": p + [cands[gold]],
+                     "loss_start": len(p), "candidates": cands, "gold": gold})
+    rng.shuffle(pool)
+    return pool[:n]
+
+
+def gsm8k_answer(text):
+    m = re.search(r"####\s*([-+]?[\d,]*\.?\d+)", str(text))
+    return None if m is None else m.group(1).replace(",", "")
+
+
+def gsm8k_items(rows, enc, n, rng):
+    pool = []
+    for r in rows:
+        gold = gsm8k_answer(r["answer"])
+        if gold is None:
+            continue
+        p = enc.prompt(GSM8K_PROMPT.format(question=str(r["question"]).strip()))
+        a = enc.ids(gold)
+        pool.append({"kind": "greedy", "task": "gsm8k_direct", "gold_text": gold, "input_ids": p + a + [enc.eos],
+                     "loss_start": len(p), "answer_tokens": len(a)})
+    rng.shuffle(pool)
+    return pool[:n]
+
+
+def nll_items(rows, enc, n, rng):
+    pool = []
+    for r in rows:
+        p = enc.prompt(str(r["prompt"]))
+        a = enc.ids(str(r["response"]))
+        if not a:
+            continue
+        pool.append({"kind": "nll", "task": r.get("task", "nll"), "input_ids": p + a + [enc.eos], "loss_start": len(p)})
+    rng.shuffle(pool)
+    return pool[:n]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tokenizer", required=True, help="pack dir (tokenizer.json) or the file")
+    ap.add_argument("--mmlu", default=None, help="parquet/jsonl: question, choices[4], answer (index or letter)")
+    ap.add_argument("--mmlu-ok-only", action="store_true", help="MMLU-redux: keep error_type == 'ok' rows only")
+    ap.add_argument("--gsm8k", default=None, help="parquet/jsonl: question, answer ('... #### N')")
+    ap.add_argument("--nll", default=None, help="jsonl: prompt, response[, task]")
+    ap.add_argument("--n-mmlu", type=int, default=300)
+    ap.add_argument("--n-gsm8k", type=int, default=300)
+    ap.add_argument("--n-nll", type=int, default=100)
+    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--seed", type=int, default=20261125)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    enc = Enc(a.tokenizer)
+    items = []
+    if a.mmlu:
+        items += mmlu_items(load_table(a.mmlu), enc, a.n_mmlu, random.Random(a.seed), a.mmlu_ok_only)
+    if a.gsm8k:
+        items += gsm8k_items(load_table(a.gsm8k), enc, a.n_gsm8k, random.Random(a.seed + 1))
+    if a.nll:
+        items += nll_items(load_table(a.nll), enc, a.n_nll, random.Random(a.seed + 2))
+    items = [it for it in items if len(it["input_ids"]) - 1 <= a.max_tokens]
+    if not items:
+        raise SystemExit("no items (give --mmlu / --gsm8k / --nll)")
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=False)
+    seen, rows = {}, {}
+    for i, it in enumerate(items):
+        it["id"] = f"ev{i:05d}"
+        prefix = np.asarray(it["input_ids"][:-1], dtype=np.int64)
+        hx = prefix.astype("<i8").tobytes().hex()
+        if hx in seen:  # two items with one prefix share an entry (the producer refuses duplicate keys)
+            it["key"] = seen[hx]
+            continue
+        seen[hx] = it["key"] = it["id"]
+        rows[f"row_{it['id']}"] = prefix
+    with (out / "items.jsonl").open("w") as f:
+        for it in items:
+            f.write(json.dumps(it) + "\n")
+    np.savez(out / "rows.npz", **rows)
+    (out / "keys.txt").write_text("\n".join(k[4:] for k in rows) + "\n")
+    lens = [len(it["input_ids"]) - 1 for it in items]
+    man = {"items": len(items), "entries": len(rows), "by_task": {}, "tokens": {"median": int(np.median(lens)),
+                                                                                "max": int(max(lens)),
+                                                                                "total": int(sum(lens))},
+           "items_sha256": sha256_file(out / "items.jsonl"), "rows_sha256": sha256_file(out / "rows.npz"),
+           "tokenizer_sha256": sha256_file(enc.path), "seed": a.seed, "mode": "chat (thinking off)",
+           "prompts": {"mmlu": MMLU_PROMPT, "gsm8k_direct": GSM8K_PROMPT},
+           "sources": {k: (None if v is None else {"path": v, "sha256": sha256_file(v)})
+                       for k, v in (("mmlu", a.mmlu), ("gsm8k", a.gsm8k), ("nll", a.nll))}}
+    for it in items:
+        man["by_task"][it["task"]] = man["by_task"].get(it["task"], 0) + 1
+    (out / "manifest.json").write_text(json.dumps(man, indent=1) + "\n")
+    print(json.dumps({k: man[k] for k in ("items", "entries", "by_task", "tokens")}))
+
+
+if __name__ == "__main__":
+    main()
