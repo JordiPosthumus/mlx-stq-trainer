@@ -22,7 +22,8 @@ def test_think_prefix_items():
     assert [it["src_id"] for it in items] == ["a"]  # the short trace cannot be cut mid-reasoning
     it = items[0]
     text = enc.tok.decode(it["input_ids"], skip_special_tokens=False)
-    assert "Reasoning Effort: 100" in text and text.rstrip().endswith("invariant") or "step" in text[-40:]
+    assert "Reasoning Effort: 100" in text
+    assert it["input_ids"][-20:] == enc.ids(long_r)[:512][-20:]  # the prefix ends exactly at the cut
     assert "</think>" not in text and it["stop_id"] == enc.think_end and it["kind"] == "stop"
     p_len = len(it["input_ids"]) - 512
     assert it["loss_start"] == p_len + 64 and it["full_reasoning_tokens"] > 512 + 1024
