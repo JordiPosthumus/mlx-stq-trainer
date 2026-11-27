@@ -68,6 +68,9 @@ def parse_args(argv=None):
     ap.add_argument("--low-mem", action="store_true", help="keep_ffn_side=False (recompute the FFN side)")
     ap.add_argument("--mlx-cache-limit-gb", type=float, default=8)
     ap.add_argument("--no-power-check", action="store_true")
+    ap.add_argument("--allow-undecontaminated", action="store_true",
+                    help="train on rows files without a passing tools/loop_decontam.py receipt (recorded in run.json; "
+                         "never for runs whose benchmark scores are reported)")
     return ap.parse_args(argv)
 
 
@@ -110,6 +113,11 @@ def main(argv=None):
     spec = LP.LoopSpec(lo, hi + 1, passes=a.max_train_passes, lora_mode="stem", entry_rank=a.entry_rank,
                        seed=a.seed + 4242, lora_rank=a.lora_rank)
     t0 = time.perf_counter()
+    import loop_decontam
+    unclean = [why for why in (loop_decontam.check_receipt(p) for p in a.rows) if why]
+    if unclean and not a.allow_undecontaminated:
+        raise SystemExit("refusing to train on rows without a passing decontamination receipt (the benchmarks are "
+                         "how this run is evaluated):\n  " + "\n  ".join(unclean))
     idx = T.index_entries(*[Path(r) for r in a.entries.split(",")])
     rows, missing = load_rows(a.rows, idx)
     if missing:
@@ -131,7 +139,8 @@ def main(argv=None):
              "note": "step lines after this marker supersede earlier lines with the same step"})
     meta = {"args": vars(a), "spec": spec.to_json(), "cfg": S.asdict(cfg), "rows": {"sup": len(sup), "ret": len(ret),
             "val": len(val), "think": sum(r.get("mode") == "think" for r in sup)},
-            "rows_sha256": [T.file_sha256(p) for p in a.rows], "prelude": list(model.prelude),
+            "rows_sha256": [T.file_sha256(p) for p in a.rows], "decontam_unclean": unclean,
+            "prelude": list(model.prelude),
             "core": list(model.core), "coda": list(model.coda),
             "trainable": int(sum(v.size for v in LP.loop_to_tensors(model.loop).values())),
             "t_load_s": time.perf_counter() - t0}
