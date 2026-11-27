@@ -73,6 +73,7 @@ SUPERVISED = frozenset(("asst_reasoning", "asst_stop", "asst_content", "asst_too
 GROUPS = {"reasoning": ("asst_reasoning", "asst_stop"), "toolcall": ("asst_toolcall",), "content": ("asst_content",),
           "all": tuple(sorted(SUPERVISED))}
 ROLES = ("system", "user", "assistant", "tool")
+CANONICAL_ROLE = {"developer": "system", "function": "tool"}  # chat.zig canonicalRole
 ENTRY_BYTES_PER_TOKEN = 40960
 
 
@@ -113,6 +114,8 @@ def normalize_messages(messages):
         raise Reject("no_messages")
     out = []
     for i, m in enumerate(messages):
+        if isinstance(m, dict) and m.get("role") in CANONICAL_ROLE:
+            m = dict(m, role=CANONICAL_ROLE[m["role"]])
         if not isinstance(m, dict) or m.get("role") not in ROLES:
             raise Reject("bad_role", f"message {i}: {m.get('role') if isinstance(m, dict) else type(m).__name__}")
         content = m.get("content")
@@ -189,6 +192,16 @@ def thinking_of(msgs, effort=None):
     return effort is not None or any(m["role"] == "assistant" and m["reasoning"] for m in msgs)
 
 
+def _utf8(s):
+    """Text as sushi's engine reads it: valid UTF-8, each lone surrogate (e.g. a terminal byte a producer decoded with
+    surrogateescape) U+FFFD, as chat.zig utf8Text mends an ill-formed sequence."""
+    try:
+        s.encode("utf-8")
+        return s
+    except UnicodeEncodeError:
+        return s.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
 def _tool_json(t):
     return json.dumps(t["function"] if isinstance(t, dict) and "function" in t else t, ensure_ascii=False)
 
@@ -202,7 +215,7 @@ def render_pieces(msgs, tools=None, *, thinking, effort=None, add_generation_pro
 
     def add(text, origin, label, turn=-1):
         if text:
-            P.append(Piece(text, origin, label, turn))
+            P.append(Piece(_utf8(text), origin, label, turn))
 
     last_user = -1
     for i, m in enumerate(msgs):

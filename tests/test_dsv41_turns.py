@@ -340,7 +340,7 @@ def test_single_turn_api_unchanged_and_equal_to_the_conversation_path(tenc):
 
 def test_rejects():
     with pytest.raises(DT.Reject, match="bad_role"):
-        DT.normalize_messages([{"role": "developer", "content": "x"}])
+        DT.normalize_messages([{"role": "critic", "content": "x"}])
     with pytest.raises(DT.Reject, match="assistant_without_opener"):
         DT.render_text([{"role": "system", "content": "s"}, {"role": "assistant", "content": "a"}], None,
                        thinking=False)
@@ -356,6 +356,21 @@ def test_rejects():
         DT.budget_of(101)
     assert DT.parse_arguments("{\"a\": 1, \"a\": 2}") == ({"a": 2}, True)  # json.loads: the last value wins
     assert DT.parse_arguments("\"{\\\"a\\\": 1}\"") == ({}, False)  # double-encoded: sushi reads {}
+
+
+@need_tok
+def test_lone_surrogates_become_replacement_characters(tenc):
+    """Terminal output a producer decoded with surrogateescape: sushi mends it to U+FFFD; the row must not crash."""
+    msgs = [{"role": "user", "content": "run it"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"cat b\"}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "bytes: \udcff\udcfe ok \U0001F389"},
+            {"role": "developer", "content": "late note"}, {"role": "user", "content": "again"},
+            {"role": "assistant", "content": "done"}]
+    t = DT.render_text(msgs, TOOLS, thinking=False)
+    assert "bytes: \ufffd\ufffd ok \U0001F389" in t and "<｜System｜>late note" in t
+    row = DT.conversation_row(tenc, msgs, TOOLS)
+    assert tenc.tok.decode(row["input_ids"], skip_special_tokens=False) == t
 
 
 def test_runs_round_trip():
