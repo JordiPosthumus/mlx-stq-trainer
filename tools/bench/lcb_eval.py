@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""LiveCodeBench v6 against a local sushi (OpenAI chat API): generation pass@1, comparable with the looped-Qwen runs.
+
+The prompt, code extraction, test decoding and grading are the looped-Qwen grader's
+(~/experiments/loopedqwen/scripts/eval_public_coding.py: build_lcb_prompt, extract_code, decode_lcb_tests,
+grade_livecodebench), copied unchanged except that every candidate program runs under macOS sandbox-exec (no network,
+writes only to the temp dir) — the code under test is model output.
+
+DeepSeek settings (docs/LOOP_SFT_PILOT_2026-11-27.md): reasoning_effort high, max_tokens 32768, temperature 1.0,
+top_p 1.0, a fixed seed, ONE request at a time (sushi gains nothing from concurrency). Cap hits (finish_reason "length")
+are recorded per arm. Resumable: problems already in results.jsonl are skipped.
+
+  python tools/bench/lcb_eval.py --server http://127.0.0.1:11434 --problems test6.jsonl --ids lcb60.txt \
+      --arm base --out runs/bench/lcb60-base
+  python tools/bench/lcb_eval.py --select 60 --problems test6.jsonl --select-out lcb60.txt   # the fixed subset
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import pickle
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import zlib
+from collections import defaultdict
+from pathlib import Path
+from typing import Optional
+
+CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL)
+LCB_IMPORTS = (
+    "from typing import *\n"
+    "import math, sys, os, re, json, bisect, heapq, collections, itertools, functools\n"
+    "from collections import defaultdict, deque, Counter, OrderedDict\n"
+    "from functools import lru_cache, cache, cmp_to_key\n"
+    "from itertools import accumulate, combinations, permutations, product, groupby\n"
+    "sys.setrecursionlimit(200000)\n"
+)
+SANDBOX = ("(version 1)(allow default)(deny network*)(deny file-write*)"
+           "(allow file-write* (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (literal \"/dev/null\"))")
+
+
+def _run(argv, **kw):
+    if sys.platform == "darwin":
+        argv = ["/usr/bin/sandbox-exec", "-p", SANDBOX, *argv]
+    return subprocess.run(argv, **kw)
+
+
+# ---- looped-Qwen grader (unchanged logic) --------------------------------------------------------------------------
+def extract_code(text: str, thinking: bool) -> Optional[str]:
+    if "</think>" in text:
+        _, _, body = text.rpartition("</think>")
+    elif thinking or "<think>" in text:
+        return None
+    else:
+        body = text
+    blocks = CODE_BLOCK_RE.findall(body)
+    if blocks:
+        return blocks[-1].strip()
+    stripped = body.strip()
+    return stripped if ("def " in stripped or "class Solution" in stripped or "import " in stripped
+                        or "input(" in stripped) else None
+
+
+def decode_lcb_tests(item: dict) -> list[dict]:
+    tests = list(json.loads(item["public_test_cases"]))
+    priv_raw = item["private_test_cases"]
+    try:
+        priv = json.loads(priv_raw)
+    except Exception:
+        priv = json.loads(pickle.loads(zlib.decompress(base64.b64decode(priv_raw.encode("utf-8")))))
+    tests.extend(priv)
+    return tests
+
+
+def _norm_stdout(s: str) -> list[str]:
+    return [line.strip() for line in s.strip().splitlines() if line.strip()]
+
+
+def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0) -> bool:
+    if not code:
+        return False
+    tests = decode_lcb_tests(item)
+    if not tests:
+        return False
+    if tests[0].get("testtype", "stdin") == "functional":
+        meta = json.loads(item["metadata"]) if isinstance(item["metadata"], str) else (item["metadata"] or {})
+        fn_name = meta.get("func_name")
+        if not fn_name:
+            return False
+        runner = (LCB_IMPORTS + code + "\n\n" + "import json as _json, sys as _sys\n"
+                  + "_cases = _json.loads(_sys.stdin.read())\n"
+                  + "_sol = Solution() if 'Solution' in globals() else None\n"
+                  + f"_fn = getattr(_sol, {fn_name!r}, globals().get({fn_name!r}))\n"
+                  + "assert _fn is not None\n" + "for _tc in _cases:\n"
+                  + "    _args = [_json.loads(_l) for _l in _tc['input'].splitlines() if _l.strip()]\n"
+                  + "    _exp = _json.loads(_tc['output'])\n" + "    _got = _fn(*_args)\n"
+                  + "    if isinstance(_got, tuple): _got = list(_got)\n"
+                  + "    assert _got == _exp, f'{_got!r} != {_exp!r}'\n")
+        try:
+            proc = _run([sys.executable, "-c", runner], input=json.dumps(tests), capture_output=True, text=True,
+                        timeout=timeout_s)
+            return proc.returncode == 0
+        except Exception:
+            return False
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+        tf.write(LCB_IMPORTS + code + "\n")
+        script_path = tf.name
+    try:
+        per_case_to = min(3.0, timeout_s)
+        deadline = time.perf_counter() + timeout_s
+        for tc in tests:
+            rem = deadline - time.perf_counter()
+            if rem <= 0.1:
+                return False
+            proc = _run([sys.executable, script_path], input=tc["input"], capture_output=True, text=True,
+                        timeout=min(per_case_to, rem))
+            if proc.returncode != 0 or _norm_stdout(proc.stdout) != _norm_stdout(tc["output"]):
+                return False
+        return True
+    except Exception:
+        return False
+    finally:
+        Path(script_path).unlink(missing_ok=True)
+
+
+def build_lcb_prompt(item: dict) -> str:
+    starter = (item.get("starter_code") or "").strip()
+    if starter:
+        return ("Solve the following programming problem in Python 3. "
+                "Implement the required method inside `class Solution` and return only a single ```python code block.\n\n"
+                f"### Problem\n{item['question_content']}\n\n" f"### Starter Code\n```python\n{starter}\n```")
+    return ("Solve the following competitive programming problem in Python 3, reading from standard input "
+            "and writing to standard output. Return only a single ```python code block.\n\n"
+            f"### Problem\n{item['question_content']}")
+
+
+# ---- subset, client, driver -------------------------------------------------------------------------------------------
+def select_subset(items, n, seed, difficulties=("medium", "hard")):
+    """n problems stratified by platform x difficulty (proportional, largest remainder), seeded; never by outcome."""
+    pool = [it for it in items if it["difficulty"] in difficulties]
+    strata = defaultdict(list)
+    for it in sorted(pool, key=lambda x: x["question_id"]):
+        strata[(it["platform"], it["difficulty"])].append(it)
+    quota = {k: n * len(v) / len(pool) for k, v in strata.items()}
+    take = {k: int(q) for k, q in quota.items()}
+    for k in sorted(quota, key=lambda k: quota[k] - take[k], reverse=True)[:n - sum(take.values())]:
+        take[k] += 1
+    rng = random.Random(seed)
+    out = []
+    for k in sorted(strata):
+        out += rng.sample(strata[k], take[k])
+    return sorted(it["question_id"] for it in out)
+
+
+def chat(server, model, prompt, a):
+    payload = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": a.max_tokens,
+               "temperature": a.temperature, "top_p": a.top_p, "seed": a.seed, "stream": False}
+    if a.effort:
+        payload["reasoning_effort"] = a.effort
+    req = urllib.request.Request(server.rstrip("/") + "/v1/chat/completions", data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=a.request_timeout) as r:
+        return json.loads(r.read())
+
+
+def model_id(server):
+    with urllib.request.urlopen(server.rstrip("/") + "/v1/models", timeout=30) as r:
+        data = json.loads(r.read())["data"]
+    return data[0]["id"]
+
+
+def summarize(results):
+    s = {"n": len(results), "pass": sum(r["passed"] for r in results), "cap_hits": sum(r["cap_hit"] for r in results),
+         "mean_completion_tokens": (sum(r["completion_tokens"] or 0 for r in results) / max(1, len(results))),
+         "wall_h": sum(r["wall_s"] for r in results) / 3600, "by": {}}
+    s["pass_at_1"] = s["pass"] / max(1, s["n"])
+    for key in ("difficulty", "platform"):
+        g = defaultdict(list)
+        for r in results:
+            g[r[key]].append(r["passed"])
+        s["by"][key] = {k: {"n": len(v), "pass_at_1": sum(v) / len(v)} for k, v in sorted(g.items())}
+    return s
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--problems", required=True, help="LiveCodeBench jsonl (e.g. loopedqwen data/public_benchmarks/test6.jsonl)")
+    ap.add_argument("--select", type=int, default=0, help="write a stratified subset of this size and exit")
+    ap.add_argument("--select-out", default=None)
+    ap.add_argument("--select-seed", type=int, default=20261127)
+    ap.add_argument("--ids", default=None, help="file of question_ids to run (default: all)")
+    ap.add_argument("--server", default="http://127.0.0.1:11434")
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--arm", required=False, default="arm", help="label stored with every result (base, ctl, loop_T2, ...)")
+    ap.add_argument("--effort", default="high")
+    ap.add_argument("--max-tokens", type=int, default=32768)
+    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--top-p", type=float, default=1.0)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--request-timeout", type=float, default=7200)
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args(argv)
+    items = [json.loads(x) for x in Path(a.problems).read_text().splitlines() if x.strip()]
+    if a.select:
+        ids = select_subset(items, a.select, a.select_seed)
+        Path(a.select_out).write_text("".join(i + "\n" for i in ids))
+        print(f"{len(ids)} ids -> {a.select_out}")
+        return
+    if a.ids:
+        want = set(Path(a.ids).read_text().split())
+        items = [it for it in items if it["question_id"] in want]
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    res_f = out / "results.jsonl"
+    done = {json.loads(x)["question_id"] for x in res_f.read_text().splitlines()} if res_f.exists() else set()
+    pending = [it for it in items if it["question_id"] not in done]
+    if pending:
+        model = a.model or model_id(a.server)
+        (out / f"config.{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(
+            json.dumps({**vars(a), "model": model, "n_items": len(items), "n_pending": len(pending)}, indent=1) + "\n")
+    for k, it in enumerate(items):
+        if it["question_id"] in done:
+            continue
+        t0 = time.perf_counter()
+        try:
+            resp = chat(a.server, model, build_lcb_prompt(it), a)
+            err = None
+        except Exception as e:  # noqa: BLE001 - recorded, counted as a failure, run continues
+            resp, err = None, repr(e)
+        wall = time.perf_counter() - t0
+        choice = (resp or {}).get("choices", [{}])[0]
+        msg = choice.get("message") or {}
+        content = msg.get("content") or ""
+        code = extract_code(content, thinking=False)
+        passed = grade_livecodebench(it, code)
+        usage = (resp or {}).get("usage") or {}
+        rec = {"question_id": it["question_id"], "arm": a.arm, "difficulty": it["difficulty"],
+               "platform": it["platform"], "passed": bool(passed), "cap_hit": choice.get("finish_reason") == "length",
+               "finish_reason": choice.get("finish_reason"), "completion_tokens": usage.get("completion_tokens"),
+               "wall_s": round(wall, 1), "error": err, "content": content,
+               "reasoning_chars": len(msg.get("reasoning_content") or "")}
+        with res_f.open("a") as f:
+            f.write(json.dumps(rec) + "\n")
+        print(json.dumps({k2: rec[k2] for k2 in ("question_id", "passed", "cap_hit", "completion_tokens", "wall_s")}),
+              f"[{k + 1}/{len(items)}]", flush=True)
+    results = [json.loads(x) for x in res_f.read_text().splitlines()]
+    (out / "summary.json").write_text(json.dumps(summarize(results), indent=1) + "\n")
+    print(json.dumps(summarize(results)))
+
+
+if __name__ == "__main__":
+    main()
