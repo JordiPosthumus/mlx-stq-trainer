@@ -124,6 +124,27 @@ def nll_items(rows, enc, n, rng):
     return pool[:n]
 
 
+def think_prefix_items(rows, enc, n, rng, prefix_tokens, skip):
+    """E3 'stop' items: a thinking-mode prompt (effort max: the source reasoning is long) + the first prefix_tokens of a
+    held-out reasoning trace that keeps going well past the cut. Scored from prompt + skip on: log P(</think>) at every
+    position (the model should not want to stop there; a loop arm that raises it is learning to stop early) and the
+    reasoning NLL."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+    from exl3_mlx.dsv41_chat import EFFORT, prompt_text
+    pool = []
+    for r in rows:
+        r_ids = enc.ids(str(r["reasoning"]))
+        if len(r_ids) < prefix_tokens + 1024:  # the trace must continue well beyond the cut
+            continue
+        p = enc.ids(prompt_text(str(r["prompt"]), thinking=True, effort=EFFORT["max"]))
+        pool.append({"kind": "stop", "task": r.get("task", "think_stop"), "input_ids": p + r_ids[:prefix_tokens],
+                     "loss_start": len(p) + skip, "stop_id": enc.think_end, "src_id": r.get("src_id"),
+                     "full_reasoning_tokens": len(r_ids)})
+    rng.shuffle(pool)
+    return pool[:n]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokenizer", required=True, help="pack dir (tokenizer.json) or the file")
@@ -131,6 +152,10 @@ def main():
     ap.add_argument("--mmlu-ok-only", action="store_true", help="MMLU-redux: keep error_type == 'ok' rows only")
     ap.add_argument("--gsm8k", default=None, help="parquet/jsonl: question, answer ('... #### N')")
     ap.add_argument("--nll", default=None, help="jsonl: prompt, response[, task]")
+    ap.add_argument("--think-prefix", default=None, help="jsonl: prompt, reasoning[, task, src_id] (E3 stop items)")
+    ap.add_argument("--n-think-prefix", type=int, default=40)
+    ap.add_argument("--prefix-tokens", type=int, default=3072)
+    ap.add_argument("--stop-skip", type=int, default=256, help="E3: unscored reasoning tokens before the stop read")
     ap.add_argument("--n-mmlu", type=int, default=300)
     ap.add_argument("--n-gsm8k", type=int, default=300)
     ap.add_argument("--n-nll", type=int, default=100)
@@ -146,9 +171,12 @@ def main():
         items += gsm8k_items(load_table(a.gsm8k), enc, a.n_gsm8k, random.Random(a.seed + 1))
     if a.nll:
         items += nll_items(load_table(a.nll), enc, a.n_nll, random.Random(a.seed + 2))
+    if a.think_prefix:
+        items += think_prefix_items(load_table(a.think_prefix), enc, a.n_think_prefix, random.Random(a.seed + 3),
+                                    a.prefix_tokens, a.stop_skip)
     items = [it for it in items if len(it["input_ids"]) - 1 <= a.max_tokens]
     if not items:
-        raise SystemExit("no items (give --mmlu / --gsm8k / --nll)")
+        raise SystemExit("no items (give --mmlu / --gsm8k / --nll / --think-prefix)")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=False)
     seen, rows = {}, {}
