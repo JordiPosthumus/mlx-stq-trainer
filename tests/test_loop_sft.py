@@ -179,3 +179,206 @@ def test_resume_refuses_another_config_or_other_rows(tmp_path):
     ok = _trainer(tmp_path / "f", control=True)
     ok.load(d)
     assert ok.step == 1
+
+
+# ---------------------------------------------------------------------------------------------- multi-turn (loss_mask)
+def _old_head(tr, rows, metrics):
+    """LoopSFT._head as of 1ee5a87 (before loss_mask), verbatim: the reference a row without a mask must match."""
+    cfg, m = tr.cfg, tr.m
+
+    def head_fn(i, h, pre, teacher):
+        r = rows[i]
+        ids, ls = r["input_ids"], int(r["loss_start"])
+        n = len(ids) - ls
+        sup = r.get("kind", "sup") == "sup"
+        ce_w = np.full(n, (1.0 / n) if sup else 0.0, np.float32)
+        think_end = r.get("think_end")
+        if sup and think_end is not None and cfg.stop_ce_mask_below and \
+                int(r.get("think_tokens", 0)) < cfg.stop_ce_mask_below:
+            ce_w[int(think_end) - ls] = 0.0
+        w_kl = cfg.lam_kl * (0.5 if sup else 1.0)
+        want_kl = w_kl > 0 and (not sup or cfg.kl_on_all)
+        kl = stop = None
+        if want_kl or (cfg.lam_stop > 0 and think_end is not None):
+            rel = np.arange(max(0, n - cfg.kl_window), n)
+            guard = cfg.lam_stop > 0 and think_end is not None and tr.stop_id is not None
+            pos = np.arange(n) if guard else rel
+            idx, lp, ex = LP.teacher_topk(m, teacher[0], teacher[1], pos + ls - 1, k=cfg.kl_topk,
+                                          extra_ids=(tr.stop_id,) if guard else ())
+            if want_kl:
+                sel = mx.array((rel - pos[0]).astype(np.int32))
+                kl = {"rel": rel, "idx": idx[sel], "lp": lp[sel], "w": w_kl}
+            if guard:
+                stop = {"id": tr.stop_id, "mask": np.arange(n) < (int(think_end) - ls), "ref": ex[:, 0],
+                        "w": cfg.lam_stop}
+        dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=ce_w, kl=kl, stop=stop)
+        metrics.append({"kind": r.get("kind", "sup"), "ce": info["ce_sum"], "kl": info["kl_mean"],
+                        "stop": info["stop_mean"], "tokens": len(ids) - 1, "sup_tokens": n})
+        return dh, dpre, {}
+    return head_fn
+
+
+def _old_digest(sup, ret):
+    import hashlib
+    import json
+    h = hashlib.sha256()
+    for tag, rows in (("sup", sup), ("ret", ret)):
+        for r in rows:
+            h.update(json.dumps([tag, [int(x) for x in r["input_ids"]], int(r["loss_start"]), r.get("kind", "sup"),
+                                 r.get("think_end")]).encode())
+    return h.hexdigest()
+
+
+def _perturb(m, seed=4):
+    """Random LoRA B and entry gates: a looped model well away from the stock teacher."""
+    g = np.random.default_rng(seed)
+    loop = m.loop
+    for part in ("core_lora", "coda_lora"):
+        for L, d in loop[part].items():
+            loop[part][L] = {s: (x, mx.array((0.3 * g.standard_normal(y.shape)).astype(np.float32)))
+                             for s, (x, y) in d.items()}
+    for p, e in loop["entry"].items():
+        for k in ("gs", "gm"):
+            if k in e:
+                e[k] = mx.array((0.5 * g.standard_normal(e[k].shape)).astype(np.float32))
+    m.set_loop(loop)
+
+
+def _grads(tr, rows, head, depth=2):
+    tr.m.passes = depth
+    metrics = []
+    res = tr.m.rows_grads_fn(rows, tr.none, tr.cfg.scale, head(tr, rows, metrics), teacher=True)
+    return [info["loop_grads"] for _, info in res], metrics
+
+
+def _masked(r):
+    """The same row with an explicit all-supervised mask (and its think span): must train exactly like r."""
+    ls = r["loss_start"]
+    out = dict(r, loss_mask=[0] * ls + [1] * (len(r["input_ids"]) - ls))
+    if r.get("think_end") is not None:
+        out["think_spans"] = [[ls, r["think_end"]]]
+    out["think_end"] = None
+    return out
+
+
+@pytest.mark.parametrize("kw", [dict(), dict(lam_stop=0.0, stop_ce_mask_below=0), dict(kl_window=100),
+                                dict(lam_kl=0.0)])
+def test_rows_without_a_mask_train_bit_identical_to_before(tmp_path, kw):
+    """The masked-row support leaves an unmasked row's losses and gradients bit for bit as they were (the old head
+    above), with the KL window, the </think> guard and stop_ce_mask_below all in play; and an all-ones mask
+    reproduces the unmasked row exactly."""
+    tr = _trainer(tmp_path, **kw)
+    _perturb(tr.m)  # off init, where the student is the teacher and the KL and the guard vanish
+    sup, ret = _rows()
+    rows = [sup[1], sup[0], ret[0]]  # thinking row (guard + CE mask on its </think>), direct row, retention row
+    for depth in (2, 3):
+        g_old, m_old = _grads(tr, rows, _old_head, depth)
+        g_new, m_new = _grads(tr, rows, lambda t, rs, ms: t._head(rs, ms), depth)
+        assert m_old == m_new
+        if tr.cfg.lam_kl > 0:
+            assert all(x["kl"] > 0 for x in m_new)
+        if tr.cfg.lam_stop > 0:
+            assert m_new[0]["stop"] > 0 and m_new[0]["kind"] == "sup"
+        for a, b in zip(g_old, g_new):
+            assert set(a) == set(b) and all(np.array_equal(a[k], b[k]) for k in a)
+        masked = [_masked(r) for r in rows]
+        g_m, m_m = _grads(tr, masked, lambda t, rs, ms: t._head(rs, ms), depth)
+        assert m_m == m_new
+        for a, b in zip(g_m, g_new):
+            assert all(np.array_equal(a[k], b[k]) for k in a)
+    assert S.rows_digest(sup, ret) == _old_digest(sup, ret)  # resume digests of old row sets are unchanged
+
+
+def _multi_rows():
+    """Two synthetic multi-turn rows: [prompt | turn A (think span + answer) | tool result | turn B | tool | turn C]."""
+    g = np.random.default_rng(21)
+    out = []
+    for j in range(2):
+        s = 44 + 4 * j
+        ids = [int(x) for x in g.integers(10, V, s + 1)]
+        mask = [0] * (s + 1)
+        for a, b in ((6, 16), (22, 30), (36, s + 1)):  # supervised assistant turns (b exclusive)
+            mask[a:b] = [1] * (b - a)
+        ids[11] = STOP  # turn A: reasoning 6..10, </think> at 11
+        ids[25] = STOP  # turn B: reasoning 22..24 (3 tokens), </think> at 25
+        out.append({"entry": 500 + j, "input_ids": ids, "loss_start": 6, "loss_mask": mask, "kind": "sup",
+                    "mode": "think", "think_end": None, "think_spans": [[6, 11], [22, 25]], "think_tokens": 5,
+                    "i": 20 + j})
+    return out
+
+
+def test_row_objective_on_a_masked_row():
+    r = _multi_rows()[0]
+    cfg = S.SFTConfig(kl_window=8, stop_ce_mask_below=4)
+    o = S.row_objective(r, cfg)
+    ls, n = 6, len(r["input_ids"]) - 6
+    m = np.asarray(r["loss_mask"][ls:], bool)
+    assert o["n_sup"] == int(m.sum()) and o["n"] == n
+    assert np.all(o["ce_w"][~m] == 0)
+    assert o["ce_w"][25 - ls] == 0  # turn B's think block is 3 tokens < 4: no CE on its </think>
+    assert o["ce_w"][11 - ls] > 0  # turn A's (5 tokens) keeps it
+    assert o["ce_w"].sum() == pytest.approx(1.0 - 1.0 / m.sum(), abs=1e-6)
+    sup_rel = np.flatnonzero(m)
+    assert np.array_equal(o["rel"], sup_rel[-8:])  # the last kl_window SUPERVISED positions
+    want_stop = np.zeros(n, bool)
+    want_stop[0:5] = True
+    want_stop[16:19] = True
+    assert np.array_equal(o["stop_mask"], want_stop)  # targets inside each think block
+    ret = dict(r, kind="ret")
+    assert not S.row_objective(ret, cfg)["ce_w"].any()
+
+
+def test_masked_rows_ce_is_the_supervised_token_mean_and_kl_sees_only_supervised(tmp_path, monkeypatch):
+    rows = _multi_rows()
+    sup, ret = _rows()
+    tr = _trainer(tmp_path, rows=(rows + sup[:1], ret), lam_kl=0.2, lam_stop=0.5, kl_window=6, stop_ce_mask_below=0)
+    seen = []
+    real = LP.head_ce_kl
+
+    def spy(model, h, pre, ids, ls, *, ce_w, kl=None, stop=None, chunk=32):
+        seen.append({"ce_w": np.array(ce_w), "rel": None if kl is None else np.array(kl["rel"]),
+                     "stop": None if stop is None else np.array(stop["mask"])})
+        return real(model, h, pre, ids, ls, ce_w=ce_w, kl=kl, stop=stop, chunk=chunk)
+    monkeypatch.setattr(LP, "head_ce_kl", spy)
+    tr.m.passes = 2
+    metrics = []
+    tr.m.rows_grads_fn(rows, tr.none, tr.cfg.scale, tr._head(rows, metrics), teacher=True)
+    lps = tr.m.logprobs_batched(rows, tr.none, tr.cfg.scale)
+    for r, met, sp, lp in zip(rows, metrics, seen, lps):
+        m = np.asarray(r["loss_mask"][r["loss_start"]:], bool)
+        assert met["ce"] == pytest.approx(float(-np.mean(np.asarray(lp, np.float64)[m])), rel=1e-4)
+        assert met["sup_tokens"] == int(m.sum())
+        assert np.all(m[sp["rel"]]) and len(sp["rel"]) == 6  # KL on supervised positions only
+        assert not np.any(sp["stop"] & ~m)
+    assert S.val_nll(tr.m, rows, [2])[2] == pytest.approx(
+        float(np.mean([-np.mean(np.asarray(lp, np.float64)[np.asarray(r["loss_mask"][r["loss_start"]:], bool)])
+                       for r, lp in zip(rows, lps)])))
+
+
+def test_masked_rows_train_and_resume(tmp_path):
+    rows = _multi_rows()
+    sup, ret = _rows()
+    tr = _trainer(tmp_path / "a", rows=(rows + sup[2:], ret))
+    before = S.val_nll(tr.m, rows, [2])[2]
+    recs = [tr.train_step() for _ in range(8)]
+    assert all(np.isfinite(r["grad_norm"]) for r in recs)
+    assert S.val_nll(tr.m, rows, [2])[2] < before - 1e-3
+    d = tr.save()
+    moved = [dict(r, loss_mask=r["loss_mask"][:-1] + [0]) for r in rows]  # same ids, another mask
+    with pytest.raises(ValueError, match="rows differ"):
+        _trainer(tmp_path / "b", rows=(moved + sup[2:], ret)).load(d)
+    spans = [dict(r, think_spans=[[6, 11]]) for r in rows]
+    with pytest.raises(ValueError, match="rows differ"):
+        _trainer(tmp_path / "c", rows=(spans + sup[2:], ret)).load(d)
+    ok = _trainer(tmp_path / "d", rows=(_multi_rows() + sup[2:], ret))
+    ok.load(d)
+    assert ok.step == 8
+
+
+def test_bad_masks_are_refused(tmp_path):
+    r = _multi_rows()[0]
+    sup, ret = _rows()
+    for bad in (dict(r, loss_mask=r["loss_mask"][:-1]), dict(r, loss_mask=[1] + r["loss_mask"][1:]),
+                dict(r, loss_mask=[0] * len(r["input_ids"])), dict(r, think_spans=[[2, 11]])):
+        with pytest.raises(ValueError):
+            _trainer(tmp_path, rows=([bad], ret))

@@ -12,6 +12,10 @@ Per optimizer step (looped-Qwen v2/v3 recipe, the defaults of SFTConfig):
   - optional lam_stop * the one-sided </think> guard on thinking rows (v3 Fix 1) and stop_ce_mask_below: no CE on the
     </think> target of a thinking row whose reasoning is shorter than that many tokens (v3: short traces taught early
     stopping);
+  - a multi-turn row (tools/loop_data_build.py --source agent:...) carries loss_mask (1 on the assistant tokens) and
+    think_spans: CE = the token mean over its supervised tokens (loss_mask / sum), the KL anchor on its last kl_window
+    SUPERVISED positions (never on tool results or user text), and the </think> guard and stop_ce_mask_below per think
+    span. Rows without loss_mask train exactly as before (row_objective);
   - the T=1 teacher is free: s_0 through the frozen coda (LoopModel.teacher_states);
   - AdamW: entry gates gs/gm at lr * gate_lr_mult without decay, entry mixer A/B at lr with wd, core/coda LoRA at
     lora_lr with wd; linear warmup + cosine to min_lr_ratio; clip 1.0 per group (LoRA vs loop never rescale each other).
@@ -95,13 +99,62 @@ def gate_budget(cfg, steps_done):
 
 
 def rows_digest(sup, ret):
-    """sha256 of the training rows (ids, loss start, kind, </think> position) in order: a resume must see the same."""
+    """sha256 of the training rows (ids, loss start, kind, </think> position, and a multi-turn row's loss mask and
+    think spans) in order: a resume must see the same. A row without loss_mask hashes as it always did."""
     h = hashlib.sha256()
     for tag, rows in (("sup", sup), ("ret", ret)):
         for r in rows:
-            h.update(json.dumps([tag, [int(x) for x in r["input_ids"]], int(r["loss_start"]), r.get("kind", "sup"),
-                                 r.get("think_end")]).encode())
+            rec = [tag, [int(x) for x in r["input_ids"]], int(r["loss_start"]), r.get("kind", "sup"), r.get("think_end")]
+            if r.get("loss_mask") is not None:
+                rec += [[int(x) for x in r["loss_mask"]], [[int(a), int(b)] for a, b in r.get("think_spans") or []]]
+            h.update(json.dumps(rec).encode())
     return h.hexdigest()
+
+
+def check_row(r):
+    """A multi-turn row's mask and spans must fit its ids: mask zero before loss_start, some supervised token after,
+    every think span inside the supervised span with its </think> before the end."""
+    m = r.get("loss_mask")
+    if m is None:
+        return
+    ids, ls = r["input_ids"], int(r["loss_start"])
+    if len(m) != len(ids) or not 1 <= ls < len(ids) or any(m[:ls]) or not any(m[ls:]):
+        raise ValueError(f"row {r.get('id')}: loss_mask does not fit input_ids / loss_start")
+    for a, b in r.get("think_spans") or []:
+        if not ls <= int(a) <= int(b) < len(ids):
+            raise ValueError(f"row {r.get('id')}: think span {[a, b]} outside [{ls}, {len(ids)})")
+
+
+def row_objective(r, cfg):
+    """One row's head objective over the targets ids[loss_start:] (relative positions 0..n-1): CE weights, the KL
+    positions (the last kl_window of all of them, or of the supervised ones for a masked row), the think spans
+    (start, </think> index, reasoning tokens) and the </think>-guard mask (targets inside a think block)."""
+    ids, ls = r["input_ids"], int(r["loss_start"])
+    n = len(ids) - ls
+    sup = r.get("kind", "sup") == "sup"
+    mask = r.get("loss_mask")
+    if mask is None:
+        ce_w = np.full(n, (1.0 / n) if sup else 0.0, np.float32)
+        te = r.get("think_end")
+        spans = [] if te is None else [(ls, int(te), int(r.get("think_tokens", 0)))]
+        rel = np.arange(max(0, n - cfg.kl_window), n)
+        n_sup = n
+    else:
+        m = np.asarray(mask[ls:], np.float64)
+        n_sup = int(m.sum())
+        ce_w = (m / n_sup).astype(np.float32) if sup else np.zeros(n, np.float32)
+        spans = [(int(a), int(b), int(b) - int(a)) for a, b in r.get("think_spans") or []]
+        cand = np.flatnonzero(m)
+        rel = cand[max(0, len(cand) - cfg.kl_window):]
+    if sup and cfg.stop_ce_mask_below:
+        for _, e, k in spans:
+            if k < cfg.stop_ce_mask_below:
+                ce_w[e - ls] = 0.0
+    stop_mask = np.zeros(n, bool)
+    for a, e, _ in spans:
+        stop_mask[a - ls:e - ls] = True
+    return {"ls": ls, "n": n, "sup": sup, "ce_w": ce_w, "rel": rel, "spans": spans, "stop_mask": stop_mask,
+            "n_sup": n_sup}
 
 
 class LoopSFT:
@@ -115,6 +168,8 @@ class LoopSFT:
             raise ValueError("no supervised rows")
         self.m, self.sup, self.ret, self.cfg, self.out, self.log = model, list(sup_rows), list(ret_rows), cfg, \
             Path(out), log
+        for r in self.sup + self.ret:
+            check_row(r)
         self.none = {L: {} for L in model.layers}
         model.control = bool(cfg.control)
         if model.loop is None:
@@ -148,32 +203,26 @@ class LoopSFT:
 
         def head_fn(i, h, pre, teacher):
             r = rows[i]
-            ids, ls = r["input_ids"], int(r["loss_start"])
-            n = len(ids) - ls
-            sup = r.get("kind", "sup") == "sup"
-            ce_w = np.full(n, (1.0 / n) if sup else 0.0, np.float32)
-            think_end = r.get("think_end")
-            if sup and think_end is not None and cfg.stop_ce_mask_below and \
-                    int(r.get("think_tokens", 0)) < cfg.stop_ce_mask_below:
-                ce_w[int(think_end) - ls] = 0.0
+            o = row_objective(r, cfg)
+            ids, ls, n, sup = r["input_ids"], o["ls"], o["n"], o["sup"]
             w_kl = cfg.lam_kl * (0.5 if sup else 1.0)
             want_kl = w_kl > 0 and (not sup or cfg.kl_on_all)
+            thinks = bool(o["spans"])
             kl = stop = None
-            if want_kl or (cfg.lam_stop > 0 and think_end is not None):
-                rel = np.arange(max(0, n - cfg.kl_window), n)
-                guard = cfg.lam_stop > 0 and think_end is not None and self.stop_id is not None
+            if want_kl or (cfg.lam_stop > 0 and thinks):
+                rel = o["rel"]
+                guard = cfg.lam_stop > 0 and thinks and self.stop_id is not None
                 pos = np.arange(n) if guard else rel
                 idx, lp, ex = LP.teacher_topk(m, teacher[0], teacher[1], pos + ls - 1, k=cfg.kl_topk,
                                               extra_ids=(self.stop_id,) if guard else ())
                 if want_kl:
-                    sel = mx.array((rel - pos[0]).astype(np.int32))
+                    sel = mx.array(np.searchsorted(pos, rel).astype(np.int32))
                     kl = {"rel": rel, "idx": idx[sel], "lp": lp[sel], "w": w_kl}
                 if guard:
-                    stop = {"id": self.stop_id, "mask": np.arange(n) < (int(think_end) - ls), "ref": ex[:, 0],
-                            "w": cfg.lam_stop}
-            dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=ce_w, kl=kl, stop=stop)
+                    stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0], "w": cfg.lam_stop}
+            dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=o["ce_w"], kl=kl, stop=stop)
             metrics.append({"kind": r.get("kind", "sup"), "ce": info["ce_sum"], "kl": info["kl_mean"],
-                            "stop": info["stop_mean"], "tokens": len(ids) - 1, "sup_tokens": n})
+                            "stop": info["stop_mean"], "tokens": len(ids) - 1, "sup_tokens": o["n_sup"]})
             return dh, dpre, {}
         return head_fn
 
@@ -265,7 +314,7 @@ class LoopSFT:
 
 
 def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False):
-    """Mean supervised NLL of held-out rows at each depth (T = 1 is the stock model in stem mode). zero_gates: the same
+    """Mean supervised NLL (a masked row: over its loss_mask tokens) of held-out rows at each depth (T = 1 is the stock model in stem mode). zero_gates: the same
     model with every entry gate at 0 (LP.zero_loop) - the within-run ablation: at T >= 2 it is the trained core + coda
     LoRA without the looped state, so nll(gates 0) - nll(trained) is what the loop itself contributes."""
     out, none = {}, {L: {} for L in model.layers}
@@ -277,8 +326,11 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False):
             model.passes = t
             vals = []
             for b0 in range(0, len(rows), batch):
-                for lp in model.logprobs_batched(rows[b0:b0 + batch], none, scale):
-                    vals.append(float(-np.mean(np.asarray(lp, np.float64))))
+                for r, lp in zip(rows[b0:b0 + batch], model.logprobs_batched(rows[b0:b0 + batch], none, scale)):
+                    lp = np.asarray(lp, np.float64)
+                    if r.get("loss_mask") is not None:  # multi-turn: the supervised (assistant) tokens only
+                        lp = lp[np.asarray(r["loss_mask"][int(r["loss_start"]):], bool)]
+                    vals.append(float(-np.mean(lp)))
             out[int(t)] = float(np.mean(vals)) if vals else None
     finally:
         model.passes = keep
