@@ -130,3 +130,98 @@ def test_arm_identity_changes_with_checkpoint_depth_and_items(tmp_path):
     assert base != LE.arm_identity(dict(a, kind="loop0"), "items1")
     assert base != LE.arm_identity(a, "items2")
     assert LE.arm_identity({"name": "b", "kind": "base"}, "items1")["arm"]["kind"] == "base"
+
+
+# ---------------------------------------------------------------------------------------------- agent trajectories
+def _mask_item():
+    """A synthetic nll_mask item: [template x6 | reasoning 6..10 | </think> 11 | toolcall 12..15 | eos 16 |
+    tool_result 17..24 | content 25..30 | eos 31]."""
+    g = np.random.default_rng(13)
+    ids = [int(x) for x in g.integers(0, V, 32)]
+    segs = [[0, 6, "template"], [6, 11, "asst_reasoning"], [11, 12, "asst_stop"], [12, 16, "asst_toolcall"],
+            [16, 17, "asst_eos"], [17, 25, "tool_result"], [25, 31, "asst_content"], [31, 32, "asst_eos"]]
+    mask = [0] * 6 + [1] * 11 + [0] * 8 + [1] * 7
+    return {"id": "ag0", "task": "agent:swe", "kind": "nll_mask", "input_ids": ids, "loss_start": 6,
+            "loss_mask": mask, "segments": segs, "think_spans": [[6, 11]]}
+
+
+def test_nll_mask_item_scores_per_group():
+    m = _model(passes=2)
+    m.set_loop(LP.init_loop(m.spec, _all_lora(m), D))
+    m.passes = 1
+    it = _mask_item()
+    row = {"entry": 950, "input_ids": it["input_ids"], "loss_start": 6, "i": 0}
+    hs, pres = m.final_states([row], {L: {} for L in m.layers}, 2.0)
+    sc = LE.head_scores(m, hs[0], pres[0], it)
+    nll = -np.asarray(m.logprobs_batched([row], {L: {} for L in m.layers}, 2.0)[0], np.float64)  # targets 6..31
+    rel = lambda a, b: nll[a - 6:b - 6]  # noqa: E731
+    want = {"reasoning": rel(6, 12), "toolcall": rel(12, 16), "content": rel(25, 31),
+            "all": np.concatenate([rel(6, 17), rel(25, 32)])}
+    for g, v in want.items():
+        assert sc["tokens_by_group"][g] == len(v)
+        assert sc["nll_by_group"][g] == pytest.approx(float(v.mean()), rel=1e-5, abs=1e-6)
+        assert sc["nll_sum_by_group"][g] == pytest.approx(float(v.sum()), rel=1e-5, abs=1e-5)
+    assert sc["nll"] == pytest.approx(sc["nll_by_group"]["all"]) and sc["n_tokens"] == 18
+    no_tc = dict(it, segments=[[0, 6, "template"], [6, 11, "asst_reasoning"], [11, 12, "asst_stop"],
+                               [12, 17, "asst_content"], [17, 25, "tool_result"], [25, 32, "asst_content"]])
+    sc2 = LE.head_scores(m, hs[0], pres[0], no_tc)
+    assert sc2["nll_by_group"]["toolcall"] is None and sc2["tokens_by_group"]["toolcall"] == 0
+
+
+def test_summary_and_paired_stats_per_group():
+    def res(i, base_shift, tc):
+        g = {"reasoning": 1.0 + base_shift, "toolcall": (0.5 + base_shift) if tc else None, "content": 2.0,
+             "all": 1.2 + base_shift}
+        t = {"reasoning": 4, "toolcall": 3 if tc else 0, "content": 5, "all": 13}
+        return {"id": f"a{i}", "task": "agent:swe", "kind": "nll_mask", "nll": g["all"], "n_tokens": 13,
+                "nll_by_group": g, "tokens_by_group": t,
+                "nll_sum_by_group": {k: (g[k] or 0.0) * t[k] for k in g}}
+    results = {"base": [res(0, 0.0, True), res(1, 0.0, False), res(2, 0.0, True)],
+               "loop": [res(0, -0.2, True), res(1, -0.1, False), res(2, -0.3, True)]}
+    s = LE.summarize(results, ["base", "loop"], None)
+    gb = s["arms"]["base"]["agent:swe"]["groups"]
+    assert gb["toolcall"]["n"] == 2 and gb["toolcall"]["tokens"] == 6 and gb["reasoning"]["n"] == 3
+    gl = s["arms"]["loop"]["agent:swe"]["groups"]
+    assert gl["reasoning"]["nll"] == pytest.approx(1.0 - 0.2)
+    assert gl["toolcall"]["nll_tok"] == pytest.approx(((0.3 * 3) + (0.2 * 3)) / 6)
+    p = s["paired"]["loop_vs_base"]["agent:swe"]
+    assert p["groups"]["toolcall"]["n"] == 2 and p["groups"]["toolcall"]["nll_delta"] == pytest.approx(-0.25)
+    assert p["groups"]["reasoning"]["nll_improved"] == 3 and p["groups"]["content"]["nll_delta"] == 0.0
+    assert p["nll_delta"] == pytest.approx(-0.2)
+
+
+def test_eval_build_agent_items_and_training_exclusion(tmp_path):
+    import json
+    import subprocess
+
+    from test_dsv41_turns import TOK
+    from test_loop_data_build import _traj
+    if not TOK.exists():
+        pytest.skip(f"no DeepSeek-V4.1 tokenizer at {TOK}")
+    tree = Path(__file__).resolve().parent.parent
+    trajs = [_traj(i, split="heldout" if i < 3 else "train") for i in range(6)]
+    trajs[5]["task_id"] = trajs[0]["task_id"]  # a training row of a held-out task
+    f = tmp_path / "agent.jsonl"
+    f.write_text("".join(json.dumps(t) + "\n" for t in trajs))
+    env = {"PYTHONPATH": str(tree / "src")}
+    r = subprocess.run([sys.executable, str(tree / "tools/loop_eval_build.py"), "--tokenizer", str(TOK), "--agent",
+                        str(f), "--out", str(tmp_path / "ev")], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    items = [json.loads(x) for x in (tmp_path / "ev/items.jsonl").read_text().splitlines()]
+    assert sorted(it["src_id"] for it in items) == ["traj0", "traj1", "traj2"]
+    from exl3_mlx import dsv41_turns as DT
+    for it in items:
+        assert it["kind"] == "nll_mask" and it["task"] == "agent:swe-test"
+        labels = DT.labels_of(it["segments"], len(it["input_ids"]))
+        assert [int(lab in DT.SUPERVISED) for lab in labels] == it["loss_mask"]
+        assert it["prompt_text"].startswith("Task ") and it["task_id"]
+    man = json.loads((tmp_path / "ev/manifest.json").read_text())
+    assert man["agent"]["items"] == 3 and man["agent"]["modes"]["think"] == 3
+    npz = np.load(tmp_path / "ev/rows.npz")
+    assert len(npz.files) == 3
+    r = subprocess.run([sys.executable, str(tree / "tools/loop_data_build.py"), "--tokenizer", str(TOK), "--source",
+                        f"agent:{f}", "--exclude", str(tmp_path / "ev/items.jsonl"), "--max-tokens", "8192",
+                        "--out", str(tmp_path / "tr")], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    rows = [json.loads(x) for x in (tmp_path / "tr/rows.jsonl").read_text().splitlines()]
+    assert sorted(x["src_id"] for x in rows) == ["traj3", "traj4"]  # traj5 shares a held-out task_id

@@ -13,7 +13,9 @@ Arms (repeat --arm NAME=SPEC):
                           contribution, paired on the same items and the same adapters (the low-variance read).
 Per item: choice -> correct (gold letter has the highest log-prob of A-D), margin; greedy -> exact (every gold token
 and the EOS is the argmax), answer_exact (the answer tokens only), nll; nll -> mean NLL; stop -> mean log P(stop_id)
-over a reasoning prefix that does NOT stop there (higher = more early-</think> risk), plus the prefix NLL. Paired
+over a reasoning prefix that does NOT stop there (higher = more early-</think> risk), plus the prefix NLL;
+nll_mask (held-out agent trajectories) -> mean NLL over the loss_mask (assistant) tokens, and per segment group
+(dsv41_turns.GROUPS: reasoning, toolcall, content, all) with token counts; summaries and paired stats per group. Paired
 comparisons of every arm against base and against --control: wins / losses with an exact two-sided sign test, mean NLL
 (and stop log-prob) delta with a paired sign-flip p (10k permutations, seeded).
 Results are cached per arm with a provenance sidecar (arm spec, checkpoint sha256, depth, items sha256) and reused only
@@ -38,6 +40,7 @@ import numpy as np
 TREE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TREE / "src"))
 from exl3_mlx import block  # noqa: E402
+from exl3_mlx import dsv41_turns as DT  # noqa: E402
 from exl3_mlx import loop as LP  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 from exl3_mlx.hc import final_collapse  # noqa: E402
@@ -129,6 +132,26 @@ def head_scores(model, h, pre, item, chunk=32):
         sl = np.concatenate(stp)
         out.update(stop_logp=float(sl.mean()), stop_logp_max=float(sl.max()), stop_logp_last=float(sl[-1]),
                    stop_argmax=int(np.sum(am == int(item["stop_id"]))))
+    elif item["kind"] == "nll_mask":
+        out.update(mask_scores(item, -lp, am == targets))
+    return out
+
+
+def mask_scores(item, nll, hit):
+    """A masked item's NLL over its supervised tokens, and per segment group: NLL (None where the group has no
+    token), token count, NLL sum (for token-weighted pooling) and argmax accuracy."""
+    ls = int(item["loss_start"])
+    m = np.asarray(item["loss_mask"][ls:], bool)
+    labels = np.asarray(DT.labels_of(item["segments"], len(item["input_ids"]))[ls:])
+    out = {"nll": float(nll[m].mean()), "n_tokens": int(m.sum()), "nll_by_group": {}, "tokens_by_group": {},
+           "nll_sum_by_group": {}, "acc_by_group": {}}
+    for g, labs in DT.GROUPS.items():
+        sel = m & np.isin(labels, labs)
+        k = int(sel.sum())
+        out["tokens_by_group"][g] = k
+        out["nll_sum_by_group"][g] = float(nll[sel].sum())
+        out["nll_by_group"][g] = float(nll[sel].mean()) if k else None
+        out["acc_by_group"][g] = float(hit[sel].mean()) if k else None
     return out
 
 
@@ -218,6 +241,14 @@ def summarize(results, arms, control):
             if rs and rs[0]["kind"] == "greedy":
                 d["exact"] = float(np.mean([r["exact"] for r in rs]))
                 d["answer_exact"] = float(np.mean([r["answer_exact"] for r in rs]))
+            if rs and rs[0]["kind"] == "nll_mask":
+                d["groups"] = {}
+                for g in DT.GROUPS:
+                    gs = [r for r in rs if r["tokens_by_group"][g]]
+                    tok = sum(r["tokens_by_group"][g] for r in gs)
+                    d["groups"][g] = {"n": len(gs), "tokens": tok,
+                                      "nll": float(np.mean([r["nll_by_group"][g] for r in gs])) if gs else None,
+                                      "nll_tok": sum(r["nll_sum_by_group"][g] for r in gs) / tok if tok else None}
             s[t] = d
         summ["arms"][a] = s
     refs = [x for x in ("base", control) if x in arms]
@@ -242,6 +273,13 @@ def summarize(results, arms, control):
                 if kind == "stop":
                     ds = [by[a][i]["stop_logp"] - by[ref][i]["stop_logp"] for i in ids]
                     rec.update(stop_logp_delta=float(np.mean(ds)), p_stop=signflip_p(ds))
+                if kind == "nll_mask":
+                    rec["groups"] = {}
+                    for g in DT.GROUPS:
+                        gi = [i for i in ids if by[ref][i]["tokens_by_group"][g] and by[a][i]["tokens_by_group"][g]]
+                        dg = [by[a][i]["nll_by_group"][g] - by[ref][i]["nll_by_group"][g] for i in gi]
+                        rec["groups"][g] = {"n": len(gi), "nll_delta": float(np.mean(dg)) if dg else 0.0,
+                                            "nll_improved": int(sum(x < 0 for x in dg)), "p_nll": signflip_p(dg)}
                 summ["paired"][key][t] = rec
     return summ
 

@@ -10,9 +10,16 @@ Item kinds (all in DeepSeek-V4.1 chat mode, the release encoding sushi pins in s
           the gold prefix, i.e. greedy decoding emits exactly the gold answer and stops (a conservative stand-in for
           greedy exact match: another tokenization of the same string is counted wrong).
   nll     held-out responses (jsonl {"prompt", "response"}): mean per-token NLL of the response.
+  nll_mask  held-out agent trajectories (--agent, the normalized schema of tools/loop_data_build.py's `agent` kind,
+          split == "heldout" rows only): the whole conversation rendered as sushi renders it (exl3_mlx.dsv41_turns,
+          tools block, DSML calls, tool results, thinking per row), cut only at an assistant-turn end to fit
+          --max-tokens; loss_mask marks the assistant tokens and `segments` labels every token, so tools/loop_eval.py
+          reports NLL per group: reasoning (think blocks + </think>), toolcall (DSML call blocks), content, all.
+          Items carry task_id and prompt_text (the first user message) for loop_data_build.py --exclude.
 
   python tools/loop_eval_build.py --tokenizer <pack dir or tokenizer.json> --mmlu mmlu_redux.parquet \
-      --gsm8k gsm8k_test.parquet [--nll traces.jsonl] --n-mmlu 300 --n-gsm8k 300 --out evalset/
+      --gsm8k gsm8k_test.parquet [--nll traces.jsonl] [--agent trajectories.jsonl --n-agent 100] \
+      --n-mmlu 300 --n-gsm8k 300 --out evalset/
 Outputs: items.jsonl (one item per line), rows.npz (row_<key> = int64 input_ids[:-1], the producer's input),
 keys.txt, manifest.json (counts, sha256 of items/rows/tokenizer, prompts).
 """
@@ -21,9 +28,13 @@ import hashlib
 import json
 import random
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from exl3_mlx import dsv41_turns as DT  # noqa: E402
 
 BOS, USER, ASSISTANT, THINK_END, EOS = "<｜begin▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "</think>", \
     "<｜end▁of▁sentence｜>"
@@ -145,6 +156,29 @@ def think_prefix_items(rows, enc, n, rng, prefix_tokens, skip):
     return pool[:n]
 
 
+def agent_items(rows, tenc, n, rng, split, max_tokens):
+    """Held-out trajectories -> nll_mask items ({reason: count} of the refused ones)."""
+    rows = [r for r in rows if r.get("split") == split]
+    rng.shuffle(rows)
+    pool, dropped = [], {}
+    for r in rows:
+        if len(pool) >= n:
+            break
+        try:
+            row = DT.conversation_row(tenc, r.get("messages"), r.get("tools"), effort=r.get("effort"),
+                                      max_tokens=max_tokens)
+        except DT.Reject as e:
+            dropped[e.reason] = dropped.get(e.reason, 0) + 1
+            continue
+        first = next((m.get("content") for m in r["messages"] if m.get("role") == "user"), None)
+        pool.append({"kind": "nll_mask", "task": f"agent:{r.get('source') or 'agent'}", "src_id": r.get("id"),
+                     "task_id": r.get("task_id"), "repo": r.get("repo"), "prompt_text": first,
+                     **{k: row[k] for k in ("input_ids", "loss_start", "loss_mask", "segments", "think_spans", "mode",
+                                            "effort", "turns_total", "turns_kept", "turns_supervised", "truncated",
+                                            "sup_tokens")}})
+    return pool, dropped
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokenizer", required=True, help="pack dir (tokenizer.json) or the file")
@@ -159,6 +193,10 @@ def main():
     ap.add_argument("--n-mmlu", type=int, default=300)
     ap.add_argument("--n-gsm8k", type=int, default=300)
     ap.add_argument("--n-nll", type=int, default=100)
+    ap.add_argument("--agent", action="append", default=[],
+                    help="agent trajectory jsonl (normalized schema); its --agent-split rows become nll_mask items")
+    ap.add_argument("--n-agent", type=int, default=100, help="items per --agent file")
+    ap.add_argument("--agent-split", default="heldout")
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--seed", type=int, default=20261125)
     ap.add_argument("--out", required=True)
@@ -174,9 +212,17 @@ def main():
     if a.think_prefix:
         items += think_prefix_items(load_table(a.think_prefix), enc, a.n_think_prefix, random.Random(a.seed + 3),
                                     a.prefix_tokens, a.stop_skip)
+    agent_dropped = {}
+    if a.agent:
+        tenc = DT.TurnEncoder(enc)
+        for k, f in enumerate(a.agent):
+            got, dropped = agent_items(load_table(f), tenc, a.n_agent, random.Random(a.seed + 10 + k), a.agent_split,
+                                       a.max_tokens)
+            items += got
+            agent_dropped[f] = dropped
     items = [it for it in items if len(it["input_ids"]) - 1 <= a.max_tokens]
     if not items:
-        raise SystemExit("no items (give --mmlu / --gsm8k / --nll / --think-prefix)")
+        raise SystemExit("no items (give --mmlu / --gsm8k / --nll / --think-prefix / --agent)")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=False)
     seen, rows = {}, {}
@@ -199,10 +245,21 @@ def main():
                                                                                 "max": int(max(lens)),
                                                                                 "total": int(sum(lens))},
            "items_sha256": sha256_file(out / "items.jsonl"), "rows_sha256": sha256_file(out / "rows.npz"),
-           "tokenizer_sha256": sha256_file(enc.path), "seed": a.seed, "mode": "chat (thinking off)",
+           "tokenizer_sha256": sha256_file(enc.path), "seed": a.seed,
+           "mode": "chat (thinking off); nll_mask items: each trajectory's own mode (see agent.modes)",
            "prompts": {"mmlu": MMLU_PROMPT, "gsm8k_direct": GSM8K_PROMPT},
            "sources": {k: (None if v is None else {"path": v, "sha256": sha256_file(v)})
                        for k, v in (("mmlu", a.mmlu), ("gsm8k", a.gsm8k), ("nll", a.nll))}}
+    if a.agent:
+        ag = [it for it in items if it["kind"] == "nll_mask"]
+        man["agent"] = {"files": [{"path": f, "sha256": sha256_file(f)} for f in a.agent], "split": a.agent_split,
+                        "items": len(ag), "dropped": agent_dropped,
+                        "modes": {m: sum(it["mode"] == m for it in ag) for m in ("think", "direct")},
+                        "truncated": sum(bool(it["truncated"]) for it in ag),
+                        "turns_total": sum(it["turns_total"] for it in ag),
+                        "turns_kept": sum(it["turns_kept"] for it in ag),
+                        "supervised_tokens": sum(it["sup_tokens"] for it in ag),
+                        "tokens": sum(len(it["input_ids"]) - 1 for it in ag)}
     for it in items:
         man["by_task"][it["task"]] = man["by_task"].get(it["task"], 0) + 1
     (out / "manifest.json").write_text(json.dumps(man, indent=1) + "\n")
