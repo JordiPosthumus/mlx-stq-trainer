@@ -38,8 +38,18 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
-from .dsv41_chat import (ASSISTANT, BOS, EFFORT, EOS, SYSTEM, THINK_END, THINK_START, USER, effort_for_think_tokens,
-                         effort_line)
+from .dsv41_chat import (
+    ASSISTANT,
+    BOS,
+    EFFORT,
+    EOS,
+    SYSTEM,
+    THINK_END,
+    THINK_START,
+    USER,
+    effort_for_think_tokens,
+    effort_line,
+)
 
 DSML = "｜DSML｜"
 TOOLS_HEAD = (

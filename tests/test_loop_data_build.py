@@ -8,9 +8,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from test_dsv41_turns import TOK, TOOLS
 
 from exl3_mlx import dsv41_turns as DT
-from test_dsv41_turns import TOK, TOOLS
 
 TREE = Path(__file__).resolve().parent.parent
 pytestmark = pytest.mark.skipif(not TOK.exists(), reason=f"no DeepSeek-V4.1 tokenizer at {TOK}")

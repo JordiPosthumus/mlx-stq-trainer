@@ -4,7 +4,7 @@ This is a port of the looped Qwen3.8-27B work (`jasontitus/loopedqwen`, v1 → v
 boundary-20 STQ trainer. It complements [LOOP_B20.md](LOOP_B20.md), which adds a loop to the pre-registered B20 run.
 This file is the Qwen-layout SFT run.
 
-**Status:** CPU-tested on the real `block.Layer` with synthetic weights (43 tests). It has not yet run on the pack.
+**Status:** CPU-tested on the real `block.Layer` with synthetic weights (51 tests; the multi-turn renderer and builders add 13 more). It has not yet run on the pack.
 Section 4 is the first thing to run.
 
 ## 1. What carried over from looped Qwen
@@ -59,10 +59,68 @@ python tools/loop_data_build.py --tokenizer ~/.sushi/models/beamster/DeepSeek-V4
   --max-tokens 2048 --think-frac 0.3 --exclude evalset/items.jsonl [--verified-ids jackrong-passed.txt]
 ```
 
-- **`manifest.json`** reports row counts, think vs direct split, token stats and the estimated entry GB.
+- **`manifest.json`** reports row counts, think vs direct split, token stats, the supervised-token fraction and the
+  estimated entry GB (40,960 bytes per entry token).
 - **`--verified-ids`:** run the Jackrong solutions against the upstream `nvidia/Nemotron-RL-coding-competitive_coding` tests and keep the passing ids. This is v3's rule: verify every coding item.
 - **Retention rows** (`ret`, KL only) can be any general chat in `{prompt, answer}` form, for example luvette's conversation and knowledge rows, or your own sushi generations.
 - **Caching:** cache `loopdata/rows.npz` exactly as the eval set is cached: `sidecars_for_rows.py`, then `produce_loop.sh` with `cpu_spec_produce_swap.py` (LOOP_B20.md section 6, step 2). The Studio and M5 Max can split `keys.txt`.
+
+### Agent trajectories (multi-turn, tool use)
+
+```sh
+# eval first: held-out trajectories -> nll_mask items (their tasks are then excluded from training)
+python tools/loop_eval_build.py --tokenizer $PACK --agent trajectories.jsonl --n-agent 100 --max-tokens 8192 \
+  --out evalset-agent
+python tools/loop_data_build.py --tokenizer $PACK --out loopdata-agent --source agent:trajectories.jsonl:2000 \
+  --max-tokens 8192 --exclude evalset-agent/items.jsonl
+```
+
+- **`--source agent:PATH[:N]`** reads the normalized schema, one JSON object per line:
+  `{id, source, repo, task_id, effort, split: train|heldout, tools: [OpenAI function tools], messages: [{role:
+  system|user|assistant|tool, content, reasoning_content, tool_calls: [{id, type, function: {name, arguments (JSON
+  text)}}], tool_call_id, name}]}`. Only `split == "train"` rows are read. The `heldout` rows are for
+  `loop_eval_build.py --agent` (`--agent-split heldout` by default, `--n-agent` items per file).
+- **Rendering** (`exl3_mlx/dsv41_turns.py`) matches sushi token for token. It uses sushi's pinned template
+  (`tests/fixtures/dsv41_chat_template.jinja`) and sushi's request preprocessing: tool results are put in call order,
+  `arguments` is read as a JSON object (anything else becomes `{}`), and empty reasoning is treated as absent. It also
+  uses sushi's origin-aware tokenization: added-token text inside system, user or tool strings and in tool schemas
+  stays text. `tests/test_dsv41_turns.py` checks this against jinja2 and against the release-encoder renders that
+  sushi pins.
+  - Tools go in the system turn, after the effort line and any system prompt. An assistant turn is
+    `<|Assistant|><think>{reasoning}</think>{content}`. With calls it continues
+    `\n\n<|DSML| calls>\n<|DSML| invoke name="N">\n<|DSML| parameter name="K" string="true|false">V</|DSML| parameter>
+    ...\n</|DSML| invoke>\n</|DSML| calls>`. The turn ends with `<eos>`. Tool results are
+    `<|User|><tool_result>...</tool_result>`, joined by `\n\n` within a turn.
+  - **Reasoning is kept on every assistant turn when the row has tools.** Without tools (thinking mode), only the
+    turns after the last user or tool message keep it. Earlier turns render as `<|Assistant|></think>{content}<eos>`.
+  - A row is in thinking mode when any turn carries reasoning or the row sets `effort`. The effort is the row's own;
+    if unset, it comes from the longest kept reasoning in tokens (`effort_for_think_tokens`). `--think-frac` does not
+    apply to agent rows.
+- **Rows** carry four extra fields:
+  - `loss_mask`: 1 on every assistant token in its generation form (reasoning, `</think>`, content, the DSML call
+    block and `<eos>`). 0 on system, user, tool results, the template and history turns whose reasoning was dropped.
+  - `segments`: run-length `[start, end, label]`.
+  - `think_spans`: `[first reasoning token, </think> index]` per kept think block.
+  - Turn counts.
+- **`--max-tokens`** applies to entry tokens (`len(input_ids) - 1`). An over-long trajectory is cut only at the end of
+  an assistant turn. The builder keeps the earliest turns that fit, re-renders them, and requires at least one
+  supervised turn; otherwise the row is dropped.
+- **`manifest.json`** counts refusals by reason in `dropped_conversation`: `too_long`, `bad_tool_arguments` (arguments
+  that are not a JSON object), `think_tag_in_reasoning`, and so on. `conversation` reports rows, assistant turns
+  (total, kept, dropped, supervised), truncated rows and the supervised-token fraction.
+- **`--exclude`** also drops training rows whose `task_id` appears on an eval item.
+- **Training:** a row with `loss_mask` gets:
+  - CE as the token mean over its mask;
+  - the KL anchor on its last `--kl-window` supervised positions;
+  - the `</think>` guard and `--stop-ce-mask-below` per think span.
+
+  Rows without a mask train exactly as before.
+- **Eval:** `val` NLL and `loop_eval.py` average over the mask. `nll_mask` items also report NLL per group:
+  `reasoning` (think blocks with their `</think>`), `toolcall`, `content` and `all`.
+- **Old `messages` rows** (`traces` or `ret` rows with `{messages: [...]}`) now render every turn the same way. They
+  used to keep only the last user and assistant message.
+- **Cost:** agent rows are long. At 40,960 B/token an 8k-token row is about 0.34 GB of entries, so check the
+  manifest's `est_entry_gb` before producing.
 
 ## 4. First: the gate and a timing run
 
