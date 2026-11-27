@@ -25,6 +25,7 @@ from test_loop_stem import _open
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import loop_export_sushi as X  # noqa: E402
 import loop_v0_dump as V0  # noqa: E402
+import loop_v2_compare  # noqa: E402,F401
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -100,3 +101,23 @@ def test_v0_dump_is_the_trainer_arithmetic():
     assert block.LORA_ROUND[0] == "trainer"
     wide = [(out[f"lora.w40.{m}"], out[f"lora_g.w40.{m}"]) for m in block.LORA_ROUNDS]
     assert not mx.array_equal(wide[0][0], wide[1][0]).item() and not mx.array_equal(wide[0][1], wide[1][1]).item()
+
+
+def test_v2_compare_reads_a_sushi_fixture_against_the_trainer_dump(tmp_path):
+    import loop_v2_compare as C
+    g = np.random.default_rng(0)
+    vocab, n = 50, 6
+    tr = g.standard_normal((n, vocab)).astype(np.float32)
+    (tmp_path / "dump" / "T2").mkdir(parents=True)
+    tr.tofile(tmp_path / "dump" / "T2" / "row-a.f32")
+    (tmp_path / "dump" / "meta.json").write_text(json.dumps({"vocab": vocab}))
+    fx = tmp_path / "fx"
+    (fx / "prompts" / "00_row-a").mkdir(parents=True)
+    (fx / "baseline.json").write_text(json.dumps({"prompts": [{"id": "row-a", "dir": "prompts/00_row-a"}]}))
+    tr.tofile(fx / "prompts" / "00_row-a" / "logits.f32")
+    same = C.compare(tmp_path / "dump", 2, fx)
+    assert same["positions"] == n and same["top1"] == 1.0 and abs(same["kld_mean"]) < 1e-12
+    moved = tr.copy()
+    moved[:, 0] += 5.0
+    moved.tofile(fx / "prompts" / "00_row-a" / "logits.f32")
+    assert C.compare(tmp_path / "dump", 2, fx)["kld_mean"] > 0.01
