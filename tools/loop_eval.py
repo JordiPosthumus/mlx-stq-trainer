@@ -8,10 +8,16 @@ Arms (repeat --arm NAME=SPEC):
   adapter:<dir>           an exported adapter (ckpt/step-N or its adapter/ dir), one pass       (B20 control)
   loop:<ckpt dir>[@T]     adapter + ckpt/step-N/loop at depth T (default: the trained passes)   (B20 + loop)
                           @1 = the loop arm's adapter without the extra pass (ablation)
+  loop0:<ckpt dir>[@T]    the same checkpoint with every entry gate at 0 (LP.zero_loop): at T >= 2 the trained
+                          core + coda LoRA without the looped state. loop vs loop0 at the same T is the loop's own
+                          contribution, paired on the same items and the same adapters (the low-variance read).
 Per item: choice -> correct (gold letter has the highest log-prob of A-D), margin; greedy -> exact (every gold token
-and the EOS is the argmax), answer_exact (the answer tokens only), nll; nll -> mean NLL. Paired comparisons of every
-arm against base and against --control: wins / losses with an exact two-sided sign test, mean NLL delta with a paired
-sign-flip p (10k permutations, seeded).
+and the EOS is the argmax), answer_exact (the answer tokens only), nll; nll -> mean NLL; stop -> mean log P(stop_id)
+over a reasoning prefix that does NOT stop there (higher = more early-</think> risk), plus the prefix NLL. Paired
+comparisons of every arm against base and against --control: wins / losses with an exact two-sided sign test, mean NLL
+(and stop log-prob) delta with a paired sign-flip p (10k permutations, seeded).
+Results are cached per arm with a provenance sidecar (arm spec, checkpoint sha256, depth, items sha256) and reused only
+on an exact match (review 2026-11-27: a rerun into the same --out used to return the previous checkpoint's numbers).
 
   MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-eval -- python tools/loop_eval.py --pack <view> \
       --entries <eval entries root> --items evalset/items.jsonl --out runs/loop-eval \
@@ -48,8 +54,8 @@ def parse_arm(text):
     kind, _, rest = spec.partition(":")
     if kind == "base":
         return {"name": name, "kind": "base"}
-    if kind not in ("adapter", "loop") or not rest:
-        raise SystemExit(f"--arm {text!r}: base | adapter:<dir> | loop:<ckpt dir>[@T]")
+    if kind not in ("adapter", "loop", "loop0") or not rest:
+        raise SystemExit(f"--arm {text!r}: base | adapter:<dir> | loop:<ckpt dir>[@T] | loop0:<ckpt dir>[@T]")
     path, _, depth = rest.partition("@")
     return {"name": name, "kind": kind, "path": path, "T": int(depth) if depth else None}
 
@@ -91,7 +97,7 @@ def head_scores(model, h, pre, item, chunk=32):
     ls = int(item["loss_start"])
     hidden = final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])[ls - 1:s]
     targets = np.asarray(ids[ls:], np.int64)
-    lp, am, cand = [], [], None
+    lp, am, cand, stp = [], [], None, []
     for c0 in range(0, hidden.shape[0], chunk):
         x = hidden[c0:c0 + chunk]
         logits = (x.astype(mx.bfloat16) @ model.head.T).astype(mx.float32)  # suffix._chunk_logits arithmetic
@@ -101,6 +107,10 @@ def head_scores(model, h, pre, item, chunk=32):
         a = mx.argmax(logits, axis=-1)
         if c0 == 0 and item["kind"] == "choice":
             cand = np.array(logits[0, mx.array(item["candidates"])] - lse[0], np.float64)
+        if item["kind"] == "stop":
+            sl = logits[:, int(item["stop_id"])] - lse
+            mx.eval(sl)
+            stp.append(np.array(sl, np.float64))
         mx.eval(tl, a)
         lp.append(np.array(tl, np.float64))
         am.append(np.array(a, np.int64))
@@ -115,7 +125,23 @@ def head_scores(model, h, pre, item, chunk=32):
         hit = am == targets
         na = int(item.get("answer_tokens", len(targets) - 1))
         out.update(exact=bool(hit.all()), answer_exact=bool(hit[:na].all()), first_token_hit=bool(hit[0]))
+    elif item["kind"] == "stop":
+        sl = np.concatenate(stp)
+        out.update(stop_logp=float(sl.mean()), stop_logp_max=float(sl.max()), stop_logp_last=float(sl[-1]),
+                   stop_argmax=int(np.sum(am == int(item["stop_id"]))))
     return out
+
+
+def arm_identity(arm, items_sha256):
+    """What an arm's cached results must match to be reused: the arm spec, the scored checkpoint's sha256 and the
+    items. Changing a path, a depth, loop vs loop0, the checkpoint's contents or the item set forces a recompute."""
+    ident = {"arm": {k: arm.get(k) for k in ("kind", "path", "T")}, "items_sha256": items_sha256}
+    if arm["kind"] in ("loop", "loop0"):
+        ident["loop_sha256"] = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())["loop_sha256"]
+    if arm["kind"] != "base" and (adapter_dir(arm["path"]) / "adapter_config.json").exists():
+        ident["adapter_sha256"] = json.loads((adapter_dir(arm["path"]) / "adapter_config.json").read_text())[
+            "adapter_sha256"]
+    return ident
 
 
 def run_arm(model, arm, items, rows, batch, log):
@@ -132,7 +158,7 @@ def run_arm(model, arm, items, rows, batch, log):
             lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
             scale = float(lcfg.get("training", {}).get("cfg", {}).get("scale", 2.0))
         model.passes = 1
-        if arm["kind"] == "loop":
+        if arm["kind"] in ("loop", "loop0"):
             spec, loop = LP.load_loop(Path(arm["path"]) / "loop", block.SITES)
             if spec.core != model.spec.core:
                 raise SystemExit(f"arm {arm['name']}: core {spec.core} != the model's {model.spec.core}")
@@ -140,6 +166,10 @@ def run_arm(model, arm, items, rows, batch, log):
             model.set_loop(loop)
             lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
             model.control = bool(lcfg.get("training", {}).get("cfg", {}).get("control", False))
+            if arm["kind"] == "loop0":
+                if model.control:
+                    raise SystemExit(f"arm {arm['name']}: loop0 of a --control checkpoint is meaningless (no entries)")
+                model.set_loop(LP.zero_loop(loop))
             model.passes = 1 if model.control else int(arm["T"] or spec.passes)
     out, t0 = [], time.perf_counter()
     for b0 in range(0, len(items), batch):
@@ -183,6 +213,8 @@ def summarize(results, arms, control):
             d = {"n": len(rs), "nll": float(np.mean([r["nll"] for r in rs]))}
             if rs and rs[0]["kind"] == "choice":
                 d["acc"] = float(np.mean([r["correct"] for r in rs]))
+            if rs and rs[0]["kind"] == "stop":
+                d["stop_logp"] = float(np.mean([r["stop_logp"] for r in rs]))
             if rs and rs[0]["kind"] == "greedy":
                 d["exact"] = float(np.mean([r["exact"] for r in rs]))
                 d["answer_exact"] = float(np.mean([r["answer_exact"] for r in rs]))
@@ -207,6 +239,9 @@ def summarize(results, arms, control):
                 dn = [by[a][i]["nll"] - by[ref][i]["nll"] for i in ids]
                 rec.update(nll_delta=float(np.mean(dn)) if dn else 0.0, nll_improved=int(sum(x < 0 for x in dn)),
                            p_nll=signflip_p(dn))
+                if kind == "stop":
+                    ds = [by[a][i]["stop_logp"] - by[ref][i]["stop_logp"] for i in ids]
+                    rec.update(stop_logp_delta=float(np.mean(ds)), p_stop=signflip_p(ds))
                 summ["paired"][key][t] = rec
     return summ
 
@@ -239,28 +274,36 @@ def main():
         raise SystemExit(f"{len(missing)} items have no cached entry (first {missing[:5]}); run the producer first")
     rows = [{"entry": idx[T.tokens_hex(it["input_ids"][:-1])], "input_ids": it["input_ids"],
              "loss_start": it["loss_start"], "i": k} for k, it in enumerate(items)]
-    first_loop = next((x for x in arms if x["kind"] == "loop"), None)
+    first_loop = next((x for x in arms if x["kind"] in ("loop", "loop0")), None)
     spec = LP.load_loop(Path(first_loop["path"]) / "loop", block.SITES)[0] if first_loop else LP.LoopSpec(28, 36)
     t0 = time.perf_counter()
     model = LP.LoopModel(a.pack, spec, layers=LAYERS, boundary=20, frozen_spec_layers=(20,))
     log({"event": "loaded", "s": round(time.perf_counter() - t0, 1), "items": len(items), "arms": names})
     results = {}
+    items_sha = T.file_sha256(a.items)
     for arm in arms:
         f = out / f"results-{arm['name']}.jsonl"
-        if f.exists():  # resumable per arm
+        fm = out / f"results-{arm['name']}.meta.json"
+        ident = arm_identity(arm, items_sha)
+        ident["limit"] = a.limit
+        if f.exists() and fm.exists() and json.loads(fm.read_text()) == ident:  # resumable per arm, same provenance
             results[arm["name"]] = [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
             if len(results[arm["name"]]) == len(items):
                 log({"arm": arm["name"], "reused": str(f)})
                 continue
+        elif f.exists():
+            log({"arm": arm["name"], "stale": str(f), "recomputing": "provenance differs or missing"})
         t1 = time.perf_counter()
         res = run_arm(model, arm, items, rows, a.batch, log)
+        fm.unlink(missing_ok=True)
         f.write_text("".join(json.dumps(r) + "\n" for r in res))
+        fm.write_text(json.dumps(ident) + "\n")
         results[arm["name"]] = res
         log({"arm": arm["name"], "done": len(res), "s": round(time.perf_counter() - t1, 1),
              "peak_gib": mx.get_peak_memory() / 2**30})
     summ = summarize(results, names, a.control)
     summ["arms_spec"] = arms
-    summ["items"] = {"path": a.items, "sha256": T.file_sha256(a.items), "n": len(items)}
+    summ["items"] = {"path": a.items, "sha256": items_sha, "n": len(items)}
     (out / "summary.json").write_text(json.dumps(summ, indent=1) + "\n")
     for name, s in summ["arms"].items():
         print(name, json.dumps(s))

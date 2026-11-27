@@ -20,7 +20,7 @@ Section 4 is the first thing to run.
 | Short traces compressed `<think>` and caused early `</think>` (v3: GPQA -4.6 pp, HumanEvalFix -6.1 pp) | Effort tag set by reasoning **token** count (`dsv41_chat`). `--stop-ce-mask-below` drops CE on `</think>` for short traces. `--lam-stop` adds the one-sided `</think>` guard |
 | Drop over-long rows; don't truncate mid-answer (v3) | `loop_data_build.py` drops them, and falls back to the direct answer when the reasoning doesn't fit |
 | Verify data; don't trust in-distribution evals (v2's 100/100 came from the training generator) | `--verified-ids`, `--exclude <eval items>`, public-task reads, and **`--control`**: the same LoRA and data trained at T = 1 with no loop. Looped Qwen never ran this control, so this is the first run that separates "loop" from "adapter fit" |
-| Gate/mixer lr 1e-4, LoRA lr 3e-5, AdamW wd 0.01 except gates, 5% warmup then cosine to 0.1 (v2) | Defaults. Clipping is per group (LoRA vs loop) |
+| Gate/mixer lr 1e-4, LoRA lr 3e-5, AdamW wd 0.01 except gates, 5% warmup then cosine to 0.1 (v2) | Mixers 1e-4, LoRA 3e-5, but the gates train at `--lr × --gate-lr-mult` (default 20). Adam moves a zero-init gate by at most Σ lr_t, about 0.017 after 300 steps at 1e-4; Qwen v2's gates sat at that ceiling (absmax 0.0225 at step 600 of a 0.033 budget). At 1× the loop arm is the control in all but name. Clipping is per group (LoRA vs loop) |
 | Estimate from 10 real steps, p90 × 1.15 (v3 estimation postmortem: 2.3× overrun) | `--time-steps 10` writes `timing.json` with the projection |
 | Exact resume (v3 auto-resume) | Checkpoints hold the loop params, Adam state and step. Data order and depth draws come from (seed, step). The resume test checks bit-exactness |
 
@@ -93,7 +93,13 @@ tools/with_gpu_lock.sh loop-sft-ctl -- python tools/loop_sft_train.py --pack $VI
 ```
 
 - **Logs** (`log.jsonl`): each step records the sampled depths, CE, KL, the stop penalty, grad norm and the entry gate magnitudes. Every `--val-every` steps a `val` line records held-out NLL at T = 1..max. T = 1 must stay constant: it is the stock model.
-- **Watch the gates.** If `entry.p1.gs_absmax` is still near 0 by step 100, the loop isn't being used. Raise `--lr`, as with B20's `--loop-lr-mult`.
+- **Watch what the loop contributes, not the gate size.** Adam noise alone moves `gs_absmax` by a few 1e-3, so it cannot
+  tell "unused" from "budget-limited". Each loop-arm `val` line also records `nll_by_T_gates0` (the same model with the gates
+  at 0: the trained LoRA without the looped state) and `loop_gain_by_T` = gates0 − trained. **Pre-registered rule:**
+  `loop_gain_by_T["2"]` ≥ 0.01 nats/token by step 100, else stop: the control is not needed. Step lines also carry
+  `gate_budget` (Σ gate lr so far) and `entry.pN.gs_budget_frac` (≈1: pushed one way every step; ≈0: unused), plus
+  `grad_norm_entry` / `grad_norm_lora`.
+- **Resume** refuses a checkpoint whose config (e.g. `--control`, `--steps`, `--seed`, lrs) or training rows differ.
 - **Resume:** `--resume runs/loop-sft/ckpt/step-NNNNNN`.
 
 ## 6. Read it
@@ -105,12 +111,19 @@ python tools/loop_eval.py --pack $VIEW --entries evalset/entries --items evalset
   --arm loop_T3=loop:runs/loop-sft/ckpt/step-000600@3 --arm loop_T4=loop:runs/loop-sft/ckpt/step-000600@4
 ```
 
-- **`loop_T1`** must equal `base` exactly. Anything else is a bug.
+- **`loop_T1`** must equal `base` exactly. Anything else is a bug (in stem mode this is structural: T = 1 reads no trained tensor).
+- **`loop0:<ckpt>@T`** scores the same checkpoint with its gates at 0. `loop_T2` vs `loop0_T2` (pass `--control loop0_T2`, or
+  read `loop_T2_vs_loop0_T2`) isolates the loop from the adapters on the same items: the cleanest read.
+- Results are cached per arm with a provenance sidecar and recomputed when the checkpoint, depth or items change.
 - **The loop helps** if `loop_T2`/`loop_T3` beat **`ctl`**, not just base, with a paired p. The control absorbs the "adapters fit the data" effect that inflated looped Qwen v2's in-distribution scores.
 - **Depth:** `loop_T3`/`loop_T4` vs `loop_T2` shows whether depth pays here, as it did on AIME/LCB for Qwen v3.
 
 ## 7. Caveats
 
-- **Pack revision 1.0.** Entries and references are revision 1.0. sushi's current pack is revision 2.0 (pair-major experts; see LOOP_B20.md section 8).
+- **Pack revision 2.0.** The trainer (`exl3_mlx/pair_major.py` via `stq.st_header`/`st_read`) and the producer
+  (`tools/prefix/pair_major_swap.py`, a runtime patch of the pinned spec) read pair-major `trellis_pm` experts in pack order.
+  All 492 routed trellis tensors of 2.0 un-permute byte-identical to 1.0's; 2.0 re-fits routed suh/svh, attn_sink, q_norm
+  and the final norm, so outputs differ and 1.0 entries must not be mixed with 2.0 (the entry binding hashes every shard
+  header, so they cannot be).
 - **Teacher-forced reads only.** Looped Qwen's real verdicts came from generation on public benchmarks. A DeepSeek equivalent needs a looped decoder. Qwen got one by patching mlx-serve (`patches/mlx-serve-looped-qwen38/looped.zig`), and sushi is an mlx-serve fork, so the same route through its MLX path (`for (0..layers) passLayer`) is the likely next step.
 - **Short rows.** Rows are at most about 2k tokens because entries cost about 45 KB per token. That favours direct and low-effort rows, which is where looped Qwen v3 turned direct-mode regressions into wins once KL-on-all was on. Its long-reasoning failure mode (early `</think>` at xhigh) is the risk to watch when thinking rows are added.

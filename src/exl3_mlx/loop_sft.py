@@ -13,12 +13,17 @@ Per optimizer step (looped-Qwen v2/v3 recipe, the defaults of SFTConfig):
     </think> target of a thinking row whose reasoning is shorter than that many tokens (v3: short traces taught early
     stopping);
   - the T=1 teacher is free: s_0 through the frozen coda (LoopModel.teacher_states);
-  - AdamW: entry gates gs/gm at lr without decay, entry mixer A/B at lr with wd, core/coda LoRA at lora_lr with wd;
-    linear warmup + cosine to min_lr_ratio; clip 1.0 per group (LoRA vs loop never rescale each other).
-Data order and depth draws derive from (seed, step), so a resumed run replays exactly.
+  - AdamW: entry gates gs/gm at lr * gate_lr_mult without decay, entry mixer A/B at lr with wd, core/coda LoRA at
+    lora_lr with wd; linear warmup + cosine to min_lr_ratio; clip 1.0 per group (LoRA vs loop never rescale each other).
+    Adam moves a parameter by about its lr per step, so a zero-init gate can reach at most sum_t lr_t: at lr 1e-4 that
+    is ~0.017 after 300 steps (tanh blends < 2 % of the looped state in) and the loop arm stays the control in all
+    but name. gate_lr_mult (default 20) lifts that ceiling to ~0.33 / ~0.66 at 300 / 600 steps (review 2026-11-27).
+Data order and depth draws derive from (seed, step), so a resumed run replays exactly; a resume with another config
+or other training rows is refused.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -42,6 +47,7 @@ class SFTConfig:
     t2_prob: float = 0.65
     ret_frac: float = 0.25
     lr: float = 1e-4
+    gate_lr_mult: float = 20.0  # entry gates gs / gm train at lr * gate_lr_mult (see the module doc)
     lora_lr: float = 3e-5
     wd: float = 0.01
     warmup_frac: float = 0.05
@@ -73,9 +79,29 @@ def sample_depth(rng, max_train_passes, t2_prob):
 
 
 def lr_groups(cfg, mult):
-    lr_of = lambda k: (cfg.lr if k.startswith("loop.entry.") else cfg.lora_lr) * mult  # noqa: E731
+    def lr_of(k):
+        if LP.is_gate_key(k):
+            return cfg.lr * cfg.gate_lr_mult * mult
+        return (cfg.lr if k.startswith("loop.entry.") else cfg.lora_lr) * mult
     wd_of = lambda k: 0.0 if LP.is_gate_key(k) else cfg.wd  # noqa: E731
     return lr_of, wd_of
+
+
+def gate_budget(cfg, steps_done):
+    """sum of the gate lr over the first `steps_done` optimizer steps: the most an Adam-trained zero-init gate can have
+    moved. gs_mean_abs / gate_budget near 1 = the gate pushed one way every step; near 0 = it is not being used."""
+    return sum(LP.cosine_lr(s, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio) for s in range(steps_done)) \
+        * cfg.lr * cfg.gate_lr_mult
+
+
+def rows_digest(sup, ret):
+    """sha256 of the training rows (ids, loss start, kind, </think> position) in order: a resume must see the same."""
+    h = hashlib.sha256()
+    for tag, rows in (("sup", sup), ("ret", ret)):
+        for r in rows:
+            h.update(json.dumps([tag, [int(x) for x in r["input_ids"]], int(r["loss_start"]), r.get("kind", "sup"),
+                                 r.get("think_end")]).encode())
+    return h.hexdigest()
 
 
 class LoopSFT:
@@ -96,6 +122,7 @@ class LoopSFT:
         self.opt = T.new_opt(LP.loop_to_tensors(model.loop))
         self.step = 0
         self.stop_id = getattr(model, "stop_id", None)
+        self.rows_digest = rows_digest(self.sup, self.ret)
 
     # ---- data order (deterministic in (seed, step))
     def _perm(self, n, epoch, salt):
@@ -170,6 +197,9 @@ class LoopSFT:
         mult = LP.cosine_lr(self.step, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio)
         lr_of, wd_of = lr_groups(cfg, mult)
         params = LP.loop_to_tensors(m.loop)
+        sq = {"entry": 0.0, "lora": 0.0}
+        for k, v in acc.items():
+            sq["entry" if k.startswith("loop.entry.") else "lora"] += float(np.sum((v / cfg.rows_per_step) ** 2))
         new, self.opt, st = LP.clip_and_adam_groups(params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of,
                                                     group_of=lambda k: "gate" if k.startswith("loop.entry.") else "lora",
                                                     wd_of=wd_of, clip=cfg.clip)
@@ -181,8 +211,13 @@ class LoopSFT:
                "ce": float(np.mean([x["ce"] for x in sup])) if sup else None,
                "kl": float(np.mean([x["kl"] for x in metrics])), "stop": float(np.mean([x["stop"] for x in metrics])),
                "rows": len(metrics), "ret_rows": len(metrics) - len(sup), "tokens": sum(x["tokens"] for x in metrics),
-               "grad_norm": st["grad_norm"], "t_step_s": time.perf_counter() - t0,
+               "grad_norm": st["grad_norm"], "grad_norm_entry": math.sqrt(sq["entry"]),
+               "grad_norm_lora": math.sqrt(sq["lora"]), "t_step_s": time.perf_counter() - t0,
                "peak_gb": mx.get_peak_memory() / 1e9, "entry": LP.entry_stats(m.loop)}
+        budget = gate_budget(cfg, self.step)
+        rec["gate_budget"] = budget
+        for e in rec["entry"].values():
+            e["gs_budget_frac"] = e["gs_mean_abs"] / budget if budget > 0 else None
         return rec
 
     # ---- checkpoints
@@ -194,7 +229,7 @@ class LoopSFT:
         osha = T.save_tensors(opt_t, d / "optimizer.safetensors")
         (d / "state.json").write_text(json.dumps({"step": self.step, "adam_t": self.opt["t"],
                                                   "optimizer_sha256": osha, "cfg": asdict(self.cfg),
-                                                  **(extra or {})}, indent=1) + "\n")
+                                                  "rows_digest": self.rows_digest, **(extra or {})}, indent=1) + "\n")
         return d
 
     def load(self, ckpt):
@@ -205,6 +240,13 @@ class LoopSFT:
         spec, loop = LP.load_loop(d / "loop")
         if spec != self.m.spec:
             raise ValueError(f"{d}: loop spec {spec} != {self.m.spec}")
+        saved, now = st.get("cfg") or {}, asdict(self.cfg)
+        diff = {k: (saved.get(k), now.get(k)) for k in sorted(set(saved) | set(now)) if saved.get(k) != now.get(k)}
+        if diff:  # e.g. the control resumed without --control would silently train a hybrid
+            raise ValueError(f"{d}: resume config differs from the checkpoint's (saved, now): {diff}")
+        if st.get("rows_digest") != self.rows_digest:
+            raise ValueError(f"{d}: resume rows differ from the checkpoint's (rows_digest {st.get('rows_digest')} != "
+                             f"{self.rows_digest}): same rows files, --val-rows and order are required")
         self.m.set_loop(loop)
         ot = T.load_tensors(d / "optimizer.safetensors")
         keys = set(LP.loop_to_tensors(loop))
@@ -222,18 +264,26 @@ class LoopSFT:
                 self.log({"event": "ckpt", "step": self.step, "dir": str(self.save())})
 
 
-def val_nll(model, rows, depths, scale=2.0, batch=2):
-    """Mean supervised NLL of held-out rows at each depth (T = 1 is the stock model in stem mode)."""
+def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False):
+    """Mean supervised NLL of held-out rows at each depth (T = 1 is the stock model in stem mode). zero_gates: the same
+    model with every entry gate at 0 (LP.zero_loop) - the within-run ablation: at T >= 2 it is the trained core + coda
+    LoRA without the looped state, so nll(gates 0) - nll(trained) is what the loop itself contributes."""
     out, none = {}, {L: {} for L in model.layers}
-    keep = model.passes
-    for t in depths:
-        model.passes = t
-        vals = []
-        for b0 in range(0, len(rows), batch):
-            for lp in model.logprobs_batched(rows[b0:b0 + batch], none, scale):
-                vals.append(float(-np.mean(np.asarray(lp, np.float64))))
-        out[int(t)] = float(np.mean(vals)) if vals else None
-    model.passes = keep
+    keep, keep_loop = model.passes, model.loop
+    if zero_gates:
+        model.set_loop(LP.zero_loop(keep_loop))
+    try:
+        for t in depths:
+            model.passes = t
+            vals = []
+            for b0 in range(0, len(rows), batch):
+                for lp in model.logprobs_batched(rows[b0:b0 + batch], none, scale):
+                    vals.append(float(-np.mean(np.asarray(lp, np.float64))))
+            out[int(t)] = float(np.mean(vals)) if vals else None
+    finally:
+        model.passes = keep
+        if zero_gates:
+            model.set_loop(keep_loop)
     return out
 
 

@@ -86,3 +86,47 @@ def test_parse_arm():
     assert LE.parse_arm("c=adapter:runs/y")["T"] is None
     with pytest.raises(SystemExit):
         LE.parse_arm("nope")
+
+
+def test_parse_arm_loop0():
+    a = LE.parse_arm("z=loop0:runs/x/ckpt/step-000300@2")
+    assert a["kind"] == "loop0" and a["T"] == 2
+
+
+def test_stop_item_scores_the_stop_token_logprob():
+    m = _model(passes=2)
+    m.set_loop(LP.init_loop(m.spec, _all_lora(m), D))
+    m.passes = 1
+    g = np.random.default_rng(5)
+    ids = [int(x) for x in g.integers(0, V, 25)]
+    item = {"id": "s0", "task": "think_stop", "kind": "stop", "input_ids": ids, "loss_start": 10, "stop_id": 7}
+    row = {"entry": 900, "input_ids": ids, "loss_start": 10, "i": 0}
+    hs, pres = m.final_states([row], {L: {} for L in m.layers}, 2.0)
+    sc = LE.head_scores(m, hs[0], pres[0], item)
+    hidden = final_collapse(hs[0], pres[0], m.norm, m.cfg["rms_norm_eps"])
+    logits = np.array((hidden[9:24].astype(mx.bfloat16) @ m.head.T).astype(mx.float32), np.float64)
+    lse = np.log(np.exp(logits - logits.max(-1, keepdims=True)).sum(-1)) + logits.max(-1)
+    want = logits[:, 7] - lse
+    assert sc["stop_logp"] == pytest.approx(float(want.mean()), abs=1e-4)
+    assert sc["stop_logp_last"] == pytest.approx(float(want[-1]), abs=1e-4)
+    s = LE.summarize({"a": [sc], "base": [dict(sc, stop_logp=sc["stop_logp"] - 1.0)]}, ["base", "a"], None)
+    assert s["arms"]["a"]["think_stop"]["stop_logp"] == pytest.approx(sc["stop_logp"])
+    assert s["paired"]["a_vs_base"]["think_stop"]["stop_logp_delta"] == pytest.approx(1.0)
+
+
+def test_arm_identity_changes_with_checkpoint_depth_and_items(tmp_path):
+    m = _model(passes=2)
+    m.set_loop(LP.init_loop(m.spec, _all_lora(m), D))
+    c1, c2 = tmp_path / "c1", tmp_path / "c2"
+    LP.save_loop(c1 / "loop", m.spec, m.loop)
+    loop = m.loop
+    loop["entry"][1]["gs"] = mx.full((4, D), 0.1, dtype=mx.float32)
+    LP.save_loop(c2 / "loop", m.spec, loop)
+    a = {"name": "x", "kind": "loop", "path": str(c1), "T": 2}
+    base = LE.arm_identity(a, "items1")
+    assert base == LE.arm_identity(dict(a), "items1")
+    assert base != LE.arm_identity(dict(a, path=str(c2)), "items1")  # another checkpoint (different loop sha)
+    assert base != LE.arm_identity(dict(a, T=3), "items1")
+    assert base != LE.arm_identity(dict(a, kind="loop0"), "items1")
+    assert base != LE.arm_identity(a, "items2")
+    assert LE.arm_identity({"name": "b", "kind": "base"}, "items1")["arm"]["kind"] == "base"

@@ -35,13 +35,14 @@ def _rows():
     return rows, ret
 
 
-def _trainer(tmp_path, **kw):
+def _trainer(tmp_path, rows=None, **kw):
     m = _model(core=(22, 24), passes=3, mode="stem")
     m.stop_id = STOP
     m.set_loop(m.new_loop())
-    sup, ret = _rows()
-    cfg = S.SFTConfig(steps=8, rows_per_step=2, rows_per_pass=2, max_train_passes=3, ret_frac=0.25, lr=3e-2,
-                      lora_lr=1e-2, kl_window=8, kl_topk=16, lam_stop=0.5, stop_ce_mask_below=10, seed=1, **kw)
+    sup, ret = rows or _rows()
+    base = dict(steps=8, rows_per_step=2, rows_per_pass=2, max_train_passes=3, ret_frac=0.25, lr=3e-2, gate_lr_mult=1.0,
+                lora_lr=1e-2, kl_window=8, kl_topk=16, lam_stop=0.5, stop_ce_mask_below=10, seed=1)
+    cfg = S.SFTConfig(**{**base, **kw})
     return S.LoopSFT(m, sup, ret, cfg, tmp_path, log=lambda r: None)
 
 
@@ -128,3 +129,53 @@ def test_control_arm_trains_at_T1_against_the_stock_teacher(tmp_path):
     assert all(set(r["depths"]) == {1} for r in recs)
     assert S.val_nll(tr2.m, tr2.sup, [1])[1] < before - 1e-3
     assert LP.entry_stats(tr2.m.loop)["p1"]["gs_absmax"] == 0  # the control never touches the entries
+
+
+def test_lr_groups_give_the_gates_their_own_rate():
+    cfg = S.SFTConfig(lr=1e-4, gate_lr_mult=20.0, lora_lr=3e-5)
+    lr_of, wd_of = S.lr_groups(cfg, 0.5)
+    assert lr_of("loop.entry.p1.gs") == pytest.approx(1e-3) and lr_of("loop.entry.p2.gm") == pytest.approx(1e-3)
+    assert lr_of("loop.entry.p1.a") == pytest.approx(5e-5) and lr_of("loop.entry.p1.b") == pytest.approx(5e-5)
+    assert lr_of("loop.core.lora.24.wq_a.a") == pytest.approx(1.5e-5)
+    assert wd_of("loop.entry.p1.gs") == 0.0 and wd_of("loop.entry.p1.a") == cfg.wd
+    assert S.SFTConfig().gate_lr_mult == 20.0  # the default lifts the Adam ceiling (review 2026-11-27)
+
+
+def test_gate_mult_opens_the_gate_at_the_real_lr_and_the_ablation_sees_it(tmp_path):
+    """At the real lr (1e-4) a 1x gate stays inside its tiny Adam budget; 20x moves it ~20x further, and the
+    gates-zeroed T=2 ablation then differs from the trained T=2 (the loop is doing something)."""
+    real = dict(lr=1e-4, lora_lr=3e-5, steps=40, lam_stop=0.0)
+    runs = {}
+    for mult in (1.0, 20.0):
+        tr = _trainer(tmp_path / f"m{mult}", gate_lr_mult=mult, **real)
+        recs = [tr.train_step() for _ in range(12)]
+        runs[mult] = (tr, recs)
+        b = recs[-1]["gate_budget"]
+        assert b == pytest.approx(S.gate_budget(tr.cfg, 12)) and b > 0
+        assert 0 < recs[-1]["entry"]["p1"]["gs_budget_frac"] <= 1.0 + 1e-6
+        assert all(r["grad_norm_entry"] > 0 and r["grad_norm_lora"] > 0 for r in recs)
+    g1 = runs[1.0][1][-1]["entry"]["p1"]["gs_absmax"]
+    g20 = runs[20.0][1][-1]["entry"]["p1"]["gs_absmax"]
+    assert g20 > 10 * g1
+    tr = runs[20.0][0]
+    trained = S.val_nll(tr.m, tr.sup, [2])[2]
+    zeroed = S.val_nll(tr.m, tr.sup, [2], zero_gates=True)[2]
+    assert abs(zeroed - trained) > 1e-6
+    assert S.val_nll(tr.m, tr.sup, [2])[2] == trained  # the ablation restored the trained gates
+    assert LP.entry_stats(tr.m.loop)["p1"]["gs_absmax"] == g20
+
+
+def test_resume_refuses_another_config_or_other_rows(tmp_path):
+    a = _trainer(tmp_path / "a", control=True)
+    a.train_step()
+    d = a.save()
+    with pytest.raises(ValueError, match="control"):
+        _trainer(tmp_path / "b").load(d)  # the control resumed without --control
+    with pytest.raises(ValueError, match="steps"):
+        _trainer(tmp_path / "c", control=True, steps=9).load(d)
+    sup, ret = _rows()
+    with pytest.raises(ValueError, match="rows differ"):
+        _trainer(tmp_path / "e", rows=(sup[1:], ret), control=True).load(d)
+    ok = _trainer(tmp_path / "f", control=True)
+    ok.load(d)
+    assert ok.step == 1

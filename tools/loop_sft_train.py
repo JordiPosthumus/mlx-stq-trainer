@@ -40,7 +40,10 @@ def parse_args(argv=None):
     ap.add_argument("--steps", type=int, default=600)
     ap.add_argument("--rows-per-step", type=int, default=2)
     ap.add_argument("--rows-per-pass", type=int, default=2)
-    ap.add_argument("--lr", type=float, default=1e-4, help="entry gates / mixers")
+    ap.add_argument("--lr", type=float, default=1e-4, help="entry mixers A/B (the gates use lr * --gate-lr-mult)")
+    ap.add_argument("--gate-lr-mult", type=float, default=20.0,
+                    help="entry gates gs/gm train at lr * this; Adam caps a zero-init gate at sum(lr_t), so at 1x the "
+                         "gate cannot pass ~0.017 in 300 steps (docs/LOOP_SFT.md)")
     ap.add_argument("--lora-lr", type=float, default=3e-5, help="core / coda LoRA")
     ap.add_argument("--wd", type=float, default=0.01)
     ap.add_argument("--lam-kl", type=float, default=0.2)
@@ -117,12 +120,15 @@ def main(argv=None):
     model = S_model(a, spec)
     cfg = S.SFTConfig(steps=a.steps, rows_per_step=a.rows_per_step, rows_per_pass=a.rows_per_pass,
                       max_train_passes=a.max_train_passes, t2_prob=a.t2_prob, ret_frac=a.ret_frac, lr=a.lr,
+                      gate_lr_mult=a.gate_lr_mult,
                       lora_lr=a.lora_lr, wd=a.wd, lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all,
                       kl_window=a.kl_window, kl_topk=a.kl_topk, lam_stop=a.lam_stop,
                       stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed, control=a.control)
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if a.resume:
         tr.load(a.resume)
+        log({"event": "resume", "step": tr.step, "from": a.resume,
+             "note": "step lines after this marker supersede earlier lines with the same step"})
     meta = {"args": vars(a), "spec": spec.to_json(), "cfg": S.asdict(cfg), "rows": {"sup": len(sup), "ret": len(ret),
             "val": len(val), "think": sum(r.get("mode") == "think" for r in sup)},
             "rows_sha256": [T.file_sha256(p) for p in a.rows], "prelude": list(model.prelude),
@@ -149,8 +155,15 @@ def main(argv=None):
         (out / "timing.json").write_text(json.dumps(est, indent=1) + "\n")
         log({"event": "timing", **est})
         return
+    def val_rec(step):
+        rec = {"event": "val", "step": step, "nll_by_T": S.val_nll(model, val, depths, a.scale)}
+        if not a.control and len(depths) > 1:  # the loop's own contribution: same model, gates at 0
+            rec["nll_by_T_gates0"] = S.val_nll(model, val, depths[1:], a.scale, zero_gates=True)
+            rec["loop_gain_by_T"] = {t: rec["nll_by_T_gates0"][t] - rec["nll_by_T"][t] for t in depths[1:]}
+        return rec
+
     if val and tr.step == 0:
-        log({"event": "val", "step": 0, "nll_by_T": S.val_nll(model, val, depths, a.scale)})
+        log(val_rec(0))
 
     def on_step(rec):
         if power is not None:
@@ -161,7 +174,7 @@ def main(argv=None):
                 log({"event": "power_stop", "step": tr.step, "reason": why, "ckpt": str(d)})
                 raise SystemExit(f"power stop: {why}")
         if val and tr.step % a.val_every == 0:
-            log({"event": "val", "step": tr.step, "nll_by_T": S.val_nll(model, val, depths, a.scale)})
+            log(val_rec(tr.step))
 
     tr.run(a.steps, ckpt_every=a.ckpt_every, on_step=on_step)
     log({"event": "end", "step": tr.step})
