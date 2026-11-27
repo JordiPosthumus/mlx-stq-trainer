@@ -41,6 +41,8 @@ workspace (`~/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge`
 | `b20-compwkv` | d70b9f7 | c1-xexp +2 | B20 arm: frozen spec L20, comp_wkv, `b20_r0_train.py`, smoke, `tools/prefix/b20/` producer driver, plus r1sft_r0_train.py (Nov 4 version) | **B20 pilot** (script sha 8f6a91d1 = this branch), b20-smoke |
 | `b20-full` | da540b7 + guide + 51a9281 + 664d827 | b20-compwkv +1 | Section-13 speedups (`--trim-tail/--stream/--offpath-reads`, default off, **all three FAILED their Nov 5 tests and were never used**), `--resume*`, `power.recharge_pause`, `b20_adapter_variants.py`. Also `tools/adoption/` (the M5 launch helpers, 51a9281) and the B20 chain drivers from prefix-work in `tools/prefix/` and `tools/prefix/b20/` (664d827). | **B20 main steps 81-224** (resume, script sha 38fef977), b20-resume-val(2) |
 | `b20-fast` | 5558c34 + guide | b20-compwkv +1 | Section-13 tree plus the exact **fastpath** speedups (`--fast-*`), `b20_fastpath_check.py`, `b20_profile_step.py`, `tests/test_b20fast.py`. **Lacks** --resume and recharge_pause. | Fastpath and profile measurements only. Never used for a training run. |
+| `repair-rt-m5` | db2bb76 | b20-full +1 | b20-full + the repair-trajectory SFT (`--objective sft_full`, PREREG_RT, `tests/test_rt_sft_full.py`; = the plain copy `mlx-stq-trainer-repair-m5`) | none yet |
+| `repair-rt-m5-fast` | repair-rt-m5 +1 | repair-rt-m5 | The repair-pilot trainer: b20-fast's exact `--fast-*` items (no group_rows, no fp16/bf16 GEMM, no probe), `--lora-round {trainer,sushi}`, `tools/rt_fastpath_check.py` + `tools/rt_fastpath_driver.sh`, `tests/test_rt_fast.py`. See section 9. | none yet (M5 exactness check not run) |
 
 | `b20-main-s1-80` | cc3f5fa | b20-compwkv +1 | The exact tree that ran **B20 main steps 1-80**: Studio `mlx-stq-trainer-b20full`, before the resume patch | **B20 main steps 1-80** (script sha c4ee5e4a) |
 | `r1sft-nov2` | 83bb7d2 | 272ddb6 (round1-sft) +1 | The Nov 2 `r1sft_r0_train.py` and `test_r1sft.py` from M5 `tree-r1sft` | **r1-pilot, r1-A, r1-B, r1-C** (script sha 4643a458) |
@@ -128,7 +130,7 @@ the M5 under `adoption/r0_launch.sh`, and are launched from the Studio by `tools
 |---|---|---|
 | `tools/r0_train.py` | Generic round trainer (R0 / R0b / C1) | `--pack --entries --data --val --summary --init --out`, `--objective {gaw,ipo_code,sft}`, `--round0`/`--round0b` presets, `--sites`, `--rank --alpha --lr --seed --data-seed`, `--groups-per-step --rows-per-pass`, `--ref-dir` (reuse step-0 refs only on the same chip class and entry sha), `--train-bindings --val-binding --producer`, `--capacity --expert-select` (C1), `--mlx-cache-limit-gb`, `--no-power-check` |
 | `tools/r1sft_r0_train.py` | R1 code-span SFT arms | `--arm --data-sha --heldout-data --heldout-groups --row-cap` |
-| `tools/b20_r0_train.py` | B20 trainer (boundary 20, sft_diff) | `--arm --data --data-sha --s-ho --ddiff-probe --read-batch 2 --comp-wkv --init`, `--pilot` (16 steps) / `--smoke --max-steps N`. On b20-full: `--resume <ckpt/step-N> --resume-run <run dir> [--resume-validate-steps K]`. Off and failed: `--trim-tail --stream --offpath-reads`. On b20-fast only: `--fast-prefetch --fast-lazy-decode --fast-expert-f32 --fast-rpp 4 --fast-spec-batch --fast-compile` (exact), `--fast-group-rows` (FAILED), `--fast-expert-cache-gb` (slower) |
+| `tools/b20_r0_train.py` | B20 trainer (boundary 20, sft_diff) | `--arm --data --data-sha --s-ho --ddiff-probe --read-batch 2 --comp-wkv --init`, `--pilot` (16 steps) / `--smoke --max-steps N`. On b20-full: `--resume <ckpt/step-N> --resume-run <run dir> [--resume-validate-steps K]`. Off and failed: `--trim-tail --stream --offpath-reads`. On b20-fast: `--fast-prefetch --fast-lazy-decode --fast-expert-f32 --fast-rpp 4 --fast-spec-batch --fast-compile` (exact), `--fast-group-rows` (FAILED), `--fast-expert-cache-gb` (slower). On repair-rt-m5-fast: the exact `--fast-*` set (with resume / recharge_pause) and `--lora-round {trainer,sushi}` (section 9) |
 | `tools/b20_smoke.sh`, `b20_smoke_check.py` | B20 GPU smoke: L20 state, one step, batched-read parity | env paths |
 | `tools/b20_offpath_read.py`, `b20_compare_reads.py`, `b20_trim_check.py` | Section-13 test tools (all FAILED, see section 6) | |
 | `tools/b20_adapter_variants.py` | Ablation adapters from a trained B20 adapter | `--mode site8/comp/zero21_35/nocomp/scale16`, `--strip-comp-init` |
@@ -227,7 +229,8 @@ PYTHONPATH=src ~/experiments/mlx-stq-trainer/.venv/bin/python -m pytest -q -p no
 | `-m gpu` tests (test_stq, test_backward_chain, test_block_chain_fd, test_hc_gate_vs_refs, test_suffix_vs_spec, prefix/test_rope_r0_spec, test_engram_hash_spec, ...) | Metal plus the real pack (`KFORGE_PACK`, `STQ_PACK`, `KFORGE_REFS`, `DSV41_SPEC`). Run only through `tools/gpu_test.sh` (gpu-lock). | not run here |
 | test_power, test_run_guard, test_r0_*, test_c1_*, test_r1sft, test_xexp* | CPU | |
 | `tools/test_with_gpu_lock.sh` | private lock dir, safe | |
-| `test_rt_sft_full.py` | only in the repair plain copies | |
+| `test_rt_sft_full.py` | CPU (FakeB20); in git on repair-rt-m5 and repair-rt-m5-fast | |
+| `test_rt_fast.py` (repair-rt-m5-fast) | CPU only (`PYTHONPATH=src`; imports test_block_synthetic, test_b20_sft_diff, test_rt_sft_full) | 43 passed (2026-11-07, Studio); with the CPU set above + power/run_guard/r0_*/c1_*/r1sft/xexp*: 266 passed, 2 skipped (db2bb76: 223 passed, 2 skipped) |
 
 The fastpath exactness claims rest on the M5 GPU run (B20_FASTPATH), not on the CPU tests. `--resume` and
 `recharge_pause` were validated by a real resume (re-run steps matched bit-for-bit), but no unit test covers them.
@@ -265,3 +268,54 @@ The fastpath exactness claims rest on the M5 GPU run (B20_FASTPATH), not on the 
   section 4). `tools/sync_to_host.sh` writes BUILD_STAMP.json only from a git tree.
 - **Branch staleness.** The B20 branches do not contain main's last 20 prefix commits (r0_cachelimit,
   delete_verified_entries, check_frozen_coverage, moved_elsewhere). Producer work belongs on main.
+
+## 9. repair-rt-m5-fast: the repair-pilot trainer (2026-11-07)
+
+**Fast path.** b20-fast's exact items, ported onto the resume-capable repair tree: `--fast-rpp 4`, `--fast-prefetch N`,
+`--fast-lazy-decode`, `--fast-expert-f32`, `--fast-expert-cache-gb G`, `--fast-spec-batch`, `--fast-compile`. All default
+OFF; an all-off run is op for op the repair-rt-m5 code and writes the same run.json (OFF flags and the default rounding are
+left out of `args`; `fast` / `lora_round` appear only when set). Not ported: `--fast-group-rows` (routes differed on the
+GPU), the fp16/bf16 GEMM variants (not exact), the GEMM probe and `b20_profile_step.py`. Section-13 trim/stream/offpath
+stay refused for the RT variant. spec_batch is tested with and without comp_wkv (the pilot has none). The exactness in the
+B20 config is B20_FASTPATH (M5 GPU); for the pilot config it is **not yet measured**.
+
+**LoRA rounding.** `--lora-round trainer` (default) is the spec LoRALinear, `(base_f32 + scale z).astype(x.dtype)`.
+`--lora-round sushi` makes every LoRA site's forward value what sushi serves (`dsv41_model.zig` loraAdd / loraAddZ):
+`base_f32.astype(x.dtype) + (scale z).astype(x.dtype)`, so for bf16 x a delta below half a bf16 ulp of the base is
+dropped. The switch is `block.set_lora_round` inside `block.lora_apply`, the one place every trainer LoRA product lives
+(site(), grouped wo_a, the comp_wkv hook and comp_tail; a test scans the trainer's modules for any other `(x @ a) @ b`).
+The backward is unchanged (astype passes the cotangent through), so sushi-mode grads equal the trainer-mode VJP for the
+same cotangent. B = 0 gives the same bits in both modes, so scale-0 references (`--ref-dir`) stay valid. A sushi run
+records `lora_round` in run.json and every ckpt state.json; `--resume` refuses a mode that differs from the original run.
+
+**Pilot variant RT1-P (2026-11-07).** PREREG_RT `variant_lora` registers the q+o pilot: `--objective sft_full --variant
+RT1-P --lr 5e-5` = wq_a, wq_b, wo_b of layers 21-39, rank 16, alpha 32 (scale 2), no shexp, no comp_wkv (--comp-wkv is
+refused), every other PREREG_RT item shared (gps 4, rpp 2, seeds 1031, 2 epochs, ckpts 0.5/1/1.5/2, reads at epochs 1/2,
+rt_judged). `lora_cfg(a)` is the one place sites / rank / alpha are chosen (init, scale, check_rank, exported
+adapter_config via `_CkArgs`); B20, RT1-Q and RT1-KV keep the 8-site r64/a128 values. run.json `rt` records rank/alpha.
+A resume from a checkpoint of another variant is refused (init_sha256). Tests: tests/test_rt_sft_full.py `rt1p`.
+
+**Exactness check (M5, not run).** `tools/rt_fastpath_check.py` runs one step's `step_grads` on the first ROWS (4) groups
+of the RT data permutation, pilot config, synthetic adapter (init_lora A, B ~ N(0, 2e-3); or `ADAPTER=<dir>`), and
+compares OFF vs OFF, then the B20 combined set (`rpp 4, prefetch 4, lazy_decode, expert_f32, spec_batch, compile,
+expert_cache 24 GB`) vs OFF, byte for byte (per-row loss, log-probs, every grad tensor, routes, folded grads), plus an
+INFO run in trainer rounding; if combined fails it bisects item by item. Needs RT_DATA_FROZEN and RT cache entries for
+those rows. Deploy, dry-run, then run:
+
+```sh
+rsync -a --exclude .git --exclude .venv --exclude runs ~/experiments/mlx-stq-trainer-repair-rt-m5-git/ \
+  Jason-M5-MacBook.local:kforge-mlxtrainer/tree-rtfast/
+# on the M5:
+cd ~/kforge-mlxtrainer/tree-rtfast && export H=$HOME/kforge-mlxtrainer MVR=/Volumes/Mover/model-work/kforge-prefix-rt1
+PACK=$HOME/experiments/mlx-stq-trainer-cache/prefix-work/view ENTRIES=$MVR/out_m5,$MVR/out_studio \
+DATA=$H/rtdata/rt.rows.jsonl DATA_SHA=<sha from RT_DATA_FROZEN> BIND=$MVR/train_bindings_rt1.json \
+  /bin/bash tools/rt_fastpath_driver.sh                      # DRY_RUN=1 default: prints the 4 jobs
+# then the same line with DRY_RUN=0 nohup ... > $H/runs/rtfast-driver.out 2>&1 < /dev/null &
+```
+
+Estimate (scaled from B20_FASTPATH: OFF 227 s, combined 183 s for 4 rows of ~2.7k ids; repair rows ~5k ids): OFF ~6-8
+min per job, combined ~5-7 min, ~20 s job overhead; 4 jobs ~25-35 min plus gpu-lock waits (+ ~45 min if it bisects).
+Peak memory: OFF ~30-40 GB; combined ~70-85 GB (rpp 4 on ~5k-id rows + the 24 GB expert cache; B20 combined was 59.7
+GB on shorter rows). The driver starts a job only when the gpu-lock is free with an empty queue and >= 60 GB (OFF) /
+100 GB (combined) is available, and makes a job yield (abort file) below 6 GB available or when another gpu-lock user
+queues. Result: `$OUT/RT_FASTPATH` (default `OUT=/Volumes/Mover/model-work/rtfast/run-<stamp>`), exit 0 = PASS.
