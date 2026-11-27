@@ -1,5 +1,8 @@
 # B20 + loop: a looped core on DeepSeek-V4.1-Flash-1017 (STQ 1.75bpw)
 
+> The looped-Qwen-layout SFT run (frozen stem, exact T = 1, KL anchor, matched control) is in
+> [LOOP_SFT.md](LOOP_SFT.md); this file is the B20 + loop arm on B20's pre-registered data.
+
 Question: does re-running a middle span of layers (the looped-Qwen idea) help DeepSeek V4.1, measured against the B20
 LoRA run on identical data? This branch adds the loop to the B20 trainer, a real-pack gate, and a teacher-forced
 reasoning read. Nothing here has run on a GPU yet: section 4 is the first thing to run.

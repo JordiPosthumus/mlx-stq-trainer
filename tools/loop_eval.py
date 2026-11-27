@@ -119,11 +119,18 @@ def head_scores(model, h, pre, item, chunk=32):
 
 
 def run_arm(model, arm, items, rows, batch, log):
+    model.control = False
     if arm["kind"] == "base":
         lora, scale = base_lora(model.layers), 0.0
         model.passes = 1
     else:
-        lora, scale, _ = load_adapter(arm["path"], model.layers)
+        has_adapter = (adapter_dir(arm["path"]) / "adapter_config.json").exists()
+        if arm["kind"] == "adapter" or has_adapter:
+            lora, scale, _ = load_adapter(arm["path"], model.layers)
+        else:  # a stem (looped-Qwen layout) checkpoint: no B20 adapter, its LoRA lives in loop/
+            lora = base_lora(model.layers)
+            lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
+            scale = float(lcfg.get("training", {}).get("cfg", {}).get("scale", 2.0))
         model.passes = 1
         if arm["kind"] == "loop":
             spec, loop = LP.load_loop(Path(arm["path"]) / "loop", block.SITES)
@@ -131,7 +138,9 @@ def run_arm(model, arm, items, rows, batch, log):
                 raise SystemExit(f"arm {arm['name']}: core {spec.core} != the model's {model.spec.core}")
             model.spec = spec
             model.set_loop(loop)
-            model.passes = int(arm["T"] or spec.passes)
+            lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
+            model.control = bool(lcfg.get("training", {}).get("cfg", {}).get("control", False))
+            model.passes = 1 if model.control else int(arm["T"] or spec.passes)
     out, t0 = [], time.perf_counter()
     for b0 in range(0, len(items), batch):
         chunk_items, chunk_rows = items[b0:b0 + batch], rows[b0:b0 + batch]

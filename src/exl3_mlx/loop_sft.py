@@ -1,0 +1,244 @@
+"""SFT of the looped DeepSeek core in the looped-Qwen layout (LoopModel, lora_mode='stem'): the port of looped Qwen's
+train_loop.py onto the boundary-20 STQ trainer. Rows come from tools/loop_data_build.py (cached boundary-20 entries).
+
+Per optimizer step (looped-Qwen v2/v3 recipe, the defaults of SFTConfig):
+  - rows_per_step rows (grad accumulation); each row is a retention row with probability ret_frac;
+  - rows go through the model in layer-major micro-batches of rows_per_pass, each micro-batch at ONE depth
+    T ~ sample_depth (T in {2..max_train_passes}, P(T=2) = t2_prob; v3 trained {2,3,4} and found T=3/4 gains);
+  - supervised row: token-mean CE of the final pass on ids[loss_start:] (deep supervision off: v2/v3 default)
+    + 0.5 * lam_kl * sparse top-k KL to the T=1 teacher on the last kl_window targets (v3 --kl-on-all: anchoring every
+    supervised row kept looped Qwen's style and stopping calibration);
+  - retention row: lam_kl * the same KL over its last kl_window positions, no CE;
+  - optional lam_stop * the one-sided </think> guard on thinking rows (v3 Fix 1) and stop_ce_mask_below: no CE on the
+    </think> target of a thinking row whose reasoning is shorter than that many tokens (v3: short traces taught early
+    stopping);
+  - the T=1 teacher is free: s_0 through the frozen coda (LoopModel.teacher_states);
+  - AdamW: entry gates gs/gm at lr without decay, entry mixer A/B at lr with wd, core/coda LoRA at lora_lr with wd;
+    linear warmup + cosine to min_lr_ratio; clip 1.0 per group (LoRA vs loop never rescale each other).
+Data order and depth draws derive from (seed, step), so a resumed run replays exactly.
+"""
+from __future__ import annotations
+
+import json
+import math
+import random
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+
+from . import loop as LP
+from . import stqtrain as T
+
+
+@dataclass
+class SFTConfig:
+    steps: int = 600
+    rows_per_step: int = 2
+    rows_per_pass: int = 2
+    max_train_passes: int = 3
+    t2_prob: float = 0.65
+    ret_frac: float = 0.25
+    lr: float = 1e-4
+    lora_lr: float = 3e-5
+    wd: float = 0.01
+    warmup_frac: float = 0.05
+    min_lr_ratio: float = 0.1
+    clip: float = 1.0
+    lam_kl: float = 0.2
+    kl_on_all: bool = True
+    kl_window: int = 256
+    kl_topk: int = 128
+    lam_stop: float = 0.0
+    stop_ce_mask_below: int = 0
+    scale: float = 2.0
+    seed: int = 0
+    control: bool = False  # the matched no-loop control: same core + coda LoRA, same data, trained at T = 1
+
+
+def sample_depth(rng, max_train_passes, t2_prob):
+    """looped-Qwen v3 train_loop.sample_depth."""
+    if max_train_passes <= 2:
+        return 2
+    r = rng.random()
+    p2 = max(0.20, min(0.90, float(t2_prob)))
+    if max_train_passes == 3:
+        return 2 if r < p2 else 3
+    p3 = p2 + 0.70 * (1.0 - p2)
+    if max_train_passes == 4:
+        return 2 if r < p2 else (3 if r < p3 else 4)
+    return 2 if r < p2 else (3 if r < p3 else rng.randint(4, max_train_passes))
+
+
+def lr_groups(cfg, mult):
+    lr_of = lambda k: (cfg.lr if k.startswith("loop.entry.") else cfg.lora_lr) * mult  # noqa: E731
+    wd_of = lambda k: 0.0 if LP.is_gate_key(k) else cfg.wd  # noqa: E731
+    return lr_of, wd_of
+
+
+class LoopSFT:
+    """The training loop over an in-memory LoopModel (stem mode) and row lists (dicts with entry, input_ids,
+    loss_start, kind, mode, think_end, think_tokens)."""
+
+    def __init__(self, model, sup_rows, ret_rows, cfg, out, *, log=print):
+        if not model.stem:
+            raise ValueError("loop SFT trains the stem layout (lora_mode='stem')")
+        if not sup_rows:
+            raise ValueError("no supervised rows")
+        self.m, self.sup, self.ret, self.cfg, self.out, self.log = model, list(sup_rows), list(ret_rows), cfg, \
+            Path(out), log
+        self.none = {L: {} for L in model.layers}
+        model.control = bool(cfg.control)
+        if model.loop is None:
+            model.set_loop(model.new_loop())
+        self.opt = T.new_opt(LP.loop_to_tensors(model.loop))
+        self.step = 0
+        self.stop_id = getattr(model, "stop_id", None)
+
+    # ---- data order (deterministic in (seed, step))
+    def _perm(self, n, epoch, salt):
+        return np.random.default_rng([self.cfg.seed, salt, epoch]).permutation(n)
+
+    def plan(self, step):
+        """[(row, depth)] for optimizer step `step`: replayable from the seed alone."""
+        rng = random.Random(self.cfg.seed * 1_000_003 + step)
+        picks = []
+        for j in range(self.cfg.rows_per_step):
+            use_ret = bool(self.ret) and rng.random() < self.cfg.ret_frac
+            pool, salt = (self.ret, 2) if use_ret else (self.sup, 1)
+            k = step * self.cfg.rows_per_step + j
+            perm = self._perm(len(pool), k // len(pool), salt)
+            picks.append(pool[int(perm[k % len(pool)])])
+        groups = [picks[i:i + self.cfg.rows_per_pass] for i in range(0, len(picks), self.cfg.rows_per_pass)]
+        return [(g, 1 if self.cfg.control else sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob))
+                for g in groups]
+
+    # ---- objective
+    def _head(self, rows, metrics):
+        cfg, m = self.cfg, self.m
+
+        def head_fn(i, h, pre, teacher):
+            r = rows[i]
+            ids, ls = r["input_ids"], int(r["loss_start"])
+            n = len(ids) - ls
+            sup = r.get("kind", "sup") == "sup"
+            ce_w = np.full(n, (1.0 / n) if sup else 0.0, np.float32)
+            think_end = r.get("think_end")
+            if sup and think_end is not None and cfg.stop_ce_mask_below and \
+                    int(r.get("think_tokens", 0)) < cfg.stop_ce_mask_below:
+                ce_w[int(think_end) - ls] = 0.0
+            w_kl = cfg.lam_kl * (0.5 if sup else 1.0)
+            want_kl = w_kl > 0 and (not sup or cfg.kl_on_all)
+            kl = stop = None
+            if want_kl or (cfg.lam_stop > 0 and think_end is not None):
+                rel = np.arange(max(0, n - cfg.kl_window), n)
+                guard = cfg.lam_stop > 0 and think_end is not None and self.stop_id is not None
+                pos = np.arange(n) if guard else rel
+                idx, lp, ex = LP.teacher_topk(m, teacher[0], teacher[1], pos + ls - 1, k=cfg.kl_topk,
+                                              extra_ids=(self.stop_id,) if guard else ())
+                if want_kl:
+                    sel = mx.array((rel - pos[0]).astype(np.int32))
+                    kl = {"rel": rel, "idx": idx[sel], "lp": lp[sel], "w": w_kl}
+                if guard:
+                    stop = {"id": self.stop_id, "mask": np.arange(n) < (int(think_end) - ls), "ref": ex[:, 0],
+                            "w": cfg.lam_stop}
+            dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=ce_w, kl=kl, stop=stop)
+            metrics.append({"kind": r.get("kind", "sup"), "ce": info["ce_sum"], "kl": info["kl_mean"],
+                            "stop": info["stop_mean"], "tokens": len(ids) - 1, "sup_tokens": n})
+            return dh, dpre, {}
+        return head_fn
+
+    def need_teacher(self):
+        return self.cfg.lam_kl > 0 or self.cfg.lam_stop > 0
+
+    # ---- one optimizer step
+    def train_step(self):
+        cfg, m = self.cfg, self.m
+        t0 = time.perf_counter()
+        acc, metrics, depths = None, [], []
+        for rows, depth in self.plan(self.step):
+            m.passes = depth
+            depths.append(depth)
+            res = m.rows_grads_fn(rows, self.none, cfg.scale, self._head(rows, metrics), teacher=self.need_teacher())
+            for _, info in res:
+                if info["route_flips_recompute"]:
+                    raise RuntimeError("router replay mismatch on recompute")
+                g = info["loop_grads"]
+                acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in acc}
+        mult = LP.cosine_lr(self.step, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio)
+        lr_of, wd_of = lr_groups(cfg, mult)
+        params = LP.loop_to_tensors(m.loop)
+        new, self.opt, st = LP.clip_and_adam_groups(params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of,
+                                                    group_of=lambda k: "gate" if k.startswith("loop.entry.") else "lora",
+                                                    wd_of=wd_of, clip=cfg.clip)
+        m.set_loop(LP.tensors_to_loop(new, m.spec))
+        m.passes = 1 if cfg.control else m.spec.passes
+        self.step += 1
+        sup = [x for x in metrics if x["kind"] == "sup"]
+        rec = {"event": "step", "step": self.step, "depths": depths, "lr_mult": mult,
+               "ce": float(np.mean([x["ce"] for x in sup])) if sup else None,
+               "kl": float(np.mean([x["kl"] for x in metrics])), "stop": float(np.mean([x["stop"] for x in metrics])),
+               "rows": len(metrics), "ret_rows": len(metrics) - len(sup), "tokens": sum(x["tokens"] for x in metrics),
+               "grad_norm": st["grad_norm"], "t_step_s": time.perf_counter() - t0,
+               "peak_gb": mx.get_peak_memory() / 1e9, "entry": LP.entry_stats(m.loop)}
+        return rec
+
+    # ---- checkpoints
+    def save(self, extra=None):
+        d = self.out / "ckpt" / f"step-{self.step:06d}"
+        d.mkdir(parents=True, exist_ok=False)
+        LP.save_loop(d / "loop", self.m.spec, self.m.loop, training={"step": self.step, "cfg": asdict(self.cfg)})
+        opt_t = {f"m.{k}": v for k, v in self.opt["m"].items()} | {f"v.{k}": v for k, v in self.opt["v"].items()}
+        osha = T.save_tensors(opt_t, d / "optimizer.safetensors")
+        (d / "state.json").write_text(json.dumps({"step": self.step, "adam_t": self.opt["t"],
+                                                  "optimizer_sha256": osha, "cfg": asdict(self.cfg),
+                                                  **(extra or {})}, indent=1) + "\n")
+        return d
+
+    def load(self, ckpt):
+        d = Path(ckpt)
+        st = json.loads((d / "state.json").read_text())
+        if T.file_sha256(d / "optimizer.safetensors") != st["optimizer_sha256"]:
+            raise ValueError(f"{d}: optimizer sha256 mismatch")
+        spec, loop = LP.load_loop(d / "loop")
+        if spec != self.m.spec:
+            raise ValueError(f"{d}: loop spec {spec} != {self.m.spec}")
+        self.m.set_loop(loop)
+        ot = T.load_tensors(d / "optimizer.safetensors")
+        keys = set(LP.loop_to_tensors(loop))
+        self.opt = {"t": int(st["adam_t"]), "m": {k: ot[f"m.{k}"] for k in keys}, "v": {k: ot[f"v.{k}"] for k in keys}}
+        self.step = int(st["step"])
+        return st
+
+    def run(self, until, *, ckpt_every=100, on_step=None):
+        while self.step < until:
+            rec = self.train_step()
+            self.log(rec)
+            if on_step:
+                on_step(rec)
+            if self.step % ckpt_every == 0 or self.step == until:
+                self.log({"event": "ckpt", "step": self.step, "dir": str(self.save())})
+
+
+def val_nll(model, rows, depths, scale=2.0, batch=2):
+    """Mean supervised NLL of held-out rows at each depth (T = 1 is the stock model in stem mode)."""
+    out, none = {}, {L: {} for L in model.layers}
+    keep = model.passes
+    for t in depths:
+        model.passes = t
+        vals = []
+        for b0 in range(0, len(rows), batch):
+            for lp in model.logprobs_batched(rows[b0:b0 + batch], none, scale):
+                vals.append(float(-np.mean(np.asarray(lp, np.float64))))
+        out[int(t)] = float(np.mean(vals)) if vals else None
+    model.passes = keep
+    return out
+
+
+def estimate(times, steps):
+    """The estimation-postmortem rule: project from the p90 of real step times, plus 15 %."""
+    t = np.asarray(times, np.float64)
+    p50, p90 = float(np.percentile(t, 50)), float(np.percentile(t, 90))
+    return {"p50_s": p50, "p90_s": p90, "projected_h": math.ceil(steps * p90 * 1.15 / 360) / 10}

@@ -70,8 +70,8 @@ def _model(core=(22, 24), passes=2, mode="tied", fp32=False, fixed_routes=False,
         return h, pre, st
 
     spec = LP.LoopSpec(core[0], core[1], passes=passes, lora_mode=mode, entry_rank=8, seed=7)
-    m = LP.LoopModel.from_parts(spec, cfg=CFG, layers=LAYERS, weights=weights, head=head, norm=norm,
-                                load_row=load_row)
+    m = LP.LoopModel.from_parts(spec, cfg={**CFG, "hidden_size": D}, layers=LAYERS, weights=weights, head=head,
+                                norm=norm, load_row=load_row)
     return m
 
 
