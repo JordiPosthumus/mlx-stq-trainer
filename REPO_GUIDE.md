@@ -1,5 +1,17 @@
 # REPO_GUIDE: what is here and how it was used
 
+> **2026-11-27 — one tree: `main`.** Every live line is merged into `main`: main's prefix tooling, r0-pin → r0b →
+> c1-xexp → b20-compwkv → b20-full, repair-rt-m5 / repair-rt-m5-fast / moveb-ipo, ptest, and the loop work
+> (docs/LOOP_B20.md, docs/LOOP_SFT.md). Run everything from a fresh checkout of `main`. The branch tables below are
+> history. Branches whose content is NOT on main are kept only as tags:
+> - `archive/b20-fast`: its exact speedups reached main through moveb-ipo (`--fast-*`, `block.set_fast`); the rest
+>   (fp16/bf16 GEMM, group_rows: not exact) was never adopted.
+> - `archive/round1`: the round-1 D / D_val read code; no run used it, and merging it would change r0b_objective under
+>   later runs.
+> - `archive/b20-main-s1-80`, `archive/r1sft-nov2`, `archive/repair-rt`: exact trees of past runs, superseded by
+>   later versions on main (b20-full resume patch, the Nov 4 r1sft trainer, repair-rt-m5).
+> Every other branch is fully contained in main (`git merge-base --is-ancestor <branch> main`).
+
 Written 2026-11-07. It covers the kforge rounds R0, C1, R1, B20 and the repair-train prep.
 The same file is committed on `b20-full` and `b20-fast`.
 It is an inventory and a usage map. For how the trainer works, read the existing docs listed in section 1.
