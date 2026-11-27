@@ -104,7 +104,8 @@ def rows_digest(sup, ret):
     h = hashlib.sha256()
     for tag, rows in (("sup", sup), ("ret", ret)):
         for r in rows:
-            rec = [tag, [int(x) for x in r["input_ids"]], int(r["loss_start"]), r.get("kind", "sup"), r.get("think_end")]
+            rec = [tag, [int(x) for x in r["input_ids"]], int(r["loss_start"]), r.get("kind", "sup"),
+                   r.get("think_end")]
             if r.get("loss_mask") is not None:
                 rec += [[int(x) for x in r["loss_mask"]], [[int(a), int(b)] for a, b in r.get("think_spans") or []]]
             h.update(json.dumps(rec).encode())
@@ -314,9 +315,10 @@ class LoopSFT:
 
 
 def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False):
-    """Mean supervised NLL (a masked row: over its loss_mask tokens) of held-out rows at each depth (T = 1 is the stock model in stem mode). zero_gates: the same
-    model with every entry gate at 0 (LP.zero_loop) - the within-run ablation: at T >= 2 it is the trained core + coda
-    LoRA without the looped state, so nll(gates 0) - nll(trained) is what the loop itself contributes."""
+    """Mean supervised NLL (a masked row: over its loss_mask tokens) of held-out rows at each depth (T = 1 is the stock
+    model in stem mode). zero_gates: the same model with every entry gate at 0 (LP.zero_loop) - the within-run
+    ablation: at T >= 2 it is the trained core + coda LoRA without the looped state, so nll(gates 0) - nll(trained) is
+    what the loop itself contributes."""
     out, none = {}, {L: {} for L in model.layers}
     keep, keep_loop = model.passes, model.loop
     if zero_gates:
