@@ -84,6 +84,12 @@ def main():
                           check=True).stdout.strip()
     producer_class = "dsv41-cpu/" + "-".join(chip.lower().split())
     prefix_stq._sp.install()
+    # pack revision 2.0 stores routed experts pair-major (trellis_pm): read them in pack order (no-op on 1.0)
+    import importlib.util
+    _pms = importlib.util.spec_from_file_location("pair_major_swap", Path(__file__).resolve().parents[1] / "pair_major_swap.py")
+    pair_major_swap = importlib.util.module_from_spec(_pms)
+    _pms.loader.exec_module(pair_major_swap)
+    pair_major = pair_major_swap.install_for_root(root)
     swap = None
     if a.decode != "torch":
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -102,7 +108,8 @@ def main():
                "state_layout": {k: config[k] for k in ("hidden_size", "hc_mult", "head_dim", "index_head_dim")},
                "torch": torch.__version__, "device": f"cpu ({platform.machine()}, {platform.mac_ver()[0]}, {chip})",
                "engram_rows": "verified sidecars from the release tables / proven-equal sushi container",
-               "use": "Mac trainer only, training rows only (review F1-F4 open)"}
+               "use": "Mac trainer only, training rows only (review F1-F4 open)",
+               **({"pair_major": pair_major} if pair_major else {})}
     writer = MlxPrefixWriter(a.out, binding, run_id=a.run_id, host_id=a.host_id, producer="dsv41-cpu",
                              producer_class=producer_class, allow_studio=a.allow_studio, start_floor_gb=a.start_floor_gb, stop_floor_gb=a.stop_floor_gb)
     out = Path(os.path.expanduser(a.out))

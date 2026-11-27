@@ -25,6 +25,8 @@ from functools import lru_cache
 import mlx.core as mx
 import numpy as np
 
+from .pair_major import PAIR_MAJOR, expert_elems, normalize_header, to_pack_order
+
 _M32 = 0xFFFFFFFF
 HSS_SCALE = 4096
 
@@ -237,10 +239,12 @@ _ST_DTYPES = {"U16": np.uint16, "F16": np.float16, "F32": np.float32, "BF16": np
 
 @lru_cache(maxsize=None)
 def st_header(path: str):
+    """(data start, header). A pair-major routed `X.trellis_pm` is presented as a virtual pack-order `X.trellis`
+    (exl3_mlx.pair_major), which st_read un-permutes, so pack revision 2.0 reads exactly like revision 1.0."""
     with open(path, "rb") as f:
         n = struct.unpack("<Q", f.read(8))[0]
         h = json.loads(f.read(n))
-    return 8 + n, h
+    return 8 + n, normalize_header(h)
 
 
 def st_read(path: str, name: str, start_elem: int = 0, count: int | None = None) -> np.ndarray:
@@ -251,7 +255,12 @@ def st_read(path: str, name: str, start_elem: int = 0, count: int | None = None)
     count = total - start_elem if count is None else count
     if start_elem < 0 or start_elem + count > total:
         raise ValueError(f"{name}: slice {start_elem}+{count} outside {total}")
-    return np.fromfile(path, dtype=dt, count=count, offset=base + t["data_offsets"][0] + start_elem * dt.itemsize)
+    pm = t.get("tile_order") == PAIR_MAJOR
+    if pm and (start_elem % expert_elems(t["shape"]) or count % expert_elems(t["shape"])):
+        raise ValueError(f"{name}: a pair-major trellis is read in whole experts of {expert_elems(t['shape'])} "
+                         f"elements, got {start_elem}+{count}")
+    a = np.fromfile(path, dtype=dt, count=count, offset=base + t["data_offsets"][0] + start_elem * dt.itemsize)
+    return to_pack_order(a, *t["shape"][1:]) if pm else a
 
 
 def stq_banks(path: str, base: str) -> tuple[int, int, int, int]:
