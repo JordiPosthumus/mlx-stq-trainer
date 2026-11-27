@@ -103,7 +103,7 @@ def _summary_sha(summary, path):
     return want
 
 
-def load_groups(path, idx, row_cap, summary=None, val=False, missing_ok=False):
+def load_groups(path, idx, row_cap, summary=None, val=False, missing_ok=False, pos_only_ok=False):
     """Rows + meta -> groups [[pos, neg, ...], ...] with every 14:20 loader assert. Legacy pairs files (no 'group' in
     meta) load as consecutive (pos, neg) groups. val=True (round0-val.rows.jsonl): weights are 0 and a task holds up to
     3 solves and 5 fails, so groups are per task, need >= 1 pos and >= 1 neg, and weight sign / group shape / code_span
@@ -167,8 +167,9 @@ def load_groups(path, idx, row_cap, summary=None, val=False, missing_ok=False):
             if not any(x["role"] == "pos" for x in g) or not any(x["role"] == "neg" for x in g):
                 raise SystemExit(f"{path}: val task {g[0]['task']} needs >= 1 solve and >= 1 fail")
     for g in ([] if val else groups):
-        if g[0]["role"] != "pos" or not 1 <= len(g) - 1 <= 3 or any(x["role"] != "neg" for x in g[1:]):
-            raise SystemExit(f"{path}: group {g[0]['group']} is not one pos followed by 1-3 negs")
+        lo = 0 if pos_only_ok else 1  # --objective sft trains positive-only groups
+        if g[0]["role"] != "pos" or not lo <= len(g) - 1 <= 3 or any(x["role"] != "neg" for x in g[1:]):
+            raise SystemExit(f"{path}: group {g[0]['group']} is not one pos followed by {lo}-3 negs")
     if missing and not missing_ok:  # missing_ok (B20 --stream): such rows carry entry None, resolved before use
         raise SystemExit(f"{path}: {len(missing)} rows have no prefix entry (first {missing[:10]})")
     return groups
@@ -272,7 +273,9 @@ def _val_stats(val_groups, lbar):
             by_task.setdefault(r["task"], {"pos": [], "neg": []})[r["role"]].append(lbar[row_id(r)])
     pairs = [(p, q) for t in by_task.values() for p in t["pos"] for q in t["neg"]]
     pos = [x for t in by_task.values() for x in t["pos"]]
-    res = {"val_acc": float(np.mean([p > q for p, q in pairs])) if pairs else float("nan"),
+    allv = list(lbar.values())
+    res = {"val_nll": float(-np.mean(allv)) if allv else float("nan"),  # mean over val rows of mean-token NLL
+           "val_acc": float(np.mean([p > q for p, q in pairs])) if pairs else float("nan"),
            "val_margin": float(np.mean([p - q for p, q in pairs])) if pairs else float("nan"),
            "val_pos_lbar": float(np.mean(pos)) if pos else float("nan"), "val_pairs": len(pairs)}
     for tag, want in (("clean", True), ("dirty", False)):  # split by the negative's format_clean (REVIEW F6)
@@ -836,6 +839,8 @@ def main():
     ap.add_argument("--smoke-cache", type=int, default=0)
     ap.add_argument("--rows-per-pass", type=int, default=None,
                     help="layer-major sub-batch size inside a step (shares expert reads; per-row grads, same fold)")
+    ap.add_argument("--keep-attn-side", action="store_true",
+                    help="keep q/window/core per row for the backward (+~1.6 GB per 3k row; skips a recompute)")
     ap.add_argument("--attempt", default=os.environ.get("KFORGE_ATTEMPT", "0"))
     ap.add_argument("--ref-dir", default=None, help="precomputed scale-0 references (tools/r0_reference.py)")
     ap.add_argument("--no-power-check", action="store_true",
@@ -985,7 +990,7 @@ def main():
         raise SystemExit(f"--sites: unknown {sorted(unknown)}")
     base_identity = json.loads(Path(a.base_identity).read_text())["base_identity"]
     t0 = time.perf_counter()
-    model = T.Model(a.pack)
+    model = T.Model(a.pack, keep_attn_side=a.keep_attn_side) if a.keep_attn_side else T.Model(a.pack)
     if a.smoke_cache:
         groups = smoke_groups(roots, a.smoke_cache)
         val_groups = groups
@@ -993,7 +998,7 @@ def main():
         idx = T.index_entries(*roots)
         if a.round0 and Path(a.data).name.endswith(".pairs.jsonl"):
             raise SystemExit("--round0 refuses the legacy pairs format")
-        groups = load_groups(a.data, idx, a.row_cap, a.summary)
+        groups = load_groups(a.data, idx, a.row_cap, a.summary, pos_only_ok=(a.objective == "sft"))
         if a.calibrate_train_only:
             val_groups = []  # DOSE2: the val file is never opened
         else:

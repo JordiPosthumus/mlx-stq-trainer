@@ -492,6 +492,7 @@ class LoopModel(T.Model):
         m.boundary, m.kv_ratio, m.spec_layers = int(boundary), kv_ratio, tuple(spec_layers)
         m.spec_kv_source, m.spec_weights = spec_kv_source, spec_weights or {}
         m.load_row = load_row
+        m.keep_attn_side = False
         m._init_loop(spec)
         return m
 
@@ -546,7 +547,8 @@ class LoopModel(T.Model):
 
         def run(L, p, role, hs, pres):
             train = keep and self._trainable(role, p)
-            layer = Layer(self.weights[L], scale, keep_ffn_side=self.keep_ffn_side if train else False)
+            layer = Layer(self.weights[L], scale, keep_ffn_side=self.keep_ffn_side if train else False,
+                          keep_attn_side=train and getattr(self, "keep_attn_side", False))
             outs, nxt, store = layer.forward(hs, pres, self._role_lora(lora, L, p, role), state)
             if train:
                 visits.append((L, p, role, hs, pres, store, layer))

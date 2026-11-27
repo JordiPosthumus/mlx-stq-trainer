@@ -25,6 +25,16 @@ from pathlib import Path
 import numpy as np
 
 
+def pending_keys(keys, rows, out: Path, entry_name) -> list:
+    """Keys still to produce: no local entry AND not listed in <out>/.moved_elsewhere (entries moved off this host
+    after verified copies, tools/prefix/mini_move.py). The done-set must include moved-away entries, or a producer
+    that only sees its local dir recomputes them (2026-10-31 mini incident)."""
+    moved_file = out / ".moved_elsewhere"
+    moved = set(moved_file.read_text().split()) if moved_file.exists() else set()
+    return [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists()
+            and entry_name(rows[k]) not in moved]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--spec", required=True)
@@ -41,6 +51,9 @@ def main():
     ap.add_argument("--keys", default="", help="file with one row key per line (without row_); default all")
     ap.add_argument("--allow-studio", action="store_true", help="writer refuses the Studio unless set (keep it small: "
                     "sync entries off and free them)")
+    ap.add_argument("--decode", choices=["torch", "mlx", "check"], default="torch",
+                    help="STQ trellis decode: the spec's torch ops (default), the MLX/Metal decode (tools/prefix/"
+                         "mlx_decode_swap.py; must be proven byte-identical first), or check = both, compared")
     ap.add_argument("--max-groups", type=int, default=0, help="stop after N groups (so a loop can release the lock)")
     ap.add_argument("--start-floor-gb", type=float, default=40.0)
     ap.add_argument("--stop-floor-gb", type=float, default=20.0)
@@ -80,6 +93,11 @@ def main():
                           check=True).stdout.strip()
     producer_class = "dsv41-cpu/" + "-".join(chip.lower().split())
     prefix_stq._sp.install()
+    swap = None
+    if a.decode != "torch":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import mlx_decode_swap
+        swap = mlx_decode_swap.install(a.decode)
     prod = prefix_stq.StqPrefixProducer(root, boundary=36, device="cpu")
     numerics = {**prod.numerics(), "expert_batching": "per-sequence (layer_major_step batched=False; bit-identical "
                 "to DecoderBlock.forward, group-invariant)"}
@@ -103,7 +121,9 @@ def main():
         logf.write(line + "\n")
         logf.flush()
 
-    todo = [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists()]
+    # entries produced here but moved off this host after verified copies (tools/prefix/mini_move.py) are listed in
+    # <out>/.moved_elsewhere; without this the producer would recompute them (it only sees its local out dir)
+    todo = pending_keys(keys, rows, out, entry_name)
     log(f"{len(keys)} rows, {len(todo)} to produce, group {a.group}, threads {a.threads}, binding producer dsv41-cpu, class {producer_class}")
     if not todo:
         log("nothing to produce")
@@ -142,13 +162,18 @@ def main():
             writer.put(rows[k], state, group_rows=[rows[kk] for kk in grp],
                        engram_source={"sidecar_sha256": side[k].receipt["key"]},
                        numerics={"per_sequence": True, "expert_batching": "layer_major_step(batched=False)",
-                                 "torch_threads": a.threads, "nice": os.nice(0)})
+                                 "torch_threads": a.threads, "nice": os.nice(0),
+                                 "stq_decode": ({"path": "torch", "impl": "dsv41.stq.decode_lut"} if swap is None else
+                                                {"path": a.decode, "impl": "exl3_mlx.stq.decode (MLX Metal, swapped in "
+                                                 "for dsv41.stq.decode_lut)", **swap["version"]})})
         dt = time.monotonic() - t0
         import resource
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30  # bytes on macOS
         log(f"group {g0 // a.group}: {len(grp)} rows / {toks} tokens in {dt:.0f}s "
             f"({dt / len(grp):.0f} s/row, {dt / toks * 1000:.2f} ms/token) load1 {os.getloadavg()[0]:.2f} "
             f"maxrss {rss:.1f}GB keys {','.join(k[4:] for k in grp)}")
+    if swap is not None:
+        log(f"decode swap: {json.dumps(mlx_decode_swap.summary(swap))}")
     log("done")
 
 

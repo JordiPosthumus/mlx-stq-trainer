@@ -260,3 +260,25 @@ def test_init_seed_mismatch_refused(tmp_path, monkeypatch):
     shutil.rmtree(tmp_path / "r")
     with pytest.raises(SystemExit):
         _main(monkeypatch, _round0_argv(tmp_path, ["--init", init, "--seed", "1032"]))
+
+
+def test_sft_positive_only_groups_and_val_nll(tmp_path, monkeypatch):
+    """Prefix-producer race support: --objective sft trains on positive-only groups; every eval reports val_nll."""
+    F._write_rows(tmp_path, n_groups=4, negs=(0,), pos_spans=True)
+    vdir = tmp_path / "v"
+    vdir.mkdir()
+    F._write_rows(vdir, n_groups=2, negs=(1,), pos_spans=True, seed=9)
+    out = tmp_path / "race"
+    _main(monkeypatch, ["r0_train.py", "--pack", "x", "--entries", f"{tmp_path / 'entries'},{vdir / 'entries'}",
+                        "--data", str(tmp_path / "train.rows.jsonl"), "--val", str(vdir / "val.rows.jsonl"),
+                        "--base-identity", str(tmp_path / "bi.json"), "--out", str(out), "--sites", ",".join(G.SITES),
+                        "--rank", str(G.RANK), "--objective", "sft", "--groups-per-step", "2", "--max-steps", "2",
+                        "--max-epochs", "1", "--producer", "dsv41-cpu", "--displacement-every", "0"])
+    ev = [json.loads(l) for l in (out / "log.jsonl").read_text().splitlines() if '"event": "eval"' in l]
+    assert ev and all("val_nll" in e and e["val_nll"] == e["val_nll"] for e in ev)
+
+
+def test_gaw_still_refuses_positive_only_groups(tmp_path, monkeypatch):
+    F._write_rows(tmp_path, n_groups=4, negs=(0,), pos_spans=True)
+    with pytest.raises(SystemExit):
+        _run(tmp_path, monkeypatch, [], steps=2, gps=2, epochs="1")

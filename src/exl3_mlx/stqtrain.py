@@ -238,7 +238,7 @@ def tokens_hex(ids):
 
 
 ENTRY_FORMAT = "exl3-frozen-prefix-disk-v1"
-PRODUCERS = ("dsv41-cpu", "dsv41-cuda", "mlx-stq")
+PRODUCERS = ("dsv41-cpu", "dsv41-cuda", "mlx-stq", "mlx-gpu")  # mlx-*: training rows only, via a recorded list
 
 
 RSYNC_TMP = ".~tmp~"  # rsync --delay-updates staging directory name
@@ -414,8 +414,10 @@ class Model:
     boundary-36 entries, no spec layer. Model(pack, layers=range(21, 40), boundary=20, frozen_spec_layers=(20,)) is
     the B20 arm on boundary-20 entries (h/pre after layer 19; kv0/kv1 from layer 14 at ratio 2, empty kv2/kv3)."""
 
-    def __init__(self, pack, layers=LAYERS, boundary=BOUNDARY, frozen_spec_layers=()):
+    def __init__(self, pack, layers=LAYERS, boundary=BOUNDARY, frozen_spec_layers=(),
+                 keep_attn_side=False):
         pack = Path(pack)
+        self.keep_attn_side = keep_attn_side
         self.cfg = json.loads((pack / "config.json").read_text())["text_config"]
         chain = spec_chain(self.cfg, layers, boundary, frozen_spec_layers)
         self.boundary, self.kv_ratio = int(boundary), chain["kv_ratio"]
@@ -502,7 +504,7 @@ class Model:
         h, pre, state = self.load_row(row["entry"], len(row["input_ids"]) - 1, self._comp_for(lora, scale))
         hs, pres, saved = [h], [pre], {}
         for L in self.layers:
-            layer = Layer(self.weights[L], scale, keep_ffn_side=keep)
+            layer = Layer(self.weights[L], scale, keep_ffn_side=keep, keep_attn_side=keep and self.keep_attn_side)
             outs, nxt, store = layer.forward(hs, pres, lora[L], state)
             if keep:
                 saved[L] = (hs, pres, store, layer)
@@ -548,7 +550,7 @@ class Model:
             state["d_shared_kv"] = [mx.zeros(kv.shape, dtype=mx.float32) for kv in state["shared_kv"]]
         saved, routes = {}, [dict() for _ in rows]
         for L in self.layers:
-            layer = Layer(self.weights[L], scale)
+            layer = Layer(self.weights[L], scale, keep_attn_side=self.keep_attn_side)
             outs, nxt, store = layer.forward(hs, pres, lora[L], state)
             saved[L] = (hs, pres, store, layer)
             for i in range(len(rows)):  # route indices as the forward computed them (xexp dose logging)

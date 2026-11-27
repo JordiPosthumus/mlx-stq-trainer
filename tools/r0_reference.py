@@ -22,6 +22,7 @@ sys.path.insert(0, str(TREE / "tools"))
 import benchlib  # noqa: E402
 from exl3_mlx import block  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
+from exl3_mlx.memguard import MemGuard  # noqa: E402
 from exl3_mlx.precision import require_tier_a  # noqa: E402
 import r0_train as R0  # noqa: E402
 import power  # noqa: E402
@@ -33,9 +34,11 @@ def main():
         ap.add_argument("--" + k.replace("_", "-"), required=True)
     ap.add_argument("--val")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--no-power-check", action="store_true",
+                    help="short checks only (coordinator: battery is acceptable for a few rows); never for full passes")
     a = ap.parse_args()
     tier = require_tier_a()
-    why = power.preflight()
+    why = None if a.no_power_check else power.preflight()
     if why:
         raise SystemExit(f"power preflight refuses: {why}")
     env = benchlib.environment(TREE)
@@ -58,12 +61,16 @@ def main():
     print(json.dumps({"rows_with_entries": len(rows), "todo": len(todo)}), flush=True)
     if not todo:
         return
+    # continuous, not start-only (2026-10-31 Vejas incident); the swap-surge rule arms at loaded() below, i.e. once the
+    # model is resident AND the first row's forward has allocated its buffers (vakarismb 19:53: load-time swap burst on
+    # an idle host), or after 5 min regardless; the low-free rule is on throughout
+    guard = MemGuard(log=lambda m: print(m, flush=True), swap_armed=False, arm_cap_s=300.0).start()
     model = T.Model(a.pack)
     zero = T.init_lora(model.weights, model.layers, block.SITES, 1, 0)
     zero = {L: {s: (x * 0, y) for s, (x, y) in d.items()} for L, d in zero.items()}  # A = 0, B = 0
     chip = (env.get("device") or {}).get("device_name")
     for r in todo:
-        why = power.midrun()
+        why = None if a.no_power_check else power.midrun()
         if why:  # rows already written survive; rerun when power is back
             print(json.dumps({"power_stop": why, "pmset": power.record()}), flush=True)
             break
@@ -81,6 +88,8 @@ def main():
             "seconds": time.perf_counter() - t0, "tier": tier}))
         print(json.dumps({"row": r["i"], "val": r["val"], "tokens": int(lp.size), "s": round(time.perf_counter() - t0, 1)}),
               flush=True)
+        guard.loaded()  # explicit signal: model resident + first forward done (idempotent)
+    guard.stop()
 
 
 if __name__ == "__main__":
