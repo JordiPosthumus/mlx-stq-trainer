@@ -336,11 +336,12 @@ class LoopSFT:
                 self.log({"event": "ckpt", "step": self.step, "dir": str(self.save())})
 
 
-def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False):
+def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0):
     """Mean supervised NLL (a masked row: over its loss_mask tokens) of held-out rows at each depth (T = 1 is the stock
     model in stem mode). zero_gates: the same model with every entry gate at 0 (LP.zero_loop) - the within-run
     ablation: at T >= 2 it is the trained core + coda LoRA without the looped state, so nll(gates 0) - nll(trained) is
-    what the loop itself contributes."""
+    what the loop itself contributes. batch_tokens > 0 batches the rows by token budget (pass_groups) instead of `batch`
+    rows: each forward pays the per-pass expert decode once, and rows go through a layer one by one either way."""
     out, none = {}, {L: {} for L in model.layers}
     keep, keep_loop = model.passes, model.loop
     if zero_gates:
@@ -349,8 +350,8 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False):
         for t in depths:
             model.passes = t
             vals = []
-            for b0 in range(0, len(rows), batch):
-                for r, lp in zip(rows[b0:b0 + batch], model.logprobs_batched(rows[b0:b0 + batch], none, scale)):
+            for grp in pass_groups(rows, batch, batch_tokens):
+                for r, lp in zip(grp, model.logprobs_batched(grp, none, scale)):
                     lp = np.asarray(lp, np.float64)
                     if r.get("loss_mask") is not None:  # multi-turn: the supervised (assistant) tokens only
                         lp = lp[np.asarray(r["loss_mask"][int(r["loss_start"]):], bool)]

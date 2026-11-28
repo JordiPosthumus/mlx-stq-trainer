@@ -433,3 +433,14 @@ def test_resume_of_a_checkpoint_saved_before_pass_tokens_existed(tmp_path):
     assert ok.step == 1
     with pytest.raises(ValueError, match="pass_tokens"):
         _trainer(tmp_path / "c", pass_tokens=64).load(d)
+
+
+def test_val_nll_batched_by_tokens_is_the_same_numbers(tmp_path):
+    tr = _trainer(tmp_path)
+    for _ in range(2):
+        tr.train_step()
+    rows = tr.sup + tr.ret
+    for zero in (False, True):
+        a = S.val_nll(tr.m, rows, [1, 2, 3], zero_gates=zero)
+        b = S.val_nll(tr.m, rows, [1, 2, 3], zero_gates=zero, batch_tokens=10_000)  # every row in one forward
+        assert b == pytest.approx(a, rel=1e-6)

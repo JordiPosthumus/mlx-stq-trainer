@@ -169,10 +169,13 @@ def main(argv=None):
         log({"event": "timing", **est})
         return
     def val_rec(step):
-        rec = {"event": "val", "step": step, "nll_by_T": S.val_nll(model, val, depths, a.scale)}
+        t0 = time.perf_counter()
+        rec = {"event": "val", "step": step, "nll_by_T": S.val_nll(model, val, depths, a.scale, batch_tokens=a.pass_tokens)}
         if not a.control and len(depths) > 1:  # the loop's own contribution: same model, gates at 0
-            rec["nll_by_T_gates0"] = S.val_nll(model, val, depths[1:], a.scale, zero_gates=True)
+            rec["nll_by_T_gates0"] = S.val_nll(model, val, depths[1:], a.scale, zero_gates=True,
+                                               batch_tokens=a.pass_tokens)
             rec["loop_gain_by_T"] = {t: rec["nll_by_T_gates0"][t] - rec["nll_by_T"][t] for t in depths[1:]}
+        rec["t_val_s"] = time.perf_counter() - t0
         return rec
 
     if val and tr.step == 0:
