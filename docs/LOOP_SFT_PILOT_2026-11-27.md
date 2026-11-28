@@ -53,6 +53,33 @@ Entries from the Studio and the mini are synced to the M5's Mover before trainin
 M5 walks its key list forward, the Studio (after its own half) walks it backward, and both lists are capped where they
 meet. Measured: ~22 ms/token (mini, long rows), ~25 ms/token (Studio), ~40 s/row fixed + ~25 ms/token (M5).
 
+**GPU producer follow-up (2026-11-27, mini M4 Pro, think16k, pack 2.0): no port bug; the boundary-20 state is chaotic
+in bf16 rounding.**
+- Op by op (`tools/prefix/b20/mlx_b20_op_diff.py`: each GPU op fed the CPU spec's own input; layers 1, 2, 3, 14 of a
+  3.8k row): bf16 outputs ≥ 99.99% bit-equal (rel ≤ 3e-5), HC mixes rel ~1e-6, router scores rel 5e-8 with identical
+  top-6, indexer selection and candidates identical, MoE output rel 2.5e-4.
+- Layer by layer (`mlx_b20_layer_diff.py`, teacher-forced): every layer 0-19 is within 0.02-0.4% rel L2 of the spec
+  on the spec's own input (611 and 3,828 tokens). Running free, the gap compounds to ~10% per token by layer 19.
+- Noise floor (`cpu_noise_control.py`): the CPU spec itself with ±1 bf16 ulp on 20% of h after layer 0, no GPU
+  anywhere (its unperturbed twin reproduces the stored entry bit for bit), drifts from the stored entries exactly as
+  far as the GPU producer does (`mlx_b20_validate.py --control-entries --skip-logprob`):
+
+| Row | Tokens | BOS share of ‖h‖² | Whole-row rel L2, GPU / control | Per-token median rel, GPU / control | `pre` max, GPU / control |
+|---|---|---|---|---|---|
+| lp000002 | 611 | 0.989 | 1.46 / 1.55% | 8.9 / 8.9% | 0.38 / 0.25 |
+| lp000032 | 828 | 0.979 | 1.42 / 1.37% | 8.7 / 8.7% | 0.18 / 0.20 |
+| lp000012 | 3,828 | 0.924 | 3.07 / 3.04% | 9.6 / 9.6% | 0.66 / 0.34 |
+| lp000087 | 7,005 | 0.872 | 4.56 / 4.55% | 10.6 / 10.4% | 0.21 / 0.34 |
+
+- The whole-row rel L2 rising with length is BOS weighting: token 0's norm is ~250x the median token's and holds 99%
+  of ‖h‖² at 0.6k tokens, 75% at 16k. Per-token errors are flat along each row.
+- So ≲1% vs the CPU entries is out of reach for any producer that is not byte-identical to this CPU; by the driver's
+  note, that includes the CPU spec on another chip. GPU speed on the mini: 21.2 ms/token (4 rows, 12.3k tokens, peak
+  7.6 GB), no faster than the mini's CPU (~21-24 ms/token). The ~5x is the M5 Max's.
+- Open: the log-prob noise floor through layers 21-39 (M5). Run `mlx_b20_validate.py --gpu-entries <mini GPU entries>
+  --control-entries <mini control entries>` on these 4 rows. The GPU entries pass if their |ΔNLL| and p99 |Δlogp| vs
+  the CPU entries are within the control's.
+
 ## Training (M5)
 Checks on pack 2.0 (main 5827bfd): gate PASS (S1 T=1/2/3 at init == stock bit for bit, S2 teacher == stock, S3/S3b one
 step moves exactly the gate of the entry feeding the last pass); 2-step smoke OK; sushi V1 KLD 0.000000000 / top-1 1.0
