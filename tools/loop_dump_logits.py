@@ -69,6 +69,8 @@ def main(argv=None):
     ap.add_argument("--max-positions", type=int, default=128)
     ap.add_argument("--zero", action="store_true", help="every gate and LoRA B at zero (the --zero export's model)")
     ap.add_argument("--loop-cd", default="", help="OMEGA[:first|prev]: also dump T<t>cd/ with LoopCD at t >= 2")
+    ap.add_argument("--batch", type=int, default=1, help="rows per layer-major forward (each pays the expert decode once;"
+                                                          " the logits do not depend on the grouping)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     out = Path(a.out)
@@ -106,13 +108,15 @@ def main(argv=None):
         model.loop_cd_omega, model.loop_cd_ref = c if c is not None else (0.0, "prev")
         d = out / (f"T{t}cd" if c is not None else f"T{t}")
         d.mkdir(exist_ok=True)
-        for r, p in zip(rows, prompts):
-            hs, pres = model.final_states([r], none, scale)
-            lg = logits_rows(model, hs[0], pres[0], r)
-            lg.tofile(d / f"{p['id']}.f32")
-            vocab = int(lg.shape[1])
-            print(json.dumps({"T": t, "loop_cd": c, "id": p["id"], "n": int(lg.shape[0]), "vocab": int(lg.shape[1]),
-                              "peak_gib": round(mx.get_peak_memory() / 2**30, 1)}), flush=True)
+        for b0 in range(0, len(rows), max(1, a.batch)):
+            br, bp = rows[b0:b0 + max(1, a.batch)], prompts[b0:b0 + max(1, a.batch)]
+            hs, pres = model.final_states(br, none, scale)
+            for r, p, h, pre in zip(br, bp, hs, pres):
+                lg = logits_rows(model, h, pre, r)
+                lg.tofile(d / f"{p['id']}.f32")
+                vocab = int(lg.shape[1])
+                print(json.dumps({"T": t, "loop_cd": c, "id": p["id"], "n": int(lg.shape[0]), "vocab": int(lg.shape[1]),
+                                  "peak_gib": round(mx.get_peak_memory() / 2**30, 1)}), flush=True)
     (out / "meta.json").write_text(json.dumps({"ckpt": str(a.ckpt), "loop_sha256": lcfg["loop_sha256"], "zero": a.zero,
                                                "depths": depths, "vocab": vocab, "lora_round": block.LORA_ROUND[0], "scale": scale,
                                                "control": model.control, "items": a.items, "limit": a.limit,

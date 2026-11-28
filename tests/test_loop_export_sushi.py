@@ -138,3 +138,35 @@ def test_v2_compare_reads_the_loopcd_dump_under_its_label(tmp_path, capsys):
     C.main(["--dump", str(tmp_path / "dump"), "--sushi", f"2cd={fx}", "--json", str(tmp_path / "v2.json")])
     r = json.loads((tmp_path / "v2.json").read_text())[0]
     assert r["T"] == "2cd" and r["positions"] == n and r["top1"] == 1.0
+
+
+def test_dump_logits_batches_rows_and_dumps_loopcd_beside_each_depth(tmp_path, monkeypatch):
+    """loop_dump_logits on the synthetic stem model: --batch 3 writes the bytes --batch 1 does, --loop-cd adds T2cd/ (other
+    logits than T2/) and no T1cd/, and meta.json records it."""
+    import loop_dump_logits as LD
+    d, spec, loop = _ckpt(tmp_path)
+    m = _model(core=(22, 24), passes=3, mode="stem")
+    plain_load = m.load_row
+    m.load_row = lambda entry, n, comp=None: plain_load(int(Path(entry).name), n, comp)
+    monkeypatch.setattr(LD.LP, "LoopModel", lambda *a, **k: m)
+    g = np.random.default_rng(8)
+    items = []
+    for k in range(3):
+        ids = [int(x) for x in g.integers(0, 96, 20 + 3 * k)]
+        e = tmp_path / "entries" / f"{400 + k}"
+        e.mkdir(parents=True)
+        (e / "entry.json").write_text(json.dumps({"key": {"tokens_hex": T.tokens_hex(ids[:-1])}}))
+        items.append({"id": f"r{k}", "input_ids": ids, "loss_start": 6})
+    (tmp_path / "items.jsonl").write_text("".join(json.dumps(it) + "\n" for it in items))
+    args = ["--pack", "unused", "--entries", str(tmp_path / "entries"), "--items", str(tmp_path / "items.jsonl"),
+            "--ckpt", str(d), "--depths", "1,2", "--max-positions", "8", "--loop-cd", "0.25:first"]
+    LD.main(args + ["--out", str(tmp_path / "one")])
+    LD.main(args + ["--out", str(tmp_path / "all"), "--batch", "3"])
+    for sub in ("T1", "T2", "T2cd"):
+        for k in range(3):
+            a, b = (tmp_path / o / sub / f"r{k}.f32" for o in ("one", "all"))
+            assert a.read_bytes() == b.read_bytes(), (sub, k)
+    assert not (tmp_path / "one" / "T1cd").exists()
+    assert all((tmp_path / "one" / "T2" / f"r{k}.f32").read_bytes() != (tmp_path / "one" / "T2cd" / f"r{k}.f32").read_bytes()
+               for k in range(3))
+    assert json.loads((tmp_path / "one" / "meta.json").read_text())["loop_cd"] == {"omega": 0.25, "ref": "first"}
