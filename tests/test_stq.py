@@ -110,6 +110,43 @@ def test_decode_bitexact_full_matrix(path):
     assert np.array_equal(np.array(m).view(np.int16), d["M_bits"])
 
 
+# ---------- T1 off Apple GPUs: the array-ops decode (any backend) and the CUDA kernel (CUDA hosts) ----------
+@pytest.mark.parametrize("case", DECODE_CASES)
+def test_decode_ops_bitexact(case):
+    d = _load(case)
+    got = np.array(stq.decode_ops(mx.array(d["packed"]), _dec(d))).view(np.int16)
+    assert got.shape == d["M_bits"].shape
+    assert np.array_equal(got, d["M_bits"]), f"{case}: {int((got != d['M_bits']).sum())} weights differ"
+
+
+def test_decode_ops_chunked_equals_whole_and_planted_defect_turns_red():
+    d = _load(next(c for c in DECODE_CASES if c.startswith("syn_pair1-w16-v1_w16_n40")))
+    whole = np.array(stq.decode_ops(mx.array(d["packed"]), _dec(d)))
+    one_tile_row = np.array(stq.decode_ops(mx.array(d["packed"]), _dec(d), max_elems=1))  # one tile row per chunk
+    assert np.array_equal(whole.view(np.int16), one_tile_row.view(np.int16))
+    as_hash = stq.StqDecode("spec1", 16, "spec1-w16")  # same window, no pairing
+    assert not np.array_equal(np.array(stq.decode_ops(mx.array(d["packed"]), as_hash)).view(np.int16), d["M_bits"])
+
+
+def test_decode_backend_dispatch(monkeypatch):
+    monkeypatch.setattr(stq.mx.metal, "is_available", lambda: False)
+    monkeypatch.delenv("STQ_DECODE", raising=False)
+    assert stq.decode_backend() == "ops"
+    d = _load(DECODE_CASES[0])
+    assert np.array_equal(np.array(stq.decode(mx.array(d["packed"]), _dec(d))).view(np.int16), d["M_bits"])
+    monkeypatch.setenv("STQ_DECODE", "cuda")
+    assert stq.decode_backend() == "cuda"
+
+
+@pytest.mark.skipif(not (hasattr(mx, "cuda") and mx.cuda.is_available()), reason="needs MLX's CUDA backend")
+@pytest.mark.parametrize("case", DECODE_CASES)
+def test_decode_cuda_kernel_bitexact(case, monkeypatch):
+    monkeypatch.setenv("STQ_DECODE", "cuda")
+    d = _load(case)
+    got = np.array(stq.decode(mx.array(d["packed"]), _dec(d))).view(np.int16)
+    assert np.array_equal(got, d["M_bits"]), f"{case}: {int((got != d['M_bits']).sum())} weights differ"
+
+
 # ---------- frozen linear, Tier A (fp32) ----------
 def _rel(a, b):
     a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)

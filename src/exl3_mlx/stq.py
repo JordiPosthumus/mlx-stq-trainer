@@ -1,5 +1,5 @@
-"""STQ trellis decode for sushi's DeepSeek-V4.1 STQ packs, in MLX (Metal), bit-exact with the PyTorch spec
-(`dsv41/stq.py` at the dsv41-wide SOURCE_SHA256, itself bit-exact with sushi's host decode).
+"""STQ trellis decode for sushi's DeepSeek-V4.1 STQ packs, in MLX (Metal; CUDA or array ops elsewhere), bit-exact with
+the PyTorch spec (`dsv41/stq.py` at the dsv41-wide SOURCE_SHA256, itself bit-exact with sushi's host decode).
 
 STQ is EXL3's trellis with new codebooks and a general rate n (halfwords per 256-weight tile, even, 16..128). Weight t's
 16-bit codeword is the ring window ending at bit ((t+1)*n) >> 4 of the tile's n-halfword ring; a window w<16 masks it
@@ -9,7 +9,8 @@ in f32, rounded to f16, times 4096 in f32, rounded to f16):
 - pair1: ring slots 2j and 2j+1 both decode from the codeword of slot 2j+1: p = cw * mult, w[2j] = hss(p & mask0),
   w[2j+1] = hss(rotl32(p, rot) & mask1).
 The decode is a 65536 (hash-mask) or 2x65536 (pair1) fp16 LUT indexed by the raw codeword (the window mask is folded
-into the LUT) plus a per-weight ring-window extraction in a Metal kernel (one thread per weight).
+into the LUT) plus a per-weight ring-window extraction in a Metal kernel (one thread per weight); off Apple GPUs the
+same extraction runs as array ops (decode_ops) or, with STQ_DECODE=cuda, as a CUDA kernel (decode_backend()).
 
 The tables are copied from dsv41/stq.py (our own code); no sushi source is copied.
 """
@@ -18,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import struct
 from dataclasses import dataclass
 from functools import lru_cache
@@ -192,6 +194,28 @@ _DECODE_SRC = r"""
 """
 _KERNEL = None
 
+# The same per-weight ring-window extraction for MLX's CUDA backend (mx.fast.cuda_kernel: one thread per weight).
+_DECODE_CUDA_SRC = r"""
+    unsigned int idx = (unsigned int)cooperative_groups::this_grid().thread_rank();
+    unsigned int K = TK * 16, NO = TN * 16;
+    if (idx >= K * NO) return;
+    unsigned int row = idx / NO, col = idx % NO;
+    unsigned int r = row % 16, c = col % 16;
+    unsigned int i = ((c % 8) * 4 + (r % 8) / 2) * 8 + (r % 2) + (r / 8) * 2 + (c / 8) * 4;
+    unsigned int src = PAIR ? (i | 1u) : i;
+    unsigned int end = ((src + 1) * N) >> 4;
+    unsigned int ring_bits = 16 * N;
+    unsigned int start = (end + ring_bits - 16) % ring_bits;
+    unsigned int q = start / 16, rsh = 16 - (start % 16);
+    unsigned int base = ((row / 16) * TN + (col / 16)) * N;
+    unsigned int a = (unsigned int)(unsigned short)packed[base + (q ^ 1u)];
+    unsigned int b = (unsigned int)(unsigned short)packed[base + (((q + 1) % N) ^ 1u)];
+    unsigned int code = (((a << 16) | b) >> rsh) & 0xFFFFu;
+    unsigned int sel = PAIR ? ((i & 1u) * 65536u) : 0u;
+    out[idx] = lut[code + sel];
+"""
+_CUDA_KERNEL = None
+
 
 def _kernel():
     global _KERNEL
@@ -201,6 +225,60 @@ def _kernel():
     return _KERNEL
 
 
+def _cuda_kernel():
+    global _CUDA_KERNEL
+    if _CUDA_KERNEL is None:
+        _CUDA_KERNEL = mx.fast.cuda_kernel(name="stq_decode_dense", input_names=["packed", "lut"],
+                                           output_names=["out"], source=_DECODE_CUDA_SRC)
+    return _CUDA_KERNEL
+
+
+def decode_backend() -> str:
+    """'metal' on Apple GPUs (the kernel every Mac result was made with). Elsewhere 'ops' (array ops, bit-exact on any
+    backend, checked against the spec fixtures) unless STQ_DECODE=cuda selects the CUDA kernel (bit-exact against the
+    same fixtures on the CUDA host before use: tests/test_stq.py)."""
+    if mx.metal.is_available():
+        return "metal"
+    if os.environ.get("STQ_DECODE") == "cuda":
+        return "cuda"
+    return "ops"
+
+
+@lru_cache(maxsize=None)
+def _ring_tables(n: int, pair: bool):
+    """Per in-tile position (r, c), flattened r-major: the two ring halfwords a weight's codeword spans, the right
+    shift that extracts it, and its LUT bank (pair1's odd slot reads the second table). Same index math as the kernels."""
+    r = np.arange(16, dtype=np.int64)[:, None]
+    c = np.arange(16, dtype=np.int64)[None, :]
+    i = ((c % 8) * 4 + (r % 8) // 2) * 8 + (r % 2) + (r // 8) * 2 + (c // 8) * 4
+    src = (i | 1) if pair else i
+    end = ((src + 1) * n) >> 4
+    start = (end + 16 * n - 16) % (16 * n)
+    q, rsh = start // 16, 16 - start % 16
+    sel = (i & 1) * 65536 if pair else np.zeros_like(i)
+    u32 = lambda x: mx.array(np.ascontiguousarray(x).reshape(-1).astype(np.uint32))  # noqa: E731
+    return u32(q ^ 1), u32(((q + 1) % n) ^ 1), u32(rsh), u32(sel)
+
+
+def decode_ops(packed: mx.array, dec: StqDecode, max_elems: int = 1 << 24) -> mx.array:
+    """decode() with MLX array ops only (no custom kernel): any backend. Tile rows go in chunks of <= max_elems weights
+    so the uint32 temporaries stay small."""
+    tk, tn, n = packed.shape
+    ia, ib, rsh, sel = _ring_tables(n, bool(dec.is_pair))
+    table = lut(dec, n)
+    p = mx.view(packed, mx.uint16) if packed.dtype == mx.int16 else packed
+    step = max(1, max_elems // (tn * 256))
+    out = []
+    for t0 in range(0, tk, step):
+        blk = p[t0:t0 + step].astype(mx.uint32)  # [tk', tn, n]
+        a = mx.take(blk, ia, axis=2)  # [tk', tn, 256]
+        b = mx.take(blk, ib, axis=2)
+        code = mx.bitwise_and(mx.right_shift(mx.bitwise_or(mx.left_shift(a, 16), b), rsh), 0xFFFF)
+        v = mx.take(table, code + sel)  # fp16 [tk', tn, 256]
+        out.append(v.reshape(-1, tn, 16, 16).transpose(0, 2, 1, 3).reshape(-1, tn * 16))
+    return out[0] if len(out) == 1 else mx.concatenate(out, axis=0)
+
+
 def decode(packed: mx.array, dec: StqDecode) -> mx.array:
     """M [in, out] fp16 (the decoded trellis in the rotated basis) from packed int16/uint16 [in/16, out/16, n]."""
     if packed.ndim != 3 or packed.dtype not in (mx.int16, mx.uint16):
@@ -208,6 +286,15 @@ def decode(packed: mx.array, dec: StqDecode) -> mx.array:
     tk, tn, n = packed.shape
     check_rate(n)
     total = tk * 16 * tn * 16
+    backend = decode_backend()
+    if backend == "ops":
+        return decode_ops(packed, dec)
+    if backend == "cuda":
+        (m,) = _cuda_kernel()(inputs=[packed, lut(dec, n)],
+                              template=[("TK", tk), ("TN", tn), ("N", n), ("PAIR", bool(dec.is_pair))],
+                              grid=(total, 1, 1), threadgroup=(256, 1, 1), output_shapes=[(tk * 16, tn * 16)],
+                              output_dtypes=[mx.float16])
+        return m
     (m,) = _kernel()(inputs=[packed, lut(dec, n)],
                      template=[("TK", tk), ("TN", tn), ("N", n), ("PAIR", bool(dec.is_pair))],
                      grid=(total, 1, 1), threadgroup=(256, 1, 1), output_shapes=[(tk * 16, tn * 16)],
