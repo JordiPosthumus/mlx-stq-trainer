@@ -202,7 +202,9 @@ def main(argv=None):
             power.recharge_pause(log)
             why = power.midrun()
             if why:
-                d = tr.save({"power_stop": why})
+                d = out / "ckpt" / f"step-{tr.step:06d}"
+                if not (d / "state.json").exists():  # a checkpoint step already saved it before on_step
+                    d = tr.save({"power_stop": why})
                 log({"event": "power_stop", "step": tr.step, "reason": why, "ckpt": str(d)})
                 raise SystemExit(f"power stop: {why}")
         if val and tr.step % a.val_every == 0:
