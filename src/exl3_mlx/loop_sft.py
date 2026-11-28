@@ -5,6 +5,10 @@ Per optimizer step (looped-Qwen v2/v3 recipe, the defaults of SFTConfig):
   - rows_per_step rows (grad accumulation); each row is a retention row with probability ret_frac;
   - rows go through the model in layer-major micro-batches of rows_per_pass, each micro-batch at ONE depth
     T ~ sample_depth (T in {2..max_train_passes}, P(T=2) = t2_prob; v3 trained {2,3,4} and found T=3/4 gains);
+    pass_tokens > 0 forms the micro-batches by a token budget instead (consecutive picks while their tokens sum to
+    at most pass_tokens; a longer row goes alone): a pass costs a large fixed amount (every touched expert of layers
+    21-39 is decoded once per pass, ~90 s on an M5 Max) plus ~25 ms/token, so short rows share a pass and the
+    activation memory (~3 MB/token at T = 3) stays bounded by the budget;
   - supervised row: token-mean CE of the final pass on ids[loss_start:] (deep supervision off: v2/v3 default)
     + 0.5 * lam_kl * sparse top-k KL to the T=1 teacher on the last kl_window targets (v3 --kl-on-all: anchoring every
     supervised row kept looped Qwen's style and stopping calibration);
@@ -47,6 +51,7 @@ class SFTConfig:
     steps: int = 600
     rows_per_step: int = 2
     rows_per_pass: int = 2
+    pass_tokens: int = 0  # > 0: micro-batches by token budget instead of rows_per_pass (module doc)
     max_train_passes: int = 3
     t2_prob: float = 0.65
     ret_frac: float = 0.25
@@ -66,6 +71,22 @@ class SFTConfig:
     scale: float = 2.0
     seed: int = 0
     control: bool = False  # the matched no-loop control: same core + coda LoRA, same data, trained at T = 1
+
+
+def pass_groups(picks, rows_per_pass, pass_tokens=0):
+    """The step's micro-batches, in pick order: rows_per_pass rows each, or (pass_tokens > 0) consecutive rows while
+    their tokens sum to at most pass_tokens (a row over the budget alone)."""
+    if pass_tokens <= 0:
+        return [picks[i:i + rows_per_pass] for i in range(0, len(picks), rows_per_pass)]
+    groups, cur, n = [], [], 0
+    for r in picks:
+        t = len(r["input_ids"]) - 1
+        if cur and n + t > pass_tokens:
+            groups.append(cur)
+            cur, n = [], 0
+        cur.append(r)
+        n += t
+    return groups + [cur] if cur else groups
 
 
 def sample_depth(rng, max_train_passes, t2_prob):
@@ -194,7 +215,7 @@ class LoopSFT:
             k = step * self.cfg.rows_per_step + j
             perm = self._perm(len(pool), k // len(pool), salt)
             picks.append(pool[int(perm[k % len(pool)])])
-        groups = [picks[i:i + self.cfg.rows_per_pass] for i in range(0, len(picks), self.cfg.rows_per_pass)]
+        groups = pass_groups(picks, self.cfg.rows_per_pass, self.cfg.pass_tokens)
         return [(g, 1 if self.cfg.control else sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob))
                 for g in groups]
 
@@ -291,6 +312,7 @@ class LoopSFT:
         if spec != self.m.spec:
             raise ValueError(f"{d}: loop spec {spec} != {self.m.spec}")
         saved, now = st.get("cfg") or {}, asdict(self.cfg)
+        saved = {**{k: v for k, v in asdict(SFTConfig()).items() if k not in saved}, **saved}  # fields added later
         diff = {k: (saved.get(k), now.get(k)) for k in sorted(set(saved) | set(now)) if saved.get(k) != now.get(k)}
         if diff:  # e.g. the control resumed without --control would silently train a hybrid
             raise ValueError(f"{d}: resume config differs from the checkpoint's (saved, now): {diff}")

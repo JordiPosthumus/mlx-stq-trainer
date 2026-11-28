@@ -40,6 +40,9 @@ def parse_args(argv=None):
     ap.add_argument("--steps", type=int, default=600)
     ap.add_argument("--rows-per-step", type=int, default=2)
     ap.add_argument("--rows-per-pass", type=int, default=2)
+    ap.add_argument("--pass-tokens", type=int, default=0,
+                    help="> 0: micro-batch rows by this token budget instead of --rows-per-pass (one pass has a large "
+                         "fixed cost; activation memory grows ~3 MB/token at T = 3)")
     ap.add_argument("--lr", type=float, default=1e-4, help="entry mixers A/B (the gates use lr * --gate-lr-mult)")
     ap.add_argument("--gate-lr-mult", type=float, default=20.0,
                     help="entry gates gs/gm train at lr * this; Adam caps a zero-init gate at sum(lr_t), so at 1x the "
@@ -127,6 +130,7 @@ def main(argv=None):
     val, sup = sup[:a.val_rows], sup[a.val_rows:]
     model = S_model(a, spec)
     cfg = S.SFTConfig(steps=a.steps, rows_per_step=a.rows_per_step, rows_per_pass=a.rows_per_pass,
+                      pass_tokens=a.pass_tokens,
                       max_train_passes=a.max_train_passes, t2_prob=a.t2_prob, ret_frac=a.ret_frac, lr=a.lr,
                       gate_lr_mult=a.gate_lr_mult,
                       lora_lr=a.lora_lr, wd=a.wd, lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all,

@@ -395,3 +395,41 @@ def test_one_step_from_init_moves_only_the_last_entrys_gate(tmp_path, monkeypatc
     st = LP.entry_stats(tr.m.loop)
     assert st[f"p{depth - 1}"]["gs_absmax"] > 0
     assert all(st[q]["gs_absmax"] == 0 for q in st if q != f"p{depth - 1}")
+
+
+def test_pass_groups_by_token_budget():
+    rows = [{"input_ids": [0] * (n + 1), "i": i} for i, n in enumerate([500, 400, 24000, 300, 300, 30000, 100])]
+    g = S.pass_groups(rows, 2, 0)
+    assert [[r["i"] for r in x] for x in g] == [[0, 1], [2, 3], [4, 5], [6]]  # rows_per_pass unchanged when off
+    g = S.pass_groups(rows, 2, 24576)
+    assert [[r["i"] for r in x] for x in g] == [[0, 1], [2, 3], [4], [5], [6]]  # in order; a row over budget alone
+    assert [r["i"] for x in g for r in x] == list(range(7))
+    assert all(sum(len(r["input_ids"]) - 1 for r in x) <= 24576 or len(x) == 1 for x in g)
+
+
+def test_plan_with_a_pass_token_budget(tmp_path):
+    """Short rows share a pass (one depth per pass), the plan stays replayable, and it trains."""
+    a, b = _trainer(tmp_path / "a", rows_per_step=3, pass_tokens=64), _trainer(tmp_path / "b", rows_per_step=3,
+                                                                                  pass_tokens=64)
+    for step in range(4):
+        pa = a.plan(step)
+        assert [([r["i"] for r in g], t) for g, t in pa] == [([r["i"] for r in g], t) for g, t in b.plan(step)]
+        assert sum(len(g) for g, _ in pa) == 3 and all(sum(len(r["input_ids"]) - 1 for r in g) <= 64 for g, _ in pa)
+        assert len(pa) < 3  # rows of 26-34 tokens: two share a pass
+    rec = a.train_step()
+    assert np.isfinite(rec["grad_norm"]) and rec["rows"] == 3 and len(rec["depths"]) == len(a.plan(0))
+
+
+def test_resume_of_a_checkpoint_saved_before_pass_tokens_existed(tmp_path):
+    import json
+    a = _trainer(tmp_path / "a")
+    a.train_step()
+    d = a.save()
+    st = json.loads((d / "state.json").read_text())
+    del st["cfg"]["pass_tokens"]  # a checkpoint written before the field: its default (0) is what it trained with
+    (d / "state.json").write_text(json.dumps(st))
+    ok = _trainer(tmp_path / "b")
+    ok.load(d)
+    assert ok.step == 1
+    with pytest.raises(ValueError, match="pass_tokens"):
+        _trainer(tmp_path / "c", pass_tokens=64).load(d)
