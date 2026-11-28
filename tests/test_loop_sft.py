@@ -444,3 +444,11 @@ def test_val_nll_batched_by_tokens_is_the_same_numbers(tmp_path):
         a = S.val_nll(tr.m, rows, [1, 2, 3], zero_gates=zero)
         b = S.val_nll(tr.m, rows, [1, 2, 3], zero_gates=zero, batch_tokens=10_000)  # every row in one forward
         assert b == pytest.approx(a, rel=1e-6)
+
+
+def test_checkpoint_is_written_before_on_step(tmp_path):
+    tr = _trainer(tmp_path, steps=2)
+    order = []
+    tr.log = lambda rec: order.append(rec["event"]) if rec.get("event") == "ckpt" else None
+    tr.run(2, ckpt_every=1, on_step=lambda rec: order.append("on_step"))
+    assert order == ["ckpt", "on_step", "ckpt", "on_step"]

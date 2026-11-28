@@ -330,10 +330,12 @@ class LoopSFT:
         while self.step < until:
             rec = self.train_step()
             self.log(rec)
-            if on_step:
-                on_step(rec)
+            # checkpoint BEFORE on_step (val / probe val, up to ~45 min): benchmarks can start on it at once, and a crash
+            # or stop during the val never loses the step's weights (the val does not change them)
             if self.step % ckpt_every == 0 or self.step == until:
                 self.log({"event": "ckpt", "step": self.step, "dir": str(self.save())})
+            if on_step:
+                on_step(rec)
 
 
 def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0):
