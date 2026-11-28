@@ -53,12 +53,16 @@ serve_run() {  # $1 = tag, rest = request names in order
   local tag=$1; shift
   "$SUSHI" --serve "${common[@]}" --loop "$OUT/export" --loop-depth 2 --port $PORT --log-file "$OUT/serve-$tag.log" &
   local pid=$!
-  for i in {1..600}; do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 1; done
+  for i in {1..600}; do
+    curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
+    kill -0 $pid 2>/dev/null || { echo "[v1] server $tag exited before /health (see serve-$tag.log)"; return 1; }
+    sleep 1
+  done
   local k=0
   for r in "$@"; do
     k=$((k + 1))
     body $r | curl -sf "http://127.0.0.1:$PORT/v1/chat/completions" -H 'content-type: application/json' -d @- \
-      | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])' > "$OUT/$tag-$k-$r.txt"
+      | "$PY" -c 'import json,sys; m=json.load(sys.stdin)["choices"][0]["message"]; t=(m.get("reasoning_content") or "")+"\n----\n"+(m.get("content") or ""); assert t.strip("-\n"), "empty reply"; print(t)' > "$OUT/$tag-$k-$r.txt"
   done
   kill $pid; wait $pid || true
 }
@@ -67,7 +71,8 @@ serve_run() {  # $1 = tag, rest = request names in order
 echo "[v1] KLD (want 0 everywhere):"
 for f in "$OUT"/T1-*.json "$OUT"/zeroT*-*.json; do echo "  ${f:t}: $("$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print({k: d[k] for k in d if "kld" in k or "top1" in k or "match" in k})' "$f")"; done
 grep -h "\[cache\]" "$OUT"/serve-warm.log | tail -3 || true
-if cmp -s "$OUT/warm-2-B.txt" "$OUT/warm-3-B.txt" && cmp -s "$OUT/warm-3-B.txt" "$OUT/cold-1-B.txt"; then
+if [ -s "$OUT/cold-1-B.txt" ] && [ "$(wc -c < "$OUT/cold-1-B.txt")" -gt 20 ] && \
+   cmp -s "$OUT/warm-2-B.txt" "$OUT/warm-3-B.txt" && cmp -s "$OUT/warm-3-B.txt" "$OUT/cold-1-B.txt"; then
   echo "[v1] restore: PASS (restored B == first B == cold B)"
 else
   echo "[v1] restore: FAIL"; diff "$OUT/warm-3-B.txt" "$OUT/cold-1-B.txt" | head -20
