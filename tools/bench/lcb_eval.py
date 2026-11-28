@@ -32,6 +32,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 
+REASONING_TAIL = 3000  # chars of reasoning kept per result
 CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL)
 LCB_IMPORTS = (
     "from typing import *\n"
@@ -294,7 +295,9 @@ def main(argv=None):
                "platform": it["platform"], "passed": bool(passed), "cap_hit": choice.get("finish_reason") == "length",
                "finish_reason": choice.get("finish_reason"), "completion_tokens": usage.get("completion_tokens"),
                "wall_s": round(wall, 1), "error": err, "content": content,
-               "reasoning_chars": len(msg.get("reasoning_content") or "")}
+               "reasoning_chars": len(msg.get("reasoning_content") or ""),
+               # the reasoning's end: shows why a run stopped without an answer (an EOS inside the thinking) or looped
+               "reasoning_tail": (msg.get("reasoning_content") or "")[-REASONING_TAIL:]}
         with lock:
             with res_f.open("a") as f:
                 f.write(json.dumps(rec) + "\n")

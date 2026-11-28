@@ -92,6 +92,8 @@ def test_end_to_end_against_a_fake_server(tmp_path):
     assert summ["n"] == 2 and summ["pass_at_1"] == 1.0 and summ["cap_hits"] == 0
     assert seen[0]["reasoning_effort"] == "high" and seen[0]["max_tokens"] == 32768 and seen[0]["temperature"] == 1.0
     assert "top_k" not in seen[0] and seen[0]["model"] == "dsv41"
+    rec = json.loads((out / "results.jsonl").read_text().splitlines()[0])
+    assert rec["reasoning_chars"] == 5 and rec["reasoning_tail"] == "think"
     E.main(args)  # resumable: nothing re-requested (server is down)
     assert len((out / "results.jsonl").read_text().splitlines()) == 2
 
