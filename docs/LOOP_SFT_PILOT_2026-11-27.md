@@ -180,6 +180,10 @@ sha-verified against their relay manifests and receipts, decontaminated with 0 d
 - **B step 25 (probe, the same 8 rows):** loop gain 0.0017 (pilot at step 25: −0.0002), looped state 0.0031 (pilot at
   step 100 on these rows: 0.0003). Peak 95.6 GB. 203 s/step vs the pilot's 144 s, all from row length (7.7k vs 4.0k
   tokens/step; per token T = 2 14.9 vs 15.9 ms, T = 3 24.1 vs 23.9 ms).
+- **B's step-100 rule, user decision 2026-11-28 09:40:** B continues to step 200 whatever the step-100 val says; the
+  decision is made at step 200 on LCB v6-20 (B-200 at T=2 + LoopCD, `bench_ckpt2.sh … 200`, queued) plus the step-200
+  val and its per-source read. Reason: the gate is a mean over three val sources, one of which (the model's own
+  reasoning traces) loses under any change to the model, so the mean alone cannot separate drift from damage.
 - **M2 queue (`~/kforge-loop/m2_eval_queue.sh`, `queue.txt`):** one arm per invocation (per-arm cache), base computed
   once per set; each B checkpoint (rsynced by `sync_b_ckpts_m2.sh` on the M5, optimizer excluded) gets its pilot-val
   read (loop, anchor-only) before the next arm. The pilot's code and agent sets run base / loop / anchor-only / LoopCD
