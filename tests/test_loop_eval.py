@@ -93,6 +93,101 @@ def test_parse_arm_loop0():
     assert a["kind"] == "loop0" and a["T"] == 2
 
 
+def test_parse_arm_loopcd():
+    a = LE.parse_arm("c=loopcd:runs/x/ckpt/step-000300@3:0.15")
+    assert (a["kind"], a["path"], a["T"], a["omega"], a["ref"]) == ("loopcd", "runs/x/ckpt/step-000300", 3, 0.15, "prev")
+    assert LE.parse_arm("c=loopcd:runs/x@2:0.25:first")["ref"] == "first"
+    for bad in ("c=loopcd:runs/x", "c=loopcd:runs/x@2", "c=loopcd:runs/x@1:0.25", "c=loopcd:runs/x@2:-0.1",
+                "c=loopcd:runs/x@2:0.25:last", "c=loopcd:runs/x@2:nan", "c=loopcd:runs/x@2:0.25:prev:x"):
+        with pytest.raises(SystemExit):
+            LE.parse_arm(bad)
+
+
+def _stem_ckpt(tmp_path, passes=2):
+    """A stem checkpoint with open gates (its passes differ) and nonzero core / coda LoRA, as the SFT run saves it."""
+    from test_loop_stem import _open
+    m = _model(core=(22, 24), passes=passes, mode="stem")
+    loop = _open(m.new_loop(), np.random.default_rng(4))
+    d = tmp_path / "ckpt" / "step-000010"
+    LP.save_loop(d / "loop", m.spec, loop, training={"step": 10, "cfg": {"scale": 2.0}})
+    return m, d
+
+
+def _arm_scores(m, spec, items, rows):
+    return LE.run_arm(m, LE.parse_arm(spec), items, rows, 2, lambda rec: None)
+
+
+def test_loopcd_arm_at_omega_0_is_the_loop_arm_bit_for_bit_and_moves_the_scores_above(tmp_path):
+    m, d = _stem_ckpt(tmp_path)
+    items = _items()
+    rows = [{"entry": 300 + k, "input_ids": it["input_ids"], "loss_start": it["loss_start"], "i": k}
+            for k, it in enumerate(items)]
+    for t in (2, 3):
+        plain = _arm_scores(m, f"l=loop:{d}@{t}", items, rows)
+        for ref in ("first", "prev"):
+            assert _arm_scores(m, f"c=loopcd:{d}@{t}:0:{ref}", items, rows) == plain
+        moved = {ref: _arm_scores(m, f"c=loopcd:{d}@{t}:0.25:{ref}", items, rows) for ref in ("first", "prev")}
+        for ref, res in moved.items():
+            assert all(r["nll"] != p["nll"] for r, p in zip(res, plain)), (t, ref)
+        # T = 2: the pass before the last is the first; T = 3: they differ
+        assert (moved["first"] == moved["prev"]) == (t == 2)
+        # the next arm of another kind runs without LoopCD again
+        assert _arm_scores(m, f"l=loop:{d}@{t}", items, rows) == plain
+
+
+def test_loop_cd_keeps_each_token_and_stream_rms_and_is_the_last_pass_at_omega_0():
+    g = np.random.default_rng(3)
+    final = mx.array((g.standard_normal((7, 4, D)) * g.uniform(0.5, 3.0, (7, 4, 1))).astype(np.float32))
+    ref = final + mx.array((0.3 * g.standard_normal((7, 4, D))).astype(np.float32))
+    rms = lambda x: np.sqrt(np.mean(np.asarray(x, np.float64) ** 2, axis=-1))  # noqa: E731
+    out = LP.loop_cd(final, ref, 0.25)
+    np.testing.assert_allclose(rms(out), rms(final), rtol=1e-5)
+    h = np.asarray(final, np.float64) + 0.25 * (np.asarray(final, np.float64) - np.asarray(ref, np.float64))
+    np.testing.assert_allclose(np.asarray(out, np.float64), h * (rms(final) / rms(h))[..., None], rtol=1e-4, atol=1e-6)
+    assert mx.array_equal(LP.loop_cd(final, ref, 0.0), final).item()
+    fb, rb = final.astype(mx.bfloat16), ref.astype(mx.bfloat16)
+    ob = LP.loop_cd(fb, rb, 0.25)
+    assert ob.dtype == mx.bfloat16
+    np.testing.assert_allclose(rms(ob.astype(mx.float32)), rms(fb.astype(mx.float32)), rtol=1e-2)
+    np.testing.assert_allclose(rms(LP.rms_match(mx.array(h.astype(np.float32)), final)), rms(final), rtol=1e-5)
+    assert LP.loop_cd_pass(0.25, "first", 3) == 0 and LP.loop_cd_pass(0.15, "prev", 3) == 1
+    assert LP.loop_cd_pass(0.0, "prev", 3) is None and LP.loop_cd_pass(0.25, "prev", 1) is None
+    with pytest.raises(ValueError):
+        LP.loop_cd_pass(0.25, "last", 2)
+
+
+def test_loop_model_loop_cd_is_forward_only():
+    m = _model(passes=2)
+    lora = _all_lora(m)
+    m.set_loop(LP.init_loop(m.spec, lora, D))
+    loop = m.loop
+    loop["entry"][1]["gs"] = mx.full((4, D), 0.2, dtype=mx.float32)
+    m.set_loop(loop)
+    rows = [{"entry": 500 + k, "input_ids": list(range(20 + k)), "loss_start": 5, "i": k} for k in range(2)]
+    def train_chain():  # the forward rows_grads runs (keep=True)
+        return m._forward_rows(*m._load_rows(rows, None), lora, 2.0, True)[0]
+
+    plain, kept = m.final_states(rows, lora, 2.0), train_chain()
+    m.loop_cd_omega = 0.25
+    cd = m.final_states(rows, lora, 2.0)
+    assert not any(mx.array_equal(a, b).item() for a, b in zip(cd[0], plain[0]))
+    assert all(mx.array_equal(a, b).item() for a, b in zip(train_chain(), kept))  # training never takes it
+    m.loop_cd_omega = 0.0
+    again = m.final_states(rows, lora, 2.0)
+    assert all(mx.array_equal(a, b).item() for a, b in zip(again[0], plain[0]))
+
+
+def test_arm_identity_names_the_loopcd_weight_and_reference(tmp_path):
+    m, d = _stem_ckpt(tmp_path)
+    a = LE.parse_arm(f"c=loopcd:{d}@2:0.25")
+    base = LE.arm_identity(a, "items1")
+    assert base == LE.arm_identity(dict(a), "items1")
+    assert base != LE.arm_identity(dict(a, omega=0.15), "items1")
+    assert base != LE.arm_identity(dict(a, ref="first"), "items1")
+    assert base != LE.arm_identity(LE.parse_arm(f"l=loop:{d}@2"), "items1")
+    assert "omega" not in LE.arm_identity(LE.parse_arm(f"l=loop:{d}@2"), "items1")["arm"]
+
+
 def test_stop_item_scores_the_stop_token_logprob():
     m = _model(passes=2)
     m.set_loop(LP.init_loop(m.spec, _all_lora(m), D))

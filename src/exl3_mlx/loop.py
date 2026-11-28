@@ -108,6 +108,29 @@ def entry_apply(anchor, s, gs, gm, a, b):
     return out.astype(anchor.dtype)
 
 
+def rms_match(src, ref):
+    """src with its RMS over the last axis matched to ref's per row (fp32 in, as the caller casts)."""
+    return src * (_rms(ref) / _rms(src))
+
+
+def loop_cd(final, ref, omega):
+    """LoopCD-Hidden (looped-Qwen _apply_loop_cd, arXiv:2610.02185), inference only: the last pass's output pushed omega
+    further from a reference pass's, final + omega * (final - ref) in fp32, its RMS matched to final's per (token,
+    stream) over the hidden axis, rounded once to final's dtype. sushi's --loopcd-omega (dsv41_model.loopCd) op for op."""
+    mf, rf = final.astype(mx.float32), ref.astype(mx.float32)
+    return rms_match(mf + float(omega) * (mf - rf), mf).astype(final.dtype)
+
+
+def loop_cd_pass(omega, ref, passes):
+    """The pass (from 0) whose output LoopCD extrapolates from: 0 (ref "first") or passes - 2 ("prev"); None when it is
+    off (omega 0 or one pass)."""
+    if ref not in ("first", "prev"):
+        raise ValueError(f"loop_cd_ref {ref!r}: first | prev")
+    if float(omega) == 0.0 or int(passes) < 2:
+        return None
+    return 0 if ref == "first" else int(passes) - 2
+
+
 def entry_is_zero(e):
     return not (bool(mx.any(e["gs"] != 0).item()) or bool(mx.any(e["gm"] != 0).item()))
 
@@ -482,6 +505,9 @@ class LoopModel(T.Model):
         self.keep_ffn_side = True
         self.control = False  # stem: the matched no-loop control (core + coda LoRA trained and used at T = 1)
         self._zero = {}
+        # eval-only LoopCD-Hidden (loop_cd): forward-only chains (keep=False) at passes >= 2; omega 0 = the plain loop
+        self.loop_cd_omega = 0.0
+        self.loop_cd_ref = "prev"
 
     @classmethod
     def from_parts(cls, spec, *, cfg, layers, weights, head, norm, load_row, boundary=20, spec_layers=(),
@@ -559,6 +585,8 @@ class LoopModel(T.Model):
         anchor = (hs, pres)
         sel0 = list(state["selected"])  # the selection the core's first layer read on pass 0
         s0 = sel_p0 = None
+        cd_at = None if keep else loop_cd_pass(self.loop_cd_omega, self.loop_cd_ref, self.passes)
+        cd_ref = None
         for p in range(self.passes):
             if p:
                 q = self._q(p)
@@ -572,6 +600,10 @@ class LoopModel(T.Model):
                 hs, pres = run(L, p, "core", hs, pres)
             if p == 0:
                 s0, sel_p0 = (hs, pres), list(state["selected"])
+            if p == cd_at:
+                cd_ref = hs
+        if cd_ref is not None:  # the coda reads the extrapolated streams; its collapse weights stay the last pass's
+            hs = [loop_cd(h, r, self.loop_cd_omega) for h, r in zip(hs, cd_ref)]
         for L in self.coda:
             hs, pres = run(L, 0, "coda", hs, pres)
         return hs, pres, {"visits": visits, "anchor": anchor, "m_prev": m_prev, "s0": s0, "sel_p0": sel_p0,

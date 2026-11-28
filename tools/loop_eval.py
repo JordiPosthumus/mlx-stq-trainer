@@ -11,6 +11,9 @@ Arms (repeat --arm NAME=SPEC):
   loop0:<ckpt dir>[@T]    the same checkpoint with every entry gate at 0 (LP.zero_loop): at T >= 2 the trained
                           core + coda LoRA without the looped state. loop vs loop0 at the same T is the loop's own
                           contribution, paired on the same items and the same adapters (the low-variance read).
+  loopcd:<ckpt dir>@T:<omega>[:first|prev]
+                          the loop arm at depth T (>= 2) with eval-only LoopCD-Hidden (LP.loop_cd) before the coda,
+                          reference pass first or prev (default); omega 0 is the loop arm bit for bit
 Per item: choice -> correct (gold letter has the highest log-prob of A-D), margin; greedy -> exact (every gold token
 and the EOS is the argmax), answer_exact (the answer tokens only), nll; nll -> mean NLL; stop -> mean log P(stop_id)
 over a reasoning prefix that does NOT stop there (higher = more early-</think> risk), plus the prefix NLL;
@@ -18,8 +21,9 @@ nll_mask (held-out agent trajectories) -> mean NLL over the loss_mask (assistant
 (dsv41_turns.GROUPS: reasoning, toolcall, content, all) with token counts; summaries and paired stats per group. Paired
 comparisons of every arm against base and against --control: wins / losses with an exact two-sided sign test, mean NLL
 (and stop log-prob) delta with a paired sign-flip p (10k permutations, seeded).
-Results are cached per arm with a provenance sidecar (arm spec, checkpoint sha256, depth, items sha256) and reused only
-on an exact match (review 2026-11-27: a rerun into the same --out used to return the previous checkpoint's numbers).
+Results are cached per arm with a provenance sidecar (arm spec, checkpoint sha256, depth, LoopCD omega/ref, items
+sha256) and reused only on an exact match (review 2026-11-27: a rerun into the same --out used to return the previous
+checkpoint's numbers).
 
   MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-eval -- python tools/loop_eval.py --pack <view> \
       --entries <eval entries root> --items evalset/items.jsonl --out runs/loop-eval \
@@ -57,10 +61,21 @@ def parse_arm(text):
     kind, _, rest = spec.partition(":")
     if kind == "base":
         return {"name": name, "kind": "base"}
-    if kind not in ("adapter", "loop", "loop0") or not rest:
-        raise SystemExit(f"--arm {text!r}: base | adapter:<dir> | loop:<ckpt dir>[@T] | loop0:<ckpt dir>[@T]")
+    usage = (f"--arm {text!r}: base | adapter:<dir> | loop:<ckpt dir>[@T] | loop0:<ckpt dir>[@T] | "
+             "loopcd:<ckpt dir>@T:<omega>[:first|prev]")
+    if kind not in ("adapter", "loop", "loop0", "loopcd") or not rest:
+        raise SystemExit(usage)
     path, _, depth = rest.partition("@")
-    return {"name": name, "kind": kind, "path": path, "T": int(depth) if depth else None}
+    if kind != "loopcd":
+        return {"name": name, "kind": kind, "path": path, "T": int(depth) if depth else None}
+    parts = depth.split(":")
+    try:
+        t, omega, ref = int(parts[0]), float(parts[1]), (parts[2] if len(parts) > 2 else "prev")
+    except (ValueError, IndexError):
+        raise SystemExit(usage) from None
+    if len(parts) > 3 or t < 2 or not math.isfinite(omega) or omega < 0 or ref not in ("first", "prev"):
+        raise SystemExit(f"{usage} (T >= 2, omega >= 0)")
+    return {"name": name, "kind": kind, "path": path, "T": t, "omega": omega, "ref": ref}
 
 
 def adapter_dir(path):
@@ -156,10 +171,12 @@ def mask_scores(item, nll, hit):
 
 
 def arm_identity(arm, items_sha256):
-    """What an arm's cached results must match to be reused: the arm spec, the scored checkpoint's sha256 and the
-    items. Changing a path, a depth, loop vs loop0, the checkpoint's contents or the item set forces a recompute."""
-    ident = {"arm": {k: arm.get(k) for k in ("kind", "path", "T")}, "items_sha256": items_sha256}
-    if arm["kind"] in ("loop", "loop0"):
+    """What an arm's cached results must match to be reused: the arm spec (LoopCD's omega and ref included), the
+    scored checkpoint's sha256 and the items. Changing a path, a depth, loop vs loop0, the LoopCD weight, the
+    checkpoint's contents or the item set forces a recompute."""
+    keys = ("kind", "path", "T") + (("omega", "ref") if arm["kind"] == "loopcd" else ())
+    ident = {"arm": {k: arm.get(k) for k in keys}, "items_sha256": items_sha256}
+    if arm["kind"] in ("loop", "loop0", "loopcd"):
         ident["loop_sha256"] = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())["loop_sha256"]
     if arm["kind"] != "base" and (adapter_dir(arm["path"]) / "adapter_config.json").exists():
         ident["adapter_sha256"] = json.loads((adapter_dir(arm["path"]) / "adapter_config.json").read_text())[
@@ -185,6 +202,7 @@ def batches(rows, batch, batch_tokens=0):
 
 def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
     model.control = False
+    model.loop_cd_omega, model.loop_cd_ref = float(arm.get("omega", 0.0)), arm.get("ref", "prev")
     if arm["kind"] == "base":
         lora, scale = base_lora(model.layers), 0.0
         model.passes = 1
@@ -197,7 +215,7 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
             lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
             scale = float(lcfg.get("training", {}).get("cfg", {}).get("scale", 2.0))
         model.passes = 1
-        if arm["kind"] in ("loop", "loop0"):
+        if arm["kind"] in ("loop", "loop0", "loopcd"):
             spec, loop = LP.load_loop(Path(arm["path"]) / "loop", block.SITES)
             if spec.core != model.spec.core:
                 raise SystemExit(f"arm {arm['name']}: core {spec.core} != the model's {model.spec.core}")
@@ -210,6 +228,8 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
                     raise SystemExit(f"arm {arm['name']}: loop0 of a --control checkpoint is meaningless (no entries)")
                 model.set_loop(LP.zero_loop(loop))
             model.passes = 1 if model.control else int(arm["T"] or spec.passes)
+            if arm["kind"] == "loopcd" and model.passes < 2:
+                raise SystemExit(f"arm {arm['name']}: LoopCD needs a loop at T >= 2 (a --control checkpoint runs T = 1)")
     out, t0 = [], time.perf_counter()
     for k, (b0, b1) in enumerate(batches(rows, batch, batch_tokens)):
         chunk_items, chunk_rows = items[b0:b1], rows[b0:b1]
@@ -330,7 +350,7 @@ def main():
         raise SystemExit(f"{len(missing)} items have no cached entry (first {missing[:5]}); run the producer first")
     rows = [{"entry": idx[T.tokens_hex(it["input_ids"][:-1])], "input_ids": it["input_ids"],
              "loss_start": it["loss_start"], "i": k} for k, it in enumerate(items)]
-    first_loop = next((x for x in arms if x["kind"] in ("loop", "loop0")), None)
+    first_loop = next((x for x in arms if x["kind"] in ("loop", "loop0", "loopcd")), None)
     spec = LP.load_loop(Path(first_loop["path"]) / "loop", block.SITES)[0] if first_loop else LP.LoopSpec(28, 36)
     t0 = time.perf_counter()
     model = LP.LoopModel(a.pack, spec, layers=LAYERS, boundary=20, frozen_spec_layers=(20,))
