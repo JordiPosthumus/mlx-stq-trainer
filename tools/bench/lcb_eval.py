@@ -158,13 +158,22 @@ def select_subset(items, n, seed, difficulties=("medium", "hard")):
     return sorted(it["question_id"] for it in out)
 
 
+def _auth_headers(a):
+    """Authorization from a key FILE (never a literal on the command line or in logs); nothing else identifies us."""
+    h = {"Content-Type": "application/json"}
+    if getattr(a, "api_key_file", None):
+        h["Authorization"] = "Bearer " + Path(a.api_key_file).expanduser().read_text().strip()
+    return h
+
+
 def chat(server, model, prompt, a):
     payload = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": a.max_tokens,
                "temperature": a.temperature, "top_p": a.top_p, "seed": a.seed, "stream": False}
     if a.effort:
         payload["reasoning_effort"] = a.effort
-    req = urllib.request.Request(server.rstrip("/") + "/v1/chat/completions", data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(server.rstrip("/") + "/chat/completions" if a.api_base else
+                                 server.rstrip("/") + "/v1/chat/completions", data=json.dumps(payload).encode(),
+                                 headers=_auth_headers(a))
     with urllib.request.urlopen(req, timeout=a.request_timeout) as r:
         return json.loads(r.read())
 
@@ -205,6 +214,11 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--request-timeout", type=float, default=7200)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--api-base", action="store_true",
+                    help="--server is an OpenAI-compatible API base that already ends in /v1 (e.g. a hosted provider)")
+    ap.add_argument("--api-key-file", default=None, help="file holding a bearer token (hosted APIs)")
+    ap.add_argument("--concurrency", type=int, default=1,
+                    help="parallel requests (hosted APIs; a local sushi serves one request at a time)")
     a = ap.parse_args(argv)
     items = [json.loads(x) for x in Path(a.problems).read_text().splitlines() if x.strip()]
     if a.select:
@@ -225,9 +239,12 @@ def main(argv=None):
         model = a.model or model_id(a.server)
         (out / f"config.{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(
             json.dumps({**vars(a), "model": model, "n_items": len(items), "n_pending": len(pending)}, indent=1) + "\n")
-    for k, it in enumerate(items):
-        if it["question_id"] in done:
-            continue
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    lock = threading.Lock()
+
+    def one(k_it):
+        k, it = k_it
         t0 = time.perf_counter()
         try:
             resp = chat(a.server, model, build_lcb_prompt(it), a)
@@ -246,10 +263,15 @@ def main(argv=None):
                "finish_reason": choice.get("finish_reason"), "completion_tokens": usage.get("completion_tokens"),
                "wall_s": round(wall, 1), "error": err, "content": content,
                "reasoning_chars": len(msg.get("reasoning_content") or "")}
-        with res_f.open("a") as f:
-            f.write(json.dumps(rec) + "\n")
-        print(json.dumps({k2: rec[k2] for k2 in ("question_id", "passed", "cap_hit", "completion_tokens", "wall_s")}),
-              f"[{k + 1}/{len(items)}]", flush=True)
+        with lock:
+            with res_f.open("a") as f:
+                f.write(json.dumps(rec) + "\n")
+            print(json.dumps({k2: rec[k2] for k2 in ("question_id", "passed", "cap_hit", "completion_tokens", "wall_s")}),
+                  f"[{k + 1}/{len(items)}]", flush=True)
+
+    todo = [(k, it) for k, it in enumerate(items) if it["question_id"] not in done]
+    with ThreadPoolExecutor(max_workers=max(1, a.concurrency)) as ex:
+        list(ex.map(one, todo))
     results = [json.loads(x) for x in res_f.read_text().splitlines()]
     (out / "summary.json").write_text(json.dumps(summarize(results), indent=1) + "\n")
     print(json.dumps(summarize(results)))
