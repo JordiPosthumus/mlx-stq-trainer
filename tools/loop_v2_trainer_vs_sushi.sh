@@ -5,7 +5,9 @@
 # T > 1 only is the loop (entry, per-pass rings, LoRA sites or rounding); compare LORA_ROUND=sushi exports to split it.
 # Each GPU run takes the lock on its own. Usage:
 #   CKPT=runs/loop-sft/ckpt/step-000600 VIEW=<pack view> ENTRIES=<entries root> ITEMS=<jsonl: input_ids, loss_start>
-#   tools/loop_v2_trainer_vs_sushi.sh   [LIMIT=4] [POS=128] [OUT=...] [SSD=96]
+#   tools/loop_v2_trainer_vs_sushi.sh   [LIMIT=4] [POS=128] [OUT=...] [SSD=96] [LOOPCD=0.25:first]
+# LOOPCD=OMEGA[:first|prev] also compares LoopCD-Hidden at every T >= 2 (trainer T<t>cd/ against sushi --loopcd-omega):
+# its gap should sit at the plain T's.
 set -euo pipefail
 H=${H:-${0:A:h:h}}
 PY=${PY:-$HOME/kforge-mlxtrainer/.venv/bin/python}
@@ -24,13 +26,22 @@ LOCK="$H/tools/with_gpu_lock.sh"
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/v2.log") 2>&1
 [ -d "$OUT/export" ] || "$PY" "$H/tools/loop_export_sushi.py" "$CKPT" --out "$OUT/export"
+cdargs=()
+[ -n "${LOOPCD:-}" ] && cdargs=(--loop-cd "$LOOPCD")
 MLX_METAL_GPU_ARCH=${MLX_METAL_GPU_ARCH:-applegpu_g16s} "$LOCK" loop-v2-trainer -- env PYTHONPATH="$H/src" "$PY" \
     "$H/tools/loop_dump_logits.py" --pack "$VIEW" --entries "$ENTRIES" --items "$ITEMS" --ckpt "$CKPT" \
-    --depths "$DEPTHS" --limit "$LIMIT" --max-positions "$POS" --out "$OUT/trainer"
+    --depths "$DEPTHS" --limit "$LIMIT" --max-positions "$POS" --out "$OUT/trainer" "${cdargs[@]}"
 args=()
 for T in ${(s:,:)DEPTHS}; do
   "$LOCK" loop-v2-sushi-T$T -- "$SUSHI" kld capture --model "$PACK" --ds41-mlx-engine --no-mtp --ssd-budget-gb "$SSD" \
       --no-template --prompts "$OUT/trainer/prompts.jsonl" --out "$OUT/sushi-T$T" --loop "$OUT/export" --loop-depth $T
   args+=(--sushi "$T=$OUT/sushi-T$T")
+  if [ -n "${LOOPCD:-}" ] && [ "$T" -ge 2 ]; then
+    cdw=${LOOPCD%%:*}; cdr=prev; [ "$LOOPCD" != "$cdw" ] && cdr=${LOOPCD#*:}
+    "$LOCK" loop-v2-sushi-T${T}cd -- "$SUSHI" kld capture --model "$PACK" --ds41-mlx-engine --no-mtp \
+        --ssd-budget-gb "$SSD" --no-template --prompts "$OUT/trainer/prompts.jsonl" --out "$OUT/sushi-T${T}cd" \
+        --loop "$OUT/export" --loop-depth $T --loopcd-omega "$cdw" --loopcd-ref "$cdr"
+    args+=(--sushi "${T}cd=$OUT/sushi-T${T}cd")
+  fi
 done
 "$PY" "$H/tools/loop_v2_compare.py" --dump "$OUT/trainer" "${args[@]}" --json "$OUT/v2.json"

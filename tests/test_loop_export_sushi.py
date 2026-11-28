@@ -121,3 +121,20 @@ def test_v2_compare_reads_a_sushi_fixture_against_the_trainer_dump(tmp_path):
     moved[:, 0] += 5.0
     moved.tofile(fx / "prompts" / "00_row-a" / "logits.f32")
     assert C.compare(tmp_path / "dump", 2, fx)["kld_mean"] > 0.01
+
+
+def test_v2_compare_reads_the_loopcd_dump_under_its_label(tmp_path, capsys):
+    import loop_v2_compare as C
+    g = np.random.default_rng(1)
+    vocab, n = 40, 5
+    (tmp_path / "dump" / "T2cd").mkdir(parents=True)
+    (tmp_path / "dump" / "meta.json").write_text(json.dumps({"vocab": vocab}))
+    tr = g.standard_normal((n, vocab)).astype(np.float32)
+    tr.tofile(tmp_path / "dump" / "T2cd" / "row-a.f32")
+    fx = tmp_path / "fx"
+    (fx / "prompts" / "00_row-a").mkdir(parents=True)
+    (fx / "baseline.json").write_text(json.dumps({"prompts": [{"id": "row-a", "dir": "prompts/00_row-a"}]}))
+    tr.tofile(fx / "prompts" / "00_row-a" / "logits.f32")
+    C.main(["--dump", str(tmp_path / "dump"), "--sushi", f"2cd={fx}", "--json", str(tmp_path / "v2.json")])
+    r = json.loads((tmp_path / "v2.json").read_text())[0]
+    assert r["T"] == "2cd" and r["positions"] == n and r["top1"] == 1.0

@@ -11,7 +11,8 @@ Writes <out>/prompts.jsonl ({"id", "prompt_ids": input_ids[:loss_start], "contin
 and <out>/T<t>/<id>.f32 (n x vocab f32, row k = the logits after prompt + continuation[:k], i.e. predicting
 continuation[k]; exl3_mlx.loop._logits: bf16 head GEMM widened), plus meta.json. The forward is LoopModel.final_states
 (the trainer's own chain over layers 21-39, the stem layout: T = 1 is the stock model unless the checkpoint is a
-control run).
+control run). --loop-cd OMEGA[:first|prev] also writes <out>/T<t>cd/ at every depth t >= 2 with eval-only LoopCD-Hidden
+(LoopModel.loop_cd_omega / loop_cd_ref; sushi --loopcd-omega / --loopcd-ref) from the same model load.
 """
 import argparse
 import json
@@ -67,6 +68,7 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, default=4)
     ap.add_argument("--max-positions", type=int, default=128)
     ap.add_argument("--zero", action="store_true", help="every gate and LoRA B at zero (the --zero export's model)")
+    ap.add_argument("--loop-cd", default="", help="OMEGA[:first|prev]: also dump T<t>cd/ with LoopCD at t >= 2")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     out = Path(a.out)
@@ -91,24 +93,32 @@ def main(argv=None):
     none = {L: {} for L in model.layers}
     print(json.dumps({"event": "loaded", "s": round(time.perf_counter() - t0, 1), "rows": len(rows)}), flush=True)
     depths = [int(x) for x in a.depths.split(",") if x]
+    cd_omega, _, cd_ref = a.loop_cd.partition(":")
+    cd = (float(cd_omega), cd_ref or "prev") if a.loop_cd else None
+    if cd is not None:
+        LP.loop_cd_pass(cd[0], cd[1], 2)  # refuses a bad reference before any forward
+    arms = [(t, None) for t in depths] + [(t, cd) for t in depths if cd is not None and t >= 2]
     vocab = None
-    for t in depths:
+    for t, c in arms:
         if model.control and t != 1:
             raise SystemExit("a control checkpoint runs at T = 1 only")
         model.passes = t
-        d = out / f"T{t}"
+        model.loop_cd_omega, model.loop_cd_ref = c if c is not None else (0.0, "prev")
+        d = out / (f"T{t}cd" if c is not None else f"T{t}")
         d.mkdir(exist_ok=True)
         for r, p in zip(rows, prompts):
             hs, pres = model.final_states([r], none, scale)
             lg = logits_rows(model, hs[0], pres[0], r)
             lg.tofile(d / f"{p['id']}.f32")
             vocab = int(lg.shape[1])
-            print(json.dumps({"T": t, "id": p["id"], "n": int(lg.shape[0]), "vocab": int(lg.shape[1]),
+            print(json.dumps({"T": t, "loop_cd": c, "id": p["id"], "n": int(lg.shape[0]), "vocab": int(lg.shape[1]),
                               "peak_gib": round(mx.get_peak_memory() / 2**30, 1)}), flush=True)
     (out / "meta.json").write_text(json.dumps({"ckpt": str(a.ckpt), "loop_sha256": lcfg["loop_sha256"], "zero": a.zero,
                                                "depths": depths, "vocab": vocab, "lora_round": block.LORA_ROUND[0], "scale": scale,
                                                "control": model.control, "items": a.items, "limit": a.limit,
-                                               "max_positions": a.max_positions}, indent=1) + "\n")
+                                               "max_positions": a.max_positions,
+                                               "loop_cd": {"omega": cd[0], "ref": cd[1]} if cd else None},
+                                              indent=1) + "\n")
 
 
 if __name__ == "__main__":

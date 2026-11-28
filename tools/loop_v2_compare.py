@@ -4,6 +4,8 @@
 T = 1 row is the trainer-vs-sushi floor (stock: no loop parameter is read); T = 2 / 3 should sit near it.
 
     python tools/loop_v2_compare.py --dump runs/loop-v2 --sushi 1=<fixture T1> --sushi 2=<fixture T2> --sushi 3=<...>
+
+A label with a suffix (2cd=<fixture>) reads the dump's T2cd/ (loop_dump_logits.py --loop-cd: LoopCD on).
 """
 import argparse
 import json
@@ -52,13 +54,13 @@ def compare(dump, t, fixture):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--dump", required=True)
-    ap.add_argument("--sushi", action="append", required=True, help="T=<fixture dir>")
+    ap.add_argument("--sushi", action="append", required=True, help="T=<fixture dir> (or e.g. 2cd=<fixture dir>)")
     ap.add_argument("--json")
     a = ap.parse_args(argv)
     res = []
     for s in a.sushi:
         t, _, fx = s.partition("=")
-        r = compare(a.dump, int(t), fx)
+        r = compare(a.dump, int(t) if t.isdigit() else t, fx)
         res.append(r)
         print(json.dumps(r), flush=True)
     if a.json:
