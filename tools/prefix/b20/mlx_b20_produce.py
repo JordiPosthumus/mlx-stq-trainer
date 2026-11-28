@@ -57,7 +57,11 @@ def main():
     keys = [k.strip() for k in Path(os.path.expanduser(a.keys)).read_text().split() if k.strip()]
     rows = {k: z[f"row_{k}"].reshape(-1).astype(np.int64) for k in keys}
     out = Path(os.path.expanduser(a.out))
-    todo = [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists()]
+    # entries relayed to the M5 and removed here by a verified move are listed in <out>/.moved_elsewhere (as the CPU
+    # producer honours it), so a moved row is never remade
+    moved_f = out / ".moved_elsewhere"
+    moved = set(moved_f.read_text().split()) if moved_f.exists() else set()
+    todo = [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists() and entry_name(rows[k]) not in moved]
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
                           check=True).stdout.strip()
     binding = {"producer": "mlx-stq", "producer_version": 1, "boundary": 20,
