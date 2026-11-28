@@ -23,6 +23,10 @@ def _meta(rid, repo, task, n=900, **kw):
             "n_tokens_est": n, **kw}
 
 
+CODE = "def compute_widget_total(items):\n    total = sum(item.price for item in items if item.active)\n" \
+       "    return round(total, 2)\n"
+
+
 def _row(rid, repo, task, word):
     msgs = [{"role": "system", "content": "You are a coding agent."},
             {"role": "user", "content": f"Fix issue {word} in {repo}: the parser drops {word} tokens."},
@@ -49,14 +53,18 @@ def _agent_fixture(tmp_path):
             ("h1", "org/held", "held-9"), ("h2", "fork/held", "held-8"),     # held-out repo and its bare name
             ("p1", "org/gamma", "gamma-1"),                                  # an earlier round's task
             ("e1", "django/django", "dj-1"),                                 # an eval repo (curator rule)
-            ("l1", "org/long", "long-1")]                                    # over the curator's cap
+            ("l1", "org/long", "long-1"),                                    # over the curator's cap
+            ("c1", "org/code", "code-1")]   # writes benchmark code: hidden from the raw scan by JSON escapes
     metas = [_meta(r, repo, t) for r, repo, t in spec]
-    metas[-2]["repo_eval_flag"] = "full"
-    metas[-1]["n_tokens_est"] = 99999
+    metas[-3]["repo_eval_flag"] = "full"
+    metas[-2]["n_tokens_est"] = 99999
     _write(pools / "scale-swe.meta.jsonl", metas)
     words = ["apple", "banana", "cherry", "damson", "elder", "fig", "grape", "hazel", "iris", "juniper", "kiwi",
-             "lemon"]
-    _write(pools / "scale-swe.pool.jsonl", [_row(r, repo, t, w) for (r, repo, t), w in zip(spec, words)])
+             "lemon", "mango"]
+    rows = [_row(r, repo, t, w) for (r, repo, t), w in zip(spec, words)]
+    rows[-1]["messages"][2]["tool_calls"][0]["function"]["arguments"] = json.dumps(
+        {"command": f"cat > widget.py <<'EOF'\n{CODE}EOF"})
+    _write(pools / "scale-swe.pool.jsonl", rows)
     bidx = tmp_path / "bench_index.json"
     bidx.write_text(json.dumps({"repos": {b: ["django/django"] for b in S.SWE_ORG_BENCHES}}))
     held = _write(tmp_path / "heldout.jsonl", [{"repo": "other/held", "task_id": "held-0"}])
@@ -64,7 +72,8 @@ def _agent_fixture(tmp_path):
         {"source": "agent", "src_id": "old:a0", "repo": "org/alpha", "task_id": "alpha-0", "input_ids": [1, 2, 3]},
         {"source": "agent", "src_id": "old:p1", "repo": "org/gamma", "task_id": "gamma-1", "input_ids": [1, 2, 4]}])
     bench = _write(tmp_path / "bench.jsonl", [{"bench": "lcb", "id": "q1", "repo": None,
-                                              "text": "an unrelated benchmark statement " * 5}])
+                                              "text": "an unrelated benchmark statement " * 5},
+                                             {"bench": "mbpp", "id": "m1", "repo": None, "text": CODE}])
     return ["--tokenizer", str(TOK), "--pools", str(pools), "--bench-index", str(bidx), "--heldout", held,
             "--prior-rows", prior, "--bench-jsonl", bench]
 
@@ -76,13 +85,16 @@ def test_agent_selection_rules(tmp_path):
     rows = [json.loads(x) for x in out.read_text().splitlines()]
     ids = {r["id"] for r in rows}
     assert all(r["split"] == "train" for r in rows)
-    assert not ids & {"h1", "h2", "p1", "e1", "l1"}
+    assert not ids & {"h1", "h2", "p1", "e1", "l1", "c1"}
     assert len(ids & {"a1", "a2", "a3", "a4", "a5"}) == 2  # 3 per repo, the earlier round's row counts
     assert len(ids & {"b1", "b2"}) == 1                     # one row per task
     rep = json.loads(out.with_suffix(".selection.json").read_text())["sources"]["scale-swe"]
     assert rep["rules_first_fail"]["heldout_repo"] == 2 and rep["rules_first_fail"]["prior_round"] == 1
     assert rep["rules_first_fail"]["repo_eval_full"] == 1 and rep["rules_first_fail"]["over_cap"] == 1
-    assert rep["skipped"] == {"group_cap": 3, "task_taken": 1}
+    assert rep["skipped"] == {"group_cap": 3, "task_taken": 1, "row_13g_recheck_rendered": 1}
+    raw = [json.loads(x) for x in (Path(base[base.index("--pools") + 1]) / "scale-swe.pool.jsonl").open()][-1]
+    bg = S.BenchGrams([base[-1]])
+    assert bg.hit(S.row_text(raw)) is None  # the raw JSON-escaped arguments hide it from the curator's scan
     out2 = tmp_path / "sel2.jsonl"  # seeded: the same selection again
     S.main(["agent", *base, "--budget", "scale-swe=1000000", "--out", str(out2)])
     assert out2.read_text() == out.read_text()

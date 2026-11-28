@@ -10,10 +10,12 @@ the held-out evals, for tools/loop_data_build.py. CPU only (tokenizer + dsv41_tu
             no task group with the held-out eval, and is not an earlier round's row or task. Candidates are taken in a
             seeded uniform-random order per source (never by length or outcome) until the source's token budget is
             met, with at most --group-cap rows per repo / task group (earlier rounds' rows count) and one row per task.
-            Each taken row is re-checked against bench_texts with a fresh string 13-gram scan under two tokenizations
-            ([a-z0-9]+ words and whitespace tokens, any shared 13-gram drops it) and rendered exactly as
-            loop_data_build renders it (dsv41_turns, cut only at the end of an assistant turn at --max-tokens), so the
-            budget is in entry tokens and every selected row builds.
+            Each taken row is rendered exactly as loop_data_build renders it (dsv41_turns, cut only at the end of an
+            assistant turn at --max-tokens), so the budget is in entry tokens and every selected row builds, and is
+            re-checked against bench_texts with a fresh 13-gram scan under two tokenizations ([a-z0-9]+ words and
+            whitespace tokens, any shared 13-gram drops it) on its raw text AND on the decoded render (plus its
+            JSON-unescaped form): in the raw text multi-line tool-call arguments are JSON strings whose line breaks
+            are backslash-n, which hides code the agent writes from word 13-grams. Then the loop_decontam gate.
   jackrong  Jackrong think-mode rows: the item's think render must fit --max-tokens (no direct fallbacks), its src_id
             is not an eval item's or an excluded id (E1 + near-dups), its prompt is not a word 8-gram near-duplicate
             (Jaccard >= --dup-jaccard, the rule of tools/loop_code_evalsrc.py) of an eval prompt, an earlier round's
@@ -138,6 +140,18 @@ class BenchGrams:
         if ws13(text) & self.ws:
             return "row_ws13"
         return None
+
+    def hit_rendered(self, text):
+        """The same rule on a rendered row and on its JSON-unescaped form. A row's raw text holds tool-call arguments
+        (and Terminus keystrokes) as JSON strings, where every line break is the two characters backslash-n: that
+        puts a word 'n' between lines and hides multi-line code from the word 13-grams. The render carries argument
+        values decoded; unescaping covers code still escaped inside the text (Terminus JSON, run_flow programs)."""
+        h = self.hit(text) or self.hit(unescape(text))
+        return h and h + "_rendered"
+
+
+def unescape(text):
+    return text.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
 
 
 def row_text(r):
@@ -283,8 +297,12 @@ def select_agent(a, tenc, enc, budgets, caps, bench, gate, log=print):
             if row["sup_tokens"] < 2:
                 skipped["few_supervised_tokens"] += 1
                 continue
-            if gate is not None and gate.hits(enc.tok.decode(row["input_ids"], skip_special_tokens=False), repo,
-                                              a.threshold):
+            text = enc.tok.decode(row["input_ids"], skip_special_tokens=False)
+            hit = bench.hit_rendered(text) if bench is not None else None
+            if hit:
+                skipped[hit] += 1
+                continue
+            if gate is not None and gate.hits(text, repo, a.threshold):
                 skipped["decontam_gate"] += 1
                 continue
             n = len(row["input_ids"]) - 1
@@ -456,6 +474,11 @@ def verify(a, enc):
         check("agent_group_cap", sum(c > a.group_cap for c in g.values()), {"max_rows_per_group": max(g.values())})
         t = Counter(str(r.get("task_id") or r["src_id"]) for r in ag + [p for p in prior if p.get("source") == "agent"])
         check("agent_one_row_per_task", sum(c > 1 for c in t.values()))
+        if a.bench_jsonl:  # the curator's any-shared-13-gram rule on what is trained: the rendered row
+            bench = BenchGrams(a.bench_jsonl)
+            bad = [r["src_id"] for r in ag
+                   if bench.hit_rendered(enc.tok.decode(r["input_ids"], skip_special_tokens=False))]
+            check("agent_any_bench_13gram_rendered", len(bad), {"rows": bad[:20]})
     rep["rows"] = {f: len(rs) for f, rs in new.items()}
     rep["pass"] = ok
     return rep, ok
