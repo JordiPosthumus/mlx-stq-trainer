@@ -127,7 +127,9 @@ def test_request_errors_are_retried_not_scored(tmp_path, monkeypatch):
     out = tmp_path / "o"
     args = ["--problems", str(probs), "--model", "m", "--out", str(out), "--retries", "1"]
     probs.write_text(json.dumps(_stdin_item("a")) + "\n" + json.dumps(dict(_stdin_item("z"), question_content="FAILME")) + "\n")
-    E.main(args)
+    with pytest.raises(SystemExit) as ex:
+        E.main(args)
+    assert ex.value.code == 3  # unanswered problems: the run does not look finished
     rows = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
     assert [r["question_id"] for r in rows] == ["a"]  # the failed request is not a (wrong) result
     assert (out / "errors.jsonl").exists()

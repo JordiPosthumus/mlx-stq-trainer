@@ -309,6 +309,10 @@ def main(argv=None):
     results = [r for r in results if r["question_id"] in want and not r.get("error")]
     (out / "summary.json").write_text(json.dumps(summarize(results), indent=1) + "\n")
     print(json.dumps(summarize(results)))
+    missing = sorted(want - {r["question_id"] for r in results})
+    if missing:  # a run with unanswered problems must not look finished (a queue marks it failed; resume retries)
+        print(json.dumps({"missing": missing}), file=sys.stderr)
+        sys.exit(3)
 
 
 if __name__ == "__main__":
