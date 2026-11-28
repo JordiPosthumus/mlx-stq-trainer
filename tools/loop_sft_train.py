@@ -66,6 +66,10 @@ def parse_args(argv=None):
     ap.add_argument("--ckpt-every", type=int, default=100)
     ap.add_argument("--val-rows", type=int, default=32, help="supervised rows held out for val NLL by depth")
     ap.add_argument("--val-every", type=int, default=100)
+    ap.add_argument("--probe-val-every", type=int, default=0,
+                    help="> 0: also log a cheap 'probe_val' (loop gain on --probe-val-rows of the val rows) every N steps "
+                         "between full vals - an early read; the full val stays the pre-registered measurement")
+    ap.add_argument("--probe-val-rows", type=int, default=8)
     ap.add_argument("--resume", default=None)
     ap.add_argument("--time-steps", type=int, default=0, help="run N real steps, write timing.json and the projection")
     ap.add_argument("--low-mem", action="store_true", help="keep_ffn_side=False (recompute the FFN side)")
@@ -75,6 +79,14 @@ def parse_args(argv=None):
                     help="train on rows files without a passing tools/loop_decontam.py receipt (recorded in run.json; "
                          "never for runs whose benchmark scores are reported)")
     return ap.parse_args(argv)
+
+
+def probe_rows(val, n):
+    """n val rows spread evenly over the val list (the val file is stratified by source, in order), never by outcome."""
+    if n <= 0 or not val:
+        return []
+    step = max(1, len(val) // n)
+    return val[::step][:n]
 
 
 def load_rows(paths, idx):
@@ -168,11 +180,15 @@ def main(argv=None):
         (out / "timing.json").write_text(json.dumps(est, indent=1) + "\n")
         log({"event": "timing", **est})
         return
-    def val_rec(step):
+    probe = probe_rows(val, a.probe_val_rows) if a.probe_val_every > 0 else []
+
+    def val_rec(step, rows=None, event="val"):
+        rows = val if rows is None else rows
         t0 = time.perf_counter()
-        rec = {"event": "val", "step": step, "nll_by_T": S.val_nll(model, val, depths, a.scale, batch_tokens=a.pass_tokens)}
+        rec = {"event": event, "step": step, "rows": len(rows),
+               "nll_by_T": S.val_nll(model, rows, depths, a.scale, batch_tokens=a.pass_tokens)}
         if not a.control and len(depths) > 1:  # the loop's own contribution: same model, gates at 0
-            rec["nll_by_T_gates0"] = S.val_nll(model, val, depths[1:], a.scale, zero_gates=True,
+            rec["nll_by_T_gates0"] = S.val_nll(model, rows, depths[1:], a.scale, zero_gates=True,
                                                batch_tokens=a.pass_tokens)
             rec["loop_gain_by_T"] = {t: rec["nll_by_T_gates0"][t] - rec["nll_by_T"][t] for t in depths[1:]}
         rec["t_val_s"] = time.perf_counter() - t0
@@ -191,6 +207,8 @@ def main(argv=None):
                 raise SystemExit(f"power stop: {why}")
         if val and tr.step % a.val_every == 0:
             log(val_rec(tr.step))
+        elif probe and tr.step % a.probe_val_every == 0:
+            log(val_rec(tr.step, probe, "probe_val"))
 
     tr.run(a.steps, ckpt_every=a.ckpt_every, on_step=on_step)
     log({"event": "end", "step": tr.step})
