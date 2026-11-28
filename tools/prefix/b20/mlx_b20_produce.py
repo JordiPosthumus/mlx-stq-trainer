@@ -38,6 +38,7 @@ def main():
     ap.add_argument("--run-id", default="mlx-b20")
     ap.add_argument("--start-floor-gb", type=float, default=100)
     ap.add_argument("--stop-floor-gb", type=float, default=60)
+    ap.add_argument("--allow-studio", action="store_true", help="the writer refuses the Studio unless set (as the CPU producer)")
     a = ap.parse_args()
 
     import mlx.core as mx
@@ -79,7 +80,7 @@ def main():
                "validation": "docs/LOOP_SFT_PILOT_2026-11-27.md (GPU producer check: within the CPU spec's 1-ulp noise floor)"}
     w = MlxPrefixWriter(str(out), binding, run_id=a.run_id, host_id=platform.node(), producer="mlx-stq",
                         producer_class="mlx-stq/" + "-".join(chip.lower().split()),
-                        start_floor_gb=a.start_floor_gb, stop_floor_gb=a.stop_floor_gb)
+                        start_floor_gb=a.start_floor_gb, stop_floor_gb=a.stop_floor_gb, allow_studio=a.allow_studio)
     print(f"{time.strftime('%F %T')} {len(keys)} rows, {len(todo)} to produce", flush=True)
     def next_group(todo):
         g, n = [], 0
