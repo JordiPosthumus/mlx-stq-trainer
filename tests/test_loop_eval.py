@@ -225,3 +225,11 @@ def test_eval_build_agent_items_and_training_exclusion(tmp_path):
     assert r.returncode == 0, r.stderr
     rows = [json.loads(x) for x in (tmp_path / "tr/rows.jsonl").read_text().splitlines()]
     assert sorted(x["src_id"] for x in rows) == ["traj3", "traj4"]  # traj5 shares a held-out task_id
+
+
+def test_batches_by_rows_and_by_token_budget():
+    import loop_eval as LE
+    rows = [{"input_ids": [0] * (n + 1)} for n in (100, 200, 30000, 50, 50, 900)]
+    assert LE.batches(rows, 2) == [(0, 2), (2, 4), (4, 6)]
+    assert LE.batches(rows, 2, 1000) == [(0, 2), (2, 3), (3, 6)]  # a row over the budget alone, order kept
+    assert LE.batches([], 2, 1000) == []

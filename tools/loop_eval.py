@@ -167,7 +167,23 @@ def arm_identity(arm, items_sha256):
     return ident
 
 
-def run_arm(model, arm, items, rows, batch, log):
+def batches(rows, batch, batch_tokens=0):
+    """Index ranges of the layer-major forwards: `batch` rows each, or (batch_tokens > 0) consecutive rows while their
+    tokens sum to at most batch_tokens (a longer row alone). Every forward pays the per-pass expert decode once and
+    rows go through a layer one by one either way, so the scores do not depend on the grouping."""
+    if batch_tokens <= 0:
+        return [(b0, min(b0 + batch, len(rows))) for b0 in range(0, len(rows), batch)]
+    out, b0, n = [], 0, 0
+    for i, r in enumerate(rows):
+        t = len(r["input_ids"]) - 1
+        if i > b0 and n + t > batch_tokens:
+            out.append((b0, i))
+            b0, n = i, 0
+        n += t
+    return out + ([(b0, len(rows))] if b0 < len(rows) else [])
+
+
+def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
     model.control = False
     if arm["kind"] == "base":
         lora, scale = base_lora(model.layers), 0.0
@@ -195,12 +211,12 @@ def run_arm(model, arm, items, rows, batch, log):
                 model.set_loop(LP.zero_loop(loop))
             model.passes = 1 if model.control else int(arm["T"] or spec.passes)
     out, t0 = [], time.perf_counter()
-    for b0 in range(0, len(items), batch):
-        chunk_items, chunk_rows = items[b0:b0 + batch], rows[b0:b0 + batch]
+    for k, (b0, b1) in enumerate(batches(rows, batch, batch_tokens)):
+        chunk_items, chunk_rows = items[b0:b1], rows[b0:b1]
         hs, pres = model.final_states(chunk_rows, lora, scale)
         for it, h, p in zip(chunk_items, hs, pres):
             out.append(head_scores(model, h, p, it))
-        if (b0 // batch) % 20 == 0:
+        if k % 5 == 0:
             log({"arm": arm["name"], "done": len(out), "of": len(items), "s": round(time.perf_counter() - t0, 1)})
     return out
 
@@ -293,6 +309,8 @@ def main():
     ap.add_argument("--arm", action="append", required=True)
     ap.add_argument("--control", default=None, help="arm name the others are also paired against (e.g. b20)")
     ap.add_argument("--batch", type=int, default=2, help="rows per layer-major forward")
+    ap.add_argument("--batch-tokens", type=int, default=0,
+                    help="> 0: forwards by token budget instead of --batch rows (each forward has a large fixed cost)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -332,7 +350,7 @@ def main():
         elif f.exists():
             log({"arm": arm["name"], "stale": str(f), "recomputing": "provenance differs or missing"})
         t1 = time.perf_counter()
-        res = run_arm(model, arm, items, rows, a.batch, log)
+        res = run_arm(model, arm, items, rows, a.batch, log, a.batch_tokens)
         fm.unlink(missing_ok=True)
         f.write_text("".join(json.dumps(r) + "\n" for r in res))
         fm.write_text(json.dumps(ident) + "\n")
