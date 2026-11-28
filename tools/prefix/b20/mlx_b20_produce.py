@@ -54,14 +54,21 @@ def main():
     layout = er.layout_from_manifest(config, manifest)
     msha = hashlib.sha256(mpath.read_bytes()).hexdigest()
     z = np.load(os.path.expanduser(a.rows))
-    keys = [k.strip() for k in Path(os.path.expanduser(a.keys)).read_text().split() if k.strip()]
-    rows = {k: z[f"row_{k}"].reshape(-1).astype(np.int64) for k in keys}
     out = Path(os.path.expanduser(a.out))
-    # entries relayed to the M5 and removed here by a verified move are listed in <out>/.moved_elsewhere (as the CPU
-    # producer honours it), so a moved row is never remade
-    moved_f = out / ".moved_elsewhere"
-    moved = set(moved_f.read_text().split()) if moved_f.exists() else set()
-    todo = [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists() and entry_name(rows[k]) not in moved]
+    moved_f = out / ".moved_elsewhere"  # rows relayed to the M5 and removed here by a verified move: never remade
+    rows = {}
+
+    def pending():
+        """Re-read the key file (it may be capped while this runs) and return the rows still to make, in order."""
+        keys = [k.strip() for k in Path(os.path.expanduser(a.keys)).read_text().split() if k.strip()]
+        for k in keys:
+            if k not in rows:
+                rows[k] = z[f"row_{k}"].reshape(-1).astype(np.int64)
+        moved = set(moved_f.read_text().split()) if moved_f.exists() else set()
+        return keys, [k for k in keys if not (out / entry_name(rows[k]) / "entry.json").exists()
+                      and entry_name(rows[k]) not in moved]
+
+    keys, todo = pending()
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
                           check=True).stdout.strip()
     binding = {"producer": "mlx-stq", "producer_version": 1, "boundary": 20,
@@ -74,17 +81,21 @@ def main():
                         producer_class="mlx-stq/" + "-".join(chip.lower().split()),
                         start_floor_gb=a.start_floor_gb, stop_floor_gb=a.stop_floor_gb)
     print(f"{time.strftime('%F %T')} {len(keys)} rows, {len(todo)} to produce", flush=True)
-    groups, cur, n = [], [], 0
-    for k in todo:
-        t = len(rows[k])
-        if cur and n + t > a.group_tokens:
-            groups.append(cur)
-            cur, n = [], 0
-        cur.append(k)
-        n += t
-    if cur:
-        groups.append(cur)
-    for g in groups:
+    def next_group(todo):
+        g, n = [], 0
+        for k in todo:
+            t = len(rows[k])
+            if g and n + t > a.group_tokens:
+                break
+            g.append(k)
+            n += t
+        return g
+
+    while True:
+        _, todo = pending()  # the key file is re-read before every group, as the CPU producer does
+        g = next_group(todo)
+        if not g:
+            break
         toks = [rows[k] for k in g]
         sides = [er.SidecarRows(Path(os.path.expanduser(a.sidecars)) / f"sidecar_{k}.npz", rows[k], token_map, config,
                                 layout, msha) for k in g]
