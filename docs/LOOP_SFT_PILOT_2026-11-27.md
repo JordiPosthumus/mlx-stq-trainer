@@ -76,9 +76,20 @@ in bf16 rounding.**
 - So ≲1% vs the CPU entries is out of reach for any producer that is not byte-identical to this CPU; by the driver's
   note, that includes the CPU spec on another chip. GPU speed on the mini: 21.2 ms/token (4 rows, 12.3k tokens, peak
   7.6 GB), no faster than the mini's CPU (~21-24 ms/token). The ~5x is the M5 Max's.
-- Open: the log-prob noise floor through layers 21-39 (M5). Run `mlx_b20_validate.py --gpu-entries <mini GPU entries>
-  --control-entries <mini control entries>` on these 4 rows. The GPU entries pass if their |ΔNLL| and p99 |Δlogp| vs
-  the CPU entries are within the control's.
+- Log-prob noise floor through layers 21-39 (M5, 2026-11-27 ~21:10, the 4 rows above, 10,255 targets, vs the CPU
+  entries): GPU entries |dlogp| p50 0.0096 / p99 0.389 / max 1.19, mean |dNLL| 0.0026 (signed -0.0021); the 1-ulp CPU
+  control p50 0.0092 / p99 0.374 / max 0.98, mean |dNLL| 0.0015 (signed +0.0013). Same per-token distribution as the
+  control; row-level shifts of the same order (4 rows). **Accepted for training and eval entries** (`mlx_b20_produce.py`,
+  producer `mlx-stq`). Producers are mixed within sets tonight (training: CPU from M5/Studio/mini/M2 + GPU from
+  M5/vejasmb/mini/Studio/M2; evalset-agent: CPU + GPU); paired comparisons use the same entries for every arm.
+
+Review 2026-11-28 (adversarial, code + unattended automation), fixed the same night: the mini's GPU list re-made two
+rows its stopped CPU run had already moved (duplicate keys would have blocked the full run); the step-100 watcher now
+stops the pilot only after the full-run files are built and every entry is sha-verified, launches from a pinned
+worktree, and runs detached; lcb_eval retries request errors instead of scoring them, grades one answer at a time,
+summarizes only --ids and exits non-zero when problems are unanswered (DeepInfra 60 re-graded: 48/60, two answers had
+timed out under parallel grading). Known, not used tonight: swe_mini reuses a stale swebench report when an instance is
+re-run, and its arm/checkpoint guard compares the /v1/models id (which does not reflect --loop).
 
 ## Training (M5)
 Checks on pack 2.0 (main 5827bfd): gate PASS (S1 T=1/2/3 at init == stock bit for bit, S2 teacher == stock, S3/S3b one
