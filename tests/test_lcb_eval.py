@@ -102,8 +102,9 @@ def test_ids_file_order_is_the_run_order(tmp_path, monkeypatch):
     ids = tmp_path / "ids.txt"
     ids.write_text("c\na\nc\n")
     seen = []
-    monkeypatch.setattr(E, "chat", lambda server, model, prompt, a: seen.append(prompt) or {"choices": [{"finish_reason": "stop", "message": {
+    reply = {"choices": [{"finish_reason": "stop", "message": {
         "content": "```python\na,b=map(int,input().split())\nprint(a+b)\n```"}}], "usage": {"completion_tokens": 1}}
+    monkeypatch.setattr(E, "chat", lambda server, model, prompt, a: seen.append(prompt) or reply)
     E.main(["--problems", str(probs), "--ids", str(ids), "--model", "m", "--out", str(tmp_path / "o")])
     order = [json.loads(x)["question_id"] for x in (tmp_path / "o" / "results.jsonl").read_text().splitlines()]
     assert order == ["c", "a"]
