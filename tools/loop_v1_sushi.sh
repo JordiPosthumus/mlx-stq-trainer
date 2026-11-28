@@ -27,12 +27,14 @@ sets=(short:standard4)
 [ -n "${LONG:-}" ] && sets+=(long:$LONG)
 for s in $sets; do
   name=${s%%:*}; src=${s#*:}
-  "$LOCK" loop-v1-stock-$name -- "$SUSHI" kld capture "${common[@]}" --prompts "$src" --out "$OUT/stock-$name" --tokens 64
-  "$LOCK" loop-v1-T1-$name -- "$SUSHI" kld compare "${common[@]}" --fixture "$OUT/stock-$name" \
-      --loop "$OUT/export" --loop-depth 1 --json "$OUT/T1-$name.json"
+  # each result is kept: a re-run (OUT=<same dir>) redoes only what is missing
+  [ -f "$OUT/stock-$name/baseline.json" ] || \
+    "$LOCK" loop-v1-stock-$name -- "$SUSHI" kld capture "${common[@]}" --prompts "$src" --out "$OUT/stock-$name" --tokens 64
+  [ -f "$OUT/T1-$name.json" ] || "$LOCK" loop-v1-T1-$name -- "$SUSHI" kld compare "${common[@]}" \
+      --fixture "$OUT/stock-$name" --loop "$OUT/export" --loop-depth 1 --json "$OUT/T1-$name.json"
   for T in 2 3; do
-    "$LOCK" loop-v1-zeroT$T-$name -- "$SUSHI" kld compare "${common[@]}" --fixture "$OUT/stock-$name" \
-        --loop "$OUT/zero" --loop-depth $T --json "$OUT/zeroT$T-$name.json"
+    [ -f "$OUT/zeroT$T-$name.json" ] || "$LOCK" loop-v1-zeroT$T-$name -- "$SUSHI" kld compare "${common[@]}" \
+        --fixture "$OUT/stock-$name" --loop "$OUT/zero" --loop-depth $T --json "$OUT/zeroT$T-$name.json"
   done
 done
 # 3. prefix-cache restore at T = 2: request A (a prompt), then B (A + one more user turn) twice on one server (the
@@ -60,8 +62,8 @@ serve_run() {  # $1 = tag, rest = request names in order
   done
   kill $pid; wait $pid || true
 }
-"$LOCK" loop-v1-restore -- zsh -c "$(typeset -f body serve_run); PY=$PY SUSHI=$SUSHI OUT=$OUT PORT=$PORT; common=(${(q)common}); serve_run warm A B B"
-"$LOCK" loop-v1-cold -- zsh -c "$(typeset -f body serve_run); PY=$PY SUSHI=$SUSHI OUT=$OUT PORT=$PORT; common=(${(q)common}); serve_run cold B"
+"$LOCK" loop-v1-restore -- zsh -c "$(typeset -f body serve_run); PY=$PY SUSHI=$SUSHI OUT=$OUT PORT=$PORT; common=(${(j: :)${(@q)common}}); serve_run warm A B B"
+"$LOCK" loop-v1-cold -- zsh -c "$(typeset -f body serve_run); PY=$PY SUSHI=$SUSHI OUT=$OUT PORT=$PORT; common=(${(j: :)${(@q)common}}); serve_run cold B"
 echo "[v1] KLD (want 0 everywhere):"
 for f in "$OUT"/T1-*.json "$OUT"/zeroT*-*.json; do echo "  ${f:t}: $("$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print({k: d[k] for k in d if "kld" in k or "top1" in k or "match" in k})' "$f")"; done
 grep -h "\[cache\]" "$OUT"/serve-warm.log | tail -3 || true
