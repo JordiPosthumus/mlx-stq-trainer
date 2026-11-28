@@ -43,6 +43,12 @@ LiveCodeBench v6 vs all Jackrong prompts: 0 hits (13-gram containment ≥ 0.2).
 | M5 Max | after the 2.0 pull: sidecars, then the even half of the pilot, `evalset-code`, `evalset-stop` (`chain_m5.sh`) |
 | opentestimony-mini (M4 Pro, FastExt) | `think16k` on a 2.0 boundary-20 view (`/Volumes/FastExt/kforge-mlxtrainer/loop`) |
 | M2 Max (64 GB, `~/kforge-loop`) | every eval set (`produce_eval_m2.sh`: agent, stop, code, rest of GSM8K), so the Studio is free for benchmarks |
+**GPU producer check (2026-11-27, `tools/prefix/b20/mlx_b20_validate.py`, pack 2.0, M5):** `MlxPrefixProducer`
+(layers 0-19 on MLX) runs at 4.9 ms/token vs 24-31 ms/token for the CPU spec producer, but it is **not** a drop-in:
+on 4 agentic rows the boundary-20 state differs by 2.6 / 4.5 / 7.6 / 9.8 % relative L2 at 0.8k / 3.6k / 6.8k / 10.4k
+tokens (`pre` up to 0.95), and through the stock layers 21-39 the row NLL moves by +0.004 and +0.030 nats/token with
+per-token |dlogp| p99 0.25 / 1.42, growing along the sequence: a long-context attention discrepancy, not bf16 noise.
+CPU production stays the reference; finding the bug (layer-by-layer CPU vs MLX diff) would make round 3 ~5x faster.
 Entries from the Studio and the mini are synced to the M5's Mover before training. The agentic M5 half is shared: the
 M5 walks its key list forward, the Studio (after its own half) walks it backward, and both lists are capped where they
 meet. Measured: ~22 ms/token (mini, long rows), ~25 ms/token (Studio), ~40 s/row fixed + ~25 ms/token (M5).
