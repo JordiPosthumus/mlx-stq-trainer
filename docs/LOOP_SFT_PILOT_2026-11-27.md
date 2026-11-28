@@ -157,6 +157,33 @@ sha-verified against their relay manifests and receipts, decontaminated with 0 d
   7. LCB v6-20 has ~±11 pp standard error: a smoke test for a checkpoint, not evidence of a loop effect.
 - **Timeline:** step-100 full val ≈ 13:00 Sat; 400 steps ≈ Sun 11:00-12:00. Checkpoint 100 → LCB v6-20 at T=2 +
   LoopCD on the Studio (`bench_ckpt2.sh`, queued behind the pilot's run).
+- **Pilot step-100 checkpoint, per row on its own 32-row val (M2, `loop_eval`, all T = 2; 2026-11-28).** The M2
+  reproduces the trainer (loop 0.4140 vs 0.4142, gates-0 0.4203 vs 0.4201). Mean per-row NLL by val source:
+
+  | rows | n | base | gates-0 | anchor-only | loop | LoopCD 0.25 first | looped state (anchor-only − loop) |
+  |---|---|---|---|---|---|---|---|
+  | direct (Jackrong solutions, no thinking) | 16 | 0.3415 | 0.2339 | 0.2301 | 0.2265 | 0.2243 | +0.0036 (12/16, p 0.002) |
+  | think (Jackrong thinking traces) | 8 | 0.7144 | 0.7205 | 0.7279 | 0.7377 | 0.7510 | −0.0098 (0/8, p 0.008) |
+  | agent (masked) | 8 | 0.6709 | 0.4928 | 0.4755 | 0.4653 | 0.4644 | +0.0102 (7/8, p 0.022) |
+  | all | 32 | 0.5171 | 0.4203 | 0.4159 | 0.4140 | 0.4160 | +0.0019 (19/32, p 0.27) |
+
+  - The pilot's 0.0063 gates-0 gain is 0.0044 entry anchor adapter + **0.0019 looped state** (not significant overall).
+  - The think rows are this model's own reasoning (the Jackrong set is a DeepSeek-V4.1-Flash distill), so the stock model
+    already fits them best: fine-tuning loses 0.006 there and every loop component loses more (state −0.010, LoopCD
+    −0.013). The direct and agent rows gain from the state; agent rows most, mainly in their (non-self) reasoning spans.
+  - A val mean over these three sources is dragged by the think third for any change that moves the model, which is
+    part of why the pilot's mean gain was small. Post hoc, small n; the per-source table is reported with every
+    checkpoint from now on; the pre-registered rules stand.
+  - LoopCD (ω 0.25, ref first) does not lower teacher-forced NLL (all: −0.0020); its Studio LCB run measures decode.
+  - `loop_eval` paired stats keyed rows by id, and this val reuses ids across sources: 7 of 24 rows dropped from the
+    paired stats (means unaffected). Fixed: paired by item position (f7f67aa).
+- **B step 25 (probe, the same 8 rows):** loop gain 0.0017 (pilot at step 25: −0.0002), looped state 0.0031 (pilot at
+  step 100 on these rows: 0.0003). Peak 95.6 GB. 203 s/step vs the pilot's 144 s, all from row length (7.7k vs 4.0k
+  tokens/step; per token T = 2 14.9 vs 15.9 ms, T = 3 24.1 vs 23.9 ms).
+- **M2 queue (`~/kforge-loop/m2_eval_queue.sh`, `queue.txt`):** one arm per invocation (per-arm cache), base computed
+  once per set; each B checkpoint (rsynced by `sync_b_ckpts_m2.sh` on the M5, optimizer excluded) gets its pilot-val
+  read (loop, anchor-only) before the next arm. The pilot's code and agent sets run base / loop / anchor-only / LoopCD
+  (gates-0 dropped there: anchor-only is the control; pilot-val keeps both): code ≈ 20:00 Sat, agent ≈ Sun midday.
 
 ## Benchmarks (after looped decode lands in sushi, branch `loop-dsv41`)
 - Engine: every arm on **sushi 1.8.1**. Base = the 1.8.1 release (MLX engine: the default on the M1 Ultra, and the
