@@ -111,6 +111,28 @@ Loop arm first, control only if the loop earns it (pre-registered):
 - Then the matched control (`--control`, same data/steps/seed), and `loop_eval` with arms base, ctl, loop T1/T2/T3 and
   `loop0` (gates zeroed) T2/T3 on every eval set.
 
+**Result at step 100 (2026-11-28 03:54, `runs/loop-sft-pilot-r2`): NO-GO.** Full 32-row val, nats/token:
+
+| | T=1 (stock) | T=2 | T=3 |
+|---|---|---|---|
+| trained | 0.5173 | 0.4142 | 0.4194 |
+| gates at 0 (trained LoRA, no looped state) | | 0.4201 | 0.4201 |
+| `loop_gain_by_T` | | **0.0059** | 0.0007 |
+
+The core + coda LoRA (the SFT itself) is worth 0.097 nats; the looped state adds 0.0059 at T=2, below the 0.01 rule, and
+nothing at T=3. Probe val (8 rows) gain at T=2: −0.0002 / 0.0034 / 0.0035 at steps 25 / 50 / 75, while the largest gate
+grew 0.019 → 0.058 → 0.069 (step 100): the gates open, the loop's contribution stays small. Step times: T=2 50 s + 15.7
+ms/token, T=3 62 s + 22.9 ms/token. The pilot keeps training (nothing else needs the GPU until a variant is chosen); its
+step-100 checkpoint is benchmarked on LCB v6-20 at T=2 with LoopCD (ω 0.25, ref first), since looped Qwen's evidence was
+benchmark accuracy, not teacher-forced NLL.
+
+Variants on rounds 2 + 3 (`$L/train_variant_r3.sh`, same val and rule; `$L/memprobe_variant.sh` first):
+- **A:** KL anchor 0.2 → 0.05, entry rank 64 → 128, core 24-31.
+- **B:** core 24-35 (coda 36-39), entry rank 128, KL 0.1, `--pass-tokens 20480`. In stem mode pass 0 and the teacher
+  coda are forward-only, so at T=2 B runs the same 35 forward / 16 trained layer visits as the pilot (3 + 12 + 4 + 12 + 4
+  vs 3 + 8 + 8 + 8 + 8); at T=3 47 / 28 vs 43 / 24: about 1.04× the pilot's step cost, ~+17 % activation memory on T=3
+  passes (hence the probe on the longest rows). sushi reads the core span and entry rank from `loop.json`.
+
 ## Benchmarks (after looped decode lands in sushi, branch `loop-dsv41`)
 - Engine: every arm on **sushi 1.8.1**. Base = the 1.8.1 release (MLX engine: the default on the M1 Ultra, and the
   engine the loop runs on). The looped arms use the loop commits ported onto v1.8.1 (local branch `loop-dsv41-181`,
