@@ -1,6 +1,7 @@
 """CPU tests of tools/loop_eval.py's scoring on the synthetic looped model (test_loop._model): the scorer's per-item NLL
 equals the trainer's log-probs (row_head_tokens) exactly; greedy 'exact' agrees with an independent full-logit argmax;
 a choice item's prediction is the argmax over its candidates; the paired statistics and arm parsing."""
+import json
 import sys
 from pathlib import Path
 
@@ -177,15 +178,44 @@ def test_loop_model_loop_cd_is_forward_only():
     assert all(mx.array_equal(a, b).item() for a, b in zip(again[0], plain[0]))
 
 
+def _entries(root, producer, shas):
+    out = []
+    for k, sha in enumerate(shas):
+        d = root / producer / f"e{k:03d}"
+        d.mkdir(parents=True)
+        (d / "entry.json").write_text(json.dumps({"sha256": sha, "producer": producer, "key": {"tokens_hex": str(k)}}))
+        out.append({"entry": d, "input_ids": [1, 2, 3], "loss_start": 1, "i": k})
+    return out
+
+
+def test_arm_identity_takes_the_entries_and_a_cache_from_other_entries_is_recomputed(tmp_path):
+    cpu_rows = _entries(tmp_path / "cpu", "dsv41-cpu", ["aa", "bb", "cc"])
+    gpu_rows = _entries(tmp_path / "gpu", "mlx-stq", ["a1", "b1", "c1"])  # the same rows, GPU-produced states
+    dc, mix_c = LE.entries_identity(cpu_rows)
+    dg, mix_g = LE.entries_identity(gpu_rows)
+    assert dc != dg and mix_c == {"dsv41-cpu": 3} and mix_g == {"mlx-stq": 3}
+    assert LE.entries_identity(cpu_rows[:2] + gpu_rows[2:])[1] == {"dsv41-cpu": 2, "mlx-stq": 1}
+    assert LE.entries_identity(list(reversed(cpu_rows)))[0] != dc  # the order of the items is part of it
+    arm = {"name": "b", "kind": "base"}
+    ic, ig = LE.arm_identity(arm, "items1", dc), LE.arm_identity(arm, "items1", dg)
+    assert ic != ig
+    f, fm = tmp_path / "results-b.jsonl", tmp_path / "results-b.meta.json"
+    f.write_text("".join(json.dumps({"id": i}) + "\n" for i in range(3)))
+    fm.write_text(json.dumps(ic) + "\n")
+    assert LE.cached_results(f, fm, json.loads(json.dumps(ic)), 3) == [{"id": 0}, {"id": 1}, {"id": 2}]
+    assert LE.cached_results(f, fm, ig, 3) is None  # other entries: recompute
+    assert LE.cached_results(f, fm, ic, 4) is None  # a partial run: recompute
+
+
 def test_arm_identity_names_the_loopcd_weight_and_reference(tmp_path):
     m, d = _stem_ckpt(tmp_path)
     a = LE.parse_arm(f"c=loopcd:{d}@2:0.25")
-    base = LE.arm_identity(a, "items1")
-    assert base == LE.arm_identity(dict(a), "items1")
-    assert base != LE.arm_identity(dict(a, omega=0.15), "items1")
-    assert base != LE.arm_identity(dict(a, ref="first"), "items1")
-    assert base != LE.arm_identity(LE.parse_arm(f"l=loop:{d}@2"), "items1")
-    assert "omega" not in LE.arm_identity(LE.parse_arm(f"l=loop:{d}@2"), "items1")["arm"]
+    base = LE.arm_identity(a, "items1", "e1")
+    assert base == LE.arm_identity(dict(a), "items1", "e1")
+    assert base != LE.arm_identity(dict(a, omega=0.15), "items1", "e1")
+    assert base != LE.arm_identity(dict(a, ref="first"), "items1", "e1")
+    assert base != LE.arm_identity(LE.parse_arm(f"l=loop:{d}@2"), "items1", "e1")
+    assert "omega" not in LE.arm_identity(LE.parse_arm(f"l=loop:{d}@2"), "items1", "e1")["arm"]
 
 
 def test_stop_item_scores_the_stop_token_logprob():

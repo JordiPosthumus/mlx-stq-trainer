@@ -21,9 +21,10 @@ nll_mask (held-out agent trajectories) -> mean NLL over the loss_mask (assistant
 (dsv41_turns.GROUPS: reasoning, toolcall, content, all) with token counts; summaries and paired stats per group. Paired
 comparisons of every arm against base and against --control: wins / losses with an exact two-sided sign test, mean NLL
 (and stop log-prob) delta with a paired sign-flip p (10k permutations, seeded).
-Results are cached per arm with a provenance sidecar (arm spec, checkpoint sha256, depth, LoopCD omega/ref, items
-sha256) and reused only on an exact match (review 2026-11-27: a rerun into the same --out used to return the previous
-checkpoint's numbers).
+Results are cached per arm with a provenance sidecar (arm spec, checkpoint sha256, depth, LoopCD omega/ref, items sha256,
+and a digest of the items' entries: each entry directory's name and its entry.json sha256) and reused only on an exact
+match (review 2026-11-27: a rerun into the same --out used to return the previous checkpoint's numbers; CPU- and
+GPU-produced entries of the same rows are other inputs). summary.json records the entries' producer mix.
 
   MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-eval -- python tools/loop_eval.py --pack <view> \
       --entries <eval entries root> --items evalset/items.jsonl --out runs/loop-eval \
@@ -32,6 +33,7 @@ checkpoint's numbers).
       --arm loop_T3=loop:runs/b20-loop/ckpt/step-000112@3 --control b20
 """
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -170,12 +172,23 @@ def mask_scores(item, nll, hit):
     return out
 
 
-def arm_identity(arm, items_sha256):
+def entries_identity(rows):
+    """(digest, producer mix) of the rows' entries: sha256 over each entry directory's name and its entry.json "sha256"
+    (the state file's), in row order; {producer: count} from entry.json "producer"."""
+    h, mix = hashlib.sha256(), {}
+    for r in rows:
+        e = json.loads((Path(r["entry"]) / "entry.json").read_text())
+        h.update(f"{Path(r['entry']).name}\t{e.get('sha256')}\n".encode())
+        mix[str(e.get("producer"))] = mix.get(str(e.get("producer")), 0) + 1
+    return h.hexdigest(), dict(sorted(mix.items()))
+
+
+def arm_identity(arm, items_sha256, entries_sha256=None):
     """What an arm's cached results must match to be reused: the arm spec (LoopCD's omega and ref included), the
-    scored checkpoint's sha256 and the items. Changing a path, a depth, loop vs loop0, the LoopCD weight, the
-    checkpoint's contents or the item set forces a recompute."""
+    scored checkpoint's sha256, the items and their entries. Changing a path, a depth, loop vs loop0, the LoopCD
+    weight, the checkpoint's contents, the item set or the entries (e.g. GPU- instead of CPU-produced) recomputes."""
     keys = ("kind", "path", "T") + (("omega", "ref") if arm["kind"] == "loopcd" else ())
-    ident = {"arm": {k: arm.get(k) for k in keys}, "items_sha256": items_sha256}
+    ident = {"arm": {k: arm.get(k) for k in keys}, "items_sha256": items_sha256, "entries_sha256": entries_sha256}
     if arm["kind"] in ("loop", "loop0", "loopcd"):
         ident["loop_sha256"] = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())["loop_sha256"]
     if arm["kind"] != "base" and (adapter_dir(arm["path"]) / "adapter_config.json").exists():
@@ -198,6 +211,14 @@ def batches(rows, batch, batch_tokens=0):
             b0, n = i, 0
         n += t
     return out + ([(b0, len(rows))] if b0 < len(rows) else [])
+
+
+def cached_results(f, fm, ident, n):
+    """The arm's cached results when its sidecar is `ident` and they cover all n items, else None."""
+    if not (f.exists() and fm.exists()) or json.loads(fm.read_text()) != ident:
+        return None
+    res = [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
+    return res if len(res) == n else None
 
 
 def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
@@ -350,24 +371,26 @@ def main():
         raise SystemExit(f"{len(missing)} items have no cached entry (first {missing[:5]}); run the producer first")
     rows = [{"entry": idx[T.tokens_hex(it["input_ids"][:-1])], "input_ids": it["input_ids"],
              "loss_start": it["loss_start"], "i": k} for k, it in enumerate(items)]
+    entries_sha, producers = entries_identity(rows)
     first_loop = next((x for x in arms if x["kind"] in ("loop", "loop0", "loopcd")), None)
     spec = LP.load_loop(Path(first_loop["path"]) / "loop", block.SITES)[0] if first_loop else LP.LoopSpec(28, 36)
     t0 = time.perf_counter()
     model = LP.LoopModel(a.pack, spec, layers=LAYERS, boundary=20, frozen_spec_layers=(20,))
-    log({"event": "loaded", "s": round(time.perf_counter() - t0, 1), "items": len(items), "arms": names})
+    log({"event": "loaded", "s": round(time.perf_counter() - t0, 1), "items": len(items), "arms": names,
+         "entries_sha256": entries_sha, "producers": producers})
     results = {}
     items_sha = T.file_sha256(a.items)
     for arm in arms:
         f = out / f"results-{arm['name']}.jsonl"
         fm = out / f"results-{arm['name']}.meta.json"
-        ident = arm_identity(arm, items_sha)
+        ident = arm_identity(arm, items_sha, entries_sha)
         ident["limit"] = a.limit
-        if f.exists() and fm.exists() and json.loads(fm.read_text()) == ident:  # resumable per arm, same provenance
-            results[arm["name"]] = [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
-            if len(results[arm["name"]]) == len(items):
-                log({"arm": arm["name"], "reused": str(f)})
-                continue
-        elif f.exists():
+        cached = cached_results(f, fm, ident, len(items))  # resumable per arm, same provenance
+        if cached is not None:
+            results[arm["name"]] = cached
+            log({"arm": arm["name"], "reused": str(f)})
+            continue
+        if f.exists():
             log({"arm": arm["name"], "stale": str(f), "recomputing": "provenance differs or missing"})
         t1 = time.perf_counter()
         res = run_arm(model, arm, items, rows, a.batch, log, a.batch_tokens)
@@ -380,6 +403,7 @@ def main():
     summ = summarize(results, names, a.control)
     summ["arms_spec"] = arms
     summ["items"] = {"path": a.items, "sha256": items_sha, "n": len(items)}
+    summ["entries"] = {"sha256": entries_sha, "producers": producers}
     (out / "summary.json").write_text(json.dumps(summ, indent=1) + "\n")
     for name, s in summ["arms"].items():
         print(name, json.dumps(s))
