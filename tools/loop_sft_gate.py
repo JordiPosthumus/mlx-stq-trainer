@@ -79,14 +79,22 @@ def main():
     m.rows_grads_fn(rows, none, 2.0, head_fn, teacher=True)
     check("S2_teacher_is_stock", all(mx.array_equal(seen[i][0], sh[i]).item() and
                                      mx.array_equal(seen[i][1], sp[i]).item() for i in range(len(rows))))
-    m.set_loop(m.new_loop())
-    cfg = S.SFTConfig(steps=1, rows_per_step=len(rows), rows_per_pass=len(rows), ret_frac=0.0)
-    tr = S.LoopSFT(m, rows, [], cfg, Path(a.out).parent, log=lambda r: None)
-    rec = tr.train_step()
-    gs = LP.entry_stats(m.loop)["p1"]["gs_absmax"]
-    check("S3_one_step", np.isfinite(rec["grad_norm"]) and rec["ce"] is not None and np.isfinite(rec["ce"]) and gs > 0,
-          ce=rec["ce"], kl=rec["kl"], grad_norm=rec["grad_norm"], gs_absmax=gs, t_step_s=rec["t_step_s"],
-          peak_gb=rec["peak_gb"], depths=rec["depths"])
+    # S3: one real step from init. With every gate at 0, pass q's input is the anchor whatever pass q-1 produced, so at
+    # depth T only the entry feeding the LAST pass (p{T-1}) can get a gate gradient; the earlier entries' gates must stay
+    # exactly 0 (structural, not a bug). S3 takes the plan's own depth draw (T in {2, 3}), S3b forces T = 2 (p1).
+    for name, mtp in (("S3_one_step", spec.passes), ("S3b_one_step_T2", 2)):
+        m.set_loop(m.new_loop())
+        cfg = S.SFTConfig(steps=1, rows_per_step=len(rows), rows_per_pass=len(rows), ret_frac=0.0, max_train_passes=mtp)
+        tr = S.LoopSFT(m, rows, [], cfg, Path(a.out).parent, log=lambda r: None)
+        rec = tr.train_step()
+        t = rec["depths"][0]
+        st = LP.entry_stats(m.loop)
+        moved = st[f"p{t - 1}"]["gs_absmax"]
+        still = {q: st[q]["gs_absmax"] for q in st if q != f"p{t - 1}"}
+        check(name, np.isfinite(rec["grad_norm"]) and rec["ce"] is not None and np.isfinite(rec["ce"]) and moved > 0
+              and all(v == 0 for v in still.values()), ce=rec["ce"], kl=rec["kl"], grad_norm=rec["grad_norm"],
+              depth=t, gs_absmax_last_entry=moved, gs_absmax_other_entries=still, t_step_s=rec["t_step_s"],
+              peak_gb=rec["peak_gb"])
     rep["ok"] = ok
     Path(a.out).with_suffix(".json").write_text(json.dumps(rep, indent=1, default=float))
     print("LOOP SFT GATE", "PASS" if ok else "FAIL", flush=True)

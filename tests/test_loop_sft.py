@@ -382,3 +382,16 @@ def test_bad_masks_are_refused(tmp_path):
                 dict(r, loss_mask=[0] * len(r["input_ids"])), dict(r, think_spans=[[2, 11]])):
         with pytest.raises(ValueError):
             _trainer(tmp_path, rows=([bad], ret))
+
+
+@pytest.mark.parametrize("depth", [2, 3])
+def test_one_step_from_init_moves_only_the_last_entrys_gate(tmp_path, monkeypatch, depth):
+    """At init every gate is 0, so pass q's input is the anchor whatever pass q-1 produced: at depth T only p{T-1} can get
+    a gate gradient and the other entries' gates stay exactly 0 (what tools/loop_sft_gate.py S3 checks)."""
+    monkeypatch.setattr(S, "sample_depth", lambda rng, mtp, p: depth)
+    tr = _trainer(tmp_path, ret_frac=0.0, lam_stop=0.0)
+    rec = tr.train_step()
+    assert rec["depths"] == [depth]
+    st = LP.entry_stats(tr.m.loop)
+    assert st[f"p{depth - 1}"]["gs_absmax"] > 0
+    assert all(st[q]["gs_absmax"] == 0 for q in st if q != f"p{depth - 1}")
