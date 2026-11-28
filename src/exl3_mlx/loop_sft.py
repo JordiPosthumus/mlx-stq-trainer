@@ -338,16 +338,20 @@ class LoopSFT:
                 on_step(rec)
 
 
-def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0):
+def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0, ablate=None):
     """Mean supervised NLL (a masked row: over its loss_mask tokens) of held-out rows at each depth (T = 1 is the stock
     model in stem mode). zero_gates: the same model with every entry gate at 0 (LP.zero_loop) - the within-run
     ablation: at T >= 2 it is the trained core + coda LoRA without the looped state, so nll(gates 0) - nll(trained) is
     what the loop itself contributes. batch_tokens > 0 batches the rows by token budget (pass_groups) instead of `batch`
-    rows: each forward pays the per-pass expert decode once, and rows go through a layer one by one either way."""
+    rows: each forward pays the per-pass expert decode once, and rows go through a layer one by one either way.
+    ablate: any loop -> loop map applied for this call only (LP.anchor_only_loop: the looped state cut out, the
+    entry's anchor adapter kept); zero_gates is ablate=LP.zero_loop."""
     out, none = {}, {L: {} for L in model.layers}
     keep, keep_loop = model.passes, model.loop
     if zero_gates:
-        model.set_loop(LP.zero_loop(keep_loop))
+        ablate = LP.zero_loop
+    if ablate is not None:
+        model.set_loop(ablate(keep_loop))
     try:
         for t in depths:
             model.passes = t
@@ -361,7 +365,7 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
             out[int(t)] = float(np.mean(vals)) if vals else None
     finally:
         model.passes = keep
-        if zero_gates:
+        if ablate is not None:
             model.set_loop(keep_loop)
     return out
 

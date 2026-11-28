@@ -452,3 +452,55 @@ def test_checkpoint_is_written_before_on_step(tmp_path):
     tr.log = lambda rec: order.append(rec["event"]) if rec.get("event") == "ckpt" else None
     tr.run(2, ckpt_every=1, on_step=lambda rec: order.append("on_step"))
     assert order == ["ckpt", "on_step", "ckpt", "on_step"]
+
+
+def test_anchor_only_ablation_cuts_the_state_and_keeps_the_anchor_adapter(tmp_path):
+    tr = _trainer(tmp_path, gate_lr_mult=20.0)
+    for _ in range(4):
+        tr.train_step()
+    loop = tr.m.loop
+    anc = LP.anchor_only_loop(loop)
+    trained_entries = 0
+    for q, e in anc["entry"].items():
+        d = e["a"].shape[0] // 2
+        assert not bool(mx.any(e["gs"] != 0).item()) and not bool(mx.any(e["a"][:d] != 0).item())
+        assert bool(mx.all(e["a"][d:] == loop["entry"][q]["a"][d:]).item())
+        assert bool(mx.all(e["gm"] == loop["entry"][q]["gm"]).item())
+        anchor = mx.random.normal((3, e["gs"].shape[0], e["gs"].shape[1]))
+        s1, s2 = mx.random.normal(anchor.shape), 5 * mx.random.normal(anchor.shape)
+        o1 = LP.entry_apply(anchor, s1, e["gs"], e["gm"], e["a"], e["b"])
+        assert bool(mx.all(o1 == LP.entry_apply(anchor, s2, e["gs"], e["gm"], e["a"], e["b"])).item())  # no state
+        if bool(mx.any(e["gm"] != 0).item()):  # an entry its depth draws have trained
+            trained_entries += 1
+            assert not bool(mx.all(o1 == anchor).item())  # the anchor adapter is still there (gm != 0)
+    assert trained_entries >= 1
+    rows = tr.sup
+    trained = S.val_nll(tr.m, rows, [2])[2]
+    a_only = S.val_nll(tr.m, rows, [2], ablate=LP.anchor_only_loop)[2]
+    zeroed = S.val_nll(tr.m, rows, [2], zero_gates=True)[2]
+    assert len({trained, a_only, zeroed}) == 3
+    assert S.val_nll(tr.m, rows, [2])[2] == trained  # the ablation restored the trained loop
+
+
+def test_val_record_step0_and_ablations(tmp_path):
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+    import loop_sft_train as M
+    tr = _trainer(tmp_path, gate_lr_mult=20.0)
+    rows = tr.sup
+    r0 = M.val_record(tr.m, rows, [1, 2, 3], 2.0, 0, False, 0)
+    assert list(r0["nll_by_T"]) == [1] and "nll_by_T_gates0" not in r0  # init: every depth is the stock model
+    assert r0["nll_by_T"][1] == S.val_nll(tr.m, rows, [2])[2]  # (which is why the deeper columns are skipped)
+    for _ in range(3):
+        tr.train_step()
+    r = M.val_record(tr.m, rows, [1, 2, 3], 2.0, 0, False, 3)
+    assert list(r["nll_by_T"]) == [1, 2, 3]
+    g = S.val_nll(tr.m, rows, [2, 3], zero_gates=True)
+    assert g[2] == g[3] == r["nll_by_T_gates0"][2] == r["nll_by_T_gates0"][3]  # gates 0: the same at every T >= 2
+    assert r["loop_gain_by_T"][3] == g[3] - r["nll_by_T"][3]
+    assert r["loop_state_gain_by_T"][2] == S.val_nll(tr.m, rows, [2], ablate=LP.anchor_only_loop)[2] - r["nll_by_T"][2]
+    p = M.val_record(tr.m, rows, [1, 2, 3], 2.0, 0, False, 0, "probe_val")  # a probe at step 0 is a full record
+    assert list(p["nll_by_T"]) == [1, 2, 3]
+    c = M.val_record(tr.m, rows, [1, 2, 3], 2.0, 0, True, 3)  # the control has no gates
+    assert "nll_by_T_gates0" not in c and "loop_state_gain_by_T" not in c

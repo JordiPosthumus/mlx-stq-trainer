@@ -327,6 +327,23 @@ def zero_loop(loop):
     return out
 
 
+def anchor_only_loop(loop):
+    """The entries with the looped state cut out: gs = 0 and the state half of the mixer (a[:D], the rows that read the
+    normalized s) = 0, keeping gm, the anchor half a[D:] and b. Pass p >= 1 then recomputes the core from
+    anchor + gm * (na @ a[D:]) @ b, an input adapter that sees no earlier pass. zero_loop removes that adapter as well, so
+    nll(gates 0) - nll(trained) credits the loop with adapter capacity; nll(anchor-only) - nll(trained) is what the
+    looped state itself contributes (review 2026-11-28)."""
+    out = dict(loop)
+    ent = {}
+    for q, e in loop["entry"].items():
+        a = e["a"]
+        d = a.shape[0] // 2
+        ent[q] = dict(e, gs=mx.zeros(e["gs"].shape, dtype=mx.float32),
+                      a=mx.concatenate([mx.zeros((d, a.shape[1]), dtype=a.dtype), a[d:]], axis=0))
+    out["entry"] = ent
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------------- optimizer
 def cosine_lr(step, steps, warmup_frac=0.05, min_ratio=0.1):
     """looped-Qwen train_loop.lr_at: linear warmup over warmup_frac of the steps, then cosine to min_ratio."""

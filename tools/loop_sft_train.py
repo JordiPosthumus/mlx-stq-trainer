@@ -183,16 +183,7 @@ def main(argv=None):
     probe = probe_rows(val, a.probe_val_rows) if a.probe_val_every > 0 else []
 
     def val_rec(step, rows=None, event="val"):
-        rows = val if rows is None else rows
-        t0 = time.perf_counter()
-        rec = {"event": event, "step": step, "rows": len(rows),
-               "nll_by_T": S.val_nll(model, rows, depths, a.scale, batch_tokens=a.pass_tokens)}
-        if not a.control and len(depths) > 1:  # the loop's own contribution: same model, gates at 0
-            rec["nll_by_T_gates0"] = S.val_nll(model, rows, depths[1:], a.scale, zero_gates=True,
-                                               batch_tokens=a.pass_tokens)
-            rec["loop_gain_by_T"] = {t: rec["nll_by_T_gates0"][t] - rec["nll_by_T"][t] for t in depths[1:]}
-        rec["t_val_s"] = time.perf_counter() - t0
-        return rec
+        return val_record(model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event)
 
     if val and tr.step == 0:
         log(val_rec(0))
@@ -214,6 +205,34 @@ def main(argv=None):
 
     tr.run(a.steps, ckpt_every=a.ckpt_every, on_step=on_step)
     log({"event": "end", "step": tr.step})
+
+
+def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val"):
+    """One val / probe-val log record.
+    - Step 0 (the model at init): T = 1 only. Every depth is the stock model bit for bit at init (zero gates, B = 0
+      LoRA; tests/test_loop.py), so the deeper columns cost ~40 min of a full val and say nothing; T = 1 is the identity
+      check (equal to the pilot's step-0 T = 1 on the same val).
+    - nll_by_T_gates0 (the pre-registered ablation, every gate at 0) is computed at T = 2 only and reported for every
+      T >= 2: with the entries returning the anchor, every pass after the first recomputes the same core output, so it
+      is the same number at every depth (pilot: identical to the last digit).
+    - nll_by_T_anchor / loop_state_gain_by_T (review 2026-11-28): the looped state cut out but the entry's anchor
+      adapter kept (LP.anchor_only_loop), at T = 2. gates0 also removes that adapter, so loop_gain_by_T credits the loop
+      with adapter capacity; loop_state_gain_by_T is what the looped state itself is worth."""
+    t0 = time.perf_counter()
+    init = step == 0 and event == "val"
+    run = [1] if init else depths
+    rec = {"event": event, "step": step, "rows": len(rows),
+           "nll_by_T": S.val_nll(model, rows, run, scale, batch_tokens=pass_tokens)}
+    loop_ts = [t for t in run if t >= 2]
+    if not control and loop_ts:
+        g0 = S.val_nll(model, rows, [2], scale, zero_gates=True, batch_tokens=pass_tokens)[2]
+        rec["nll_by_T_gates0"] = {t: g0 for t in loop_ts}
+        rec["loop_gain_by_T"] = {t: g0 - rec["nll_by_T"][t] for t in loop_ts}
+        anc = S.val_nll(model, rows, [2], scale, batch_tokens=pass_tokens, ablate=LP.anchor_only_loop)
+        rec["nll_by_T_anchor"] = anc
+        rec["loop_state_gain_by_T"] = {2: anc[2] - rec["nll_by_T"][2]}
+    rec["t_val_s"] = time.perf_counter() - t0
+    return rec
 
 
 def S_model(a, spec):
