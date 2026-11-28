@@ -18,7 +18,14 @@ benchmark comparison follows once looped generation exists in sushi. Design: [LO
 |---|---|---|---|
 | `pilot/rows.clean.jsonl` | 620 (468 direct + 32 think Jackrong, 120 luvette KL-only) | 492k | decontam: 0 dropped |
 | `think16k/rows.clean.jsonl` | 130 (88 think ≤16k, 42 direct fallbacks) | 542k | Jackrong minus pilot, E1 and E1 near-dups; decontam: 0 dropped |
-| agentic (pending) | ~200 train | ~0.9M | multi-turn rows (branch `multiturn`), curated + decontaminated |
+| `agent-train/rows.clean.jsonl` | 204 multi-turn (150 short agent, 29 SWE distill 12-24.5k, 25 terminal) | 906k (22% supervised) | full benchmark set incl. SWE-bench/DeepSWE/TB: 0 dropped |
+
+Producer time is per row as much as per token, so the pilot was capped at the rows produced by 17:30 (132 of 620: 103
+sup, 29 KL-only) to put the producers on think16k + agentic. `make_train_r2.py` (in the data dir) takes every row
+with an entry (`tools/loop_train_subset.py`), holds out a **32-row val mixed like the training data** (16 pilot direct,
+8 think16k think-mode ≤ 4k, 6 short agentic, 2 terminal; first in file order under a length cap, never by outcome; the
+29 SWE trajectories all stay in training) and re-runs the decontamination on every file it writes. The trainer takes
+`--rows val.clean.jsonl` first, so `--val-rows 32` is exactly that file.
 
 ## Evals (teacher-forced, `tools/loop_eval.py`)
 | Set | Items | Tokens | Read |
@@ -26,7 +33,7 @@ benchmark comparison follows once looped generation exists in sushi. Design: [LO
 | `evalset-code` | E1 150 held-out Jackrong (training src_ids + 8-gram near-dups excluded), E2 HumanEval+ 164, MBPP+ 200 | 219k | code NLL, paired |
 | `evalset-stop` | E3 39 held-out reasoning prefixes cut at 3,072 tokens (full traces ≥ 4k) | 143k | log P(`</think>`) mid-reasoning (early-stop risk) |
 | `evalset` | GSM8K-direct 300 | 23k | retention only |
-| agentic held-out (pending) | ~12-23 trajectories | ~0.2-0.45M | NLL per segment (reasoning / tool call / content) |
+| `evalset-agent` | 23 held-out trajectories | 350k | NLL per segment (reasoning / tool call / content) |
 LiveCodeBench v6 vs all Jackrong prompts: 0 hits (13-gram containment ≥ 0.2).
 
 ## Entry production (pack 2.0, `cpu_spec_produce_swap.py`, one chip class per host)
@@ -35,19 +42,35 @@ LiveCodeBench v6 vs all Jackrong prompts: 0 hits (13-gram containment ≥ 0.2).
 | Studio (M1 Ultra) | GSM8K eval, then the odd half of the pilot keys (`chain_pilot.sh`), then agentic |
 | M5 Max | after the 2.0 pull: sidecars, then the even half of the pilot, `evalset-code`, `evalset-stop` (`chain_m5.sh`) |
 | opentestimony-mini (M4 Pro, FastExt) | `think16k` on a 2.0 boundary-20 view (`/Volumes/FastExt/kforge-mlxtrainer/loop`) |
-Entries from the Studio and the mini are synced to the M5's Mover before training.
+| M2 Max (64 GB, `~/kforge-loop`) | every eval set (`produce_eval_m2.sh`: agent, stop, code, rest of GSM8K), so the Studio is free for benchmarks |
+Entries from the Studio and the mini are synced to the M5's Mover before training. The agentic M5 half is shared: the
+M5 walks its key list forward, the Studio (after its own half) walks it backward, and both lists are capped where they
+meet. Measured: ~22 ms/token (mini, long rows), ~25 ms/token (Studio), ~40 s/row fixed + ~25 ms/token (M5).
 
 ## Training (M5)
+Checks on pack 2.0 (main 5827bfd): gate PASS (S1 T=1/2/3 at init == stock bit for bit, S2 teacher == stock, S3/S3b one
+step moves exactly the gate of the entry feeding the last pass); 2-step smoke OK; sushi V1 KLD 0.000000000 / top-1 1.0
+at T=1 (real export) and T=2/3 (zero export) on the real pack.
+
+Probe (two 20-24k-token agentic rows at T=3, one row per pass): 1215 s for 44k tokens, **peak 88.7 GB** — no
+`--low-mem` needed. A pass costs ~90 s fixed (every touched expert of layers 21-39 decoded once per pass) + ~25 ms/token
+at T=3, so passes are formed by a token budget, `--pass-tokens 24576` (b407e60; val batched the same way, 5c3eef8):
+short rows share a pass, a 24k row goes alone and memory stays ≲ 90 GB.
+
 Loop arm first, control only if the loop earns it (pre-registered):
-- `tools/loop_sft_train.py --core 24-31 --max-train-passes 3 --gate-lr-mult 20 --lam-stop 0.2 --stop-ce-mask-below 8192`
-  over pilot + think16k (+ agentic), steps set from the 10-step timing probe on the longest rows (`--low-mem` /
-  `--rows-per-pass 1` if the probe needs it).
+- `tools/loop_sft_train.py --core 24-31 --max-train-passes 3 --gate-lr-mult 20 --lam-stop 0.2 --stop-ce-mask-below 8192
+  --rows-per-step 2 --pass-tokens 24576 --val-rows 32 --val-every 100 --ckpt-every 100` over val + pilot + think16k +
+  agentic. Steps from the cost model above (~1.5 epochs); the first 10 steps' times are checked against it (the
+  estimate rule) and the run restarted with corrected steps if they disagree.
 - **Go/no-go at step 100:** `loop_gain_by_T["2"]` (val NLL with gates zeroed − trained) ≥ 0.01 nats/token. Below that,
   stop: the loop is not being used and the control is not needed.
 - Then the matched control (`--control`, same data/steps/seed), and `loop_eval` with arms base, ctl, loop T1/T2/T3 and
   `loop0` (gates zeroed) T2/T3 on every eval set.
 
 ## Benchmarks (after looped decode lands in sushi, branch `loop-dsv41`)
+- Engine: every arm on **sushi 1.8.1**. Base = the 1.8.1 release (MLX engine: the default on the M1 Ultra, and the
+  engine the loop runs on). The looped arms use the loop commits ported onto v1.8.1 (local branch `loop-dsv41-181`,
+  never pushed), whose loop-off path is v1.8.1's. The first loop branch sat on a 2026-11-24 main, 192 commits behind.
 - Per checkpoint: LiveCodeBench v6, 60 medium+hard problems (from one base pilot over the 132), high effort, 32k cap,
   temperature 1.0, one request at a time. Detects only ~14-18 pp.
 - Final checkpoint: SWE-bench Verified-mini (50; django + sphinx build natively on arm64), mini-swe-agent, same
