@@ -128,10 +128,35 @@ benchmark accuracy, not teacher-forced NLL.
 
 Variants on rounds 2 + 3 (`$L/train_variant_r3.sh`, same val and rule; `$L/memprobe_variant.sh` first):
 - **A:** KL anchor 0.2 → 0.05, entry rank 64 → 128, core 24-31.
-- **B:** core 24-35 (coda 36-39), entry rank 128, KL 0.1, `--pass-tokens 20480`. In stem mode pass 0 and the teacher
+- **B:** core 24-35 (coda 36-39), entry rank 128, KL 0.1, `--pass-tokens 24576`. In stem mode pass 0 and the teacher
   coda are forward-only, so at T=2 B runs the same 35 forward / 16 trained layer visits as the pilot (3 + 12 + 4 + 12 + 4
-  vs 3 + 8 + 8 + 8 + 8); at T=3 47 / 28 vs 43 / 24: about 1.04× the pilot's step cost, ~+17 % activation memory on T=3
-  passes (hence the probe on the longest rows). sushi reads the core span and entry rank from `loop.json`.
+  vs 3 + 8 + 8 + 8 + 8); at T=3 47 / 28 vs 43 / 24: ~+17 % activation memory on T=3 passes (hence the probe on the
+  longest rows). sushi reads the core span and entry rank from `loop.json` (its 64-slot layer limit allows B up to T=3).
+
+**Pilot stopped at step 130** (probe gain at step 125: 0.0038, flat). **B launched 2026-11-28 05:34** (user's choice),
+`runs/loop-sft-r3-B`, pinned worktree `tree-train-r3b` at 6dcc50b, rounds 2 + 3 (train-r3: all 467 round-3 rows,
+sha-verified against their relay manifests and receipts, decontaminated with 0 drops; 872 sup + 29 ret rows).
+- **Memory probe** (two ~24.4k-token rows, each its own pass, both at T=3): peak **100.8 GB** (pilot 88.7 GB on the same
+  shape), 1281 s for 48.9k tokens. With MLX's ≤ 8 GB buffer cache (not in peak_gb) ≤ 109 GB, under the 115.4 GB
+  recommended working set.
+- **Adversarial review (2026-11-28) and what changed:**
+  1. *The metric credited the loop with adapter capacity.* The entry mixer reads `[state, anchor]`; its anchor half is an
+     input adapter that needs no loop, and `zero_loop` removes it too. Fixed: `LP.anchor_only_loop` (gs = 0, a[:D] = 0,
+     gm / a[D:] / b kept); every val logs `nll_by_T_anchor` and **`loop_state_gain_by_T`** (anchor-only − trained) at
+     T = 2, and `loop_eval` has a `loopanc:<ckpt>@T` arm (3ee6e6e). B doubles the entry rank, so its `loop_gain_by_T`
+     is inflated relative to the pilot's: **B's go at step 100 is `loop_state_gain_by_T["2"]` ≥ 0.01** (stricter than
+     the pre-registered gates-0 rule, which is still logged for comparison).
+  2. *`--pass-tokens 20480` bought no memory:* a row over the budget goes alone, so the worst pass is the longest row at
+     any budget; it only added ~31 split passes. Back to 24576.
+  3. The launch script gained `RESUME=<ckpt>`; `bench_ckpt2.sh` exports with the pinned tree.
+  4. Cost: ~1.08× the pilot per step on the same data (the trained-visit cost dominates the T=3 increase), and train-r3
+     steps average 8.2k tokens vs the pilot's 5.4k: ~25 h of steps for 400.
+  5. Val time: the step-0 val runs T = 1 only (every depth is the stock model at init; T = 1 must reproduce the pilot's
+     0.5172749203128533), and gates-0 runs at T = 2 only (it is the same number at every T ≥ 2 by construction).
+  6. Round-3 producers and relays stopped before launch (a late duplicate entry would make every later index refuse).
+  7. LCB v6-20 has ~±11 pp standard error: a smoke test for a checkpoint, not evidence of a loop effect.
+- **Timeline:** step-100 full val ≈ 13:00 Sat; 400 steps ≈ Sun 11:00-12:00. Checkpoint 100 → LCB v6-20 at T=2 +
+  LoopCD on the Studio (`bench_ckpt2.sh`, queued behind the pilot's run).
 
 ## Benchmarks (after looped decode lands in sushi, branch `loop-dsv41`)
 - Engine: every arm on **sushi 1.8.1**. Base = the 1.8.1 release (MLX engine: the default on the M1 Ultra, and the
