@@ -108,3 +108,46 @@ def test_ids_file_order_is_the_run_order(tmp_path, monkeypatch):
     E.main(["--problems", str(probs), "--ids", str(ids), "--model", "m", "--out", str(tmp_path / "o")])
     order = [json.loads(x)["question_id"] for x in (tmp_path / "o" / "results.jsonl").read_text().splitlines()]
     assert order == ["c", "a"]
+
+
+def test_request_errors_are_retried_not_scored(tmp_path, monkeypatch):
+    probs = tmp_path / "p.jsonl"
+    probs.write_text("".join(json.dumps(_stdin_item(q)) + "\n" for q in ("a", "b")))
+    calls = {"n": 0}
+    reply = {"choices": [{"finish_reason": "stop", "message": {
+        "content": "```python\na,b=map(int,input().split())\nprint(a+b)\n```"}}], "usage": {"completion_tokens": 1}}
+
+    def flaky(server, model, prompt, a):
+        calls["n"] += 1
+        if "FAILME" in prompt and calls["n"] < 50:
+            raise OSError("HTTP Error 429")
+        return reply
+    monkeypatch.setattr(E, "chat", flaky)
+    monkeypatch.setattr(E.time, "sleep", lambda s: None)
+    out = tmp_path / "o"
+    args = ["--problems", str(probs), "--model", "m", "--out", str(out), "--retries", "1"]
+    probs.write_text(json.dumps(_stdin_item("a")) + "\n" + json.dumps(dict(_stdin_item("z"), question_content="FAILME")) + "\n")
+    E.main(args)
+    rows = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
+    assert [r["question_id"] for r in rows] == ["a"]  # the failed request is not a (wrong) result
+    assert (out / "errors.jsonl").exists()
+    assert json.loads((out / "summary.json").read_text())["n"] == 1
+    calls["n"] = 100  # the API recovers: the resume requests only the missing item
+    E.main(args)
+    rows = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
+    assert sorted(r["question_id"] for r in rows) == ["a", "z"]
+
+
+def test_regrade_writes_new_files_only(tmp_path):
+    probs = tmp_path / "p.jsonl"
+    probs.write_text(json.dumps(_stdin_item("a")) + "\n")
+    out = tmp_path / "o"
+    out.mkdir()
+    rec = {"question_id": "a", "arm": "x", "difficulty": "medium", "platform": "atcoder", "passed": False,
+           "cap_hit": False, "finish_reason": "stop", "completion_tokens": 1, "wall_s": 1.0, "error": None,
+           "content": "```python\na,b=map(int,input().split())\nprint(a+b)\n```", "reasoning_chars": 0}
+    (out / "results.jsonl").write_text(json.dumps(rec) + "\n")
+    E.main(["--problems", str(probs), "--out", str(out), "--regrade"])
+    assert json.loads((out / "results.jsonl").read_text())["passed"] is False  # untouched
+    summ = json.loads((out / "summary.regraded.json").read_text())
+    assert summ["pass"] == 1 and summ["regrade_changed"] == ["a"]

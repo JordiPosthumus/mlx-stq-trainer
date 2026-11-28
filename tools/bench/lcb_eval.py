@@ -217,6 +217,10 @@ def main(argv=None):
     ap.add_argument("--api-base", action="store_true",
                     help="--server is an OpenAI-compatible API base that already ends in /v1 (e.g. a hosted provider)")
     ap.add_argument("--api-key-file", default=None, help="file holding a bearer token (hosted APIs)")
+    ap.add_argument("--retries", type=int, default=4, help="per request, with backoff; a request that still fails is "
+                    "written to errors.jsonl (not scored) and retried by the next resume")
+    ap.add_argument("--regrade", action="store_true", help="re-grade results.jsonl from the stored answers, one at a "
+                    "time, then rewrite the summary (no requests)")
     ap.add_argument("--concurrency", type=int, default=1,
                     help="parallel requests (hosted APIs; a local sushi serves one request at a time)")
     a = ap.parse_args(argv)
@@ -233,7 +237,24 @@ def main(argv=None):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     res_f = out / "results.jsonl"
-    done = {json.loads(x)["question_id"] for x in res_f.read_text().splitlines()} if res_f.exists() else set()
+    if a.regrade:  # sequential re-grade of the stored answers -> results.regraded.jsonl + summary.regraded.json
+        by_id = {it["question_id"]: it for it in items}
+        old = [json.loads(x) for x in res_f.read_text().splitlines() if x.strip()]
+        new = []
+        for r in old:
+            if r["question_id"] in by_id and not r.get("error"):
+                r = dict(r, passed_before_regrade=r["passed"],
+                         passed=bool(grade_livecodebench(by_id[r["question_id"]], extract_code(r["content"], thinking=False))))
+                new.append(r)
+        (out / "results.regraded.jsonl").write_text("".join(json.dumps(r) + "\n" for r in new))
+        changed = [r["question_id"] for r in new if r["passed"] != r["passed_before_regrade"]]
+        summ = dict(summarize(new), regrade_changed=changed)
+        (out / "summary.regraded.json").write_text(json.dumps(summ, indent=1) + "\n")
+        print(json.dumps(summ))
+        return
+    # a row that recorded a request error is not a result: the resume requests it again
+    done = ({json.loads(x)["question_id"] for x in res_f.read_text().splitlines() if x.strip() and not json.loads(x).get("error")}
+            if res_f.exists() else set())
     pending = [it for it in items if it["question_id"] not in done]
     if pending:
         model = a.model or model_id(a.server)
@@ -241,22 +262,33 @@ def main(argv=None):
             json.dumps({**vars(a), "model": model, "n_items": len(items), "n_pending": len(pending)}, indent=1) + "\n")
     import threading
     from concurrent.futures import ThreadPoolExecutor
-    lock = threading.Lock()
+    lock, grade_lock = threading.Lock(), threading.Lock()
 
     def one(k_it):
         k, it = k_it
         t0 = time.perf_counter()
-        try:
-            resp = chat(a.server, model, build_lcb_prompt(it), a)
-            err = None
-        except Exception as e:  # noqa: BLE001 - recorded, counted as a failure, run continues
-            resp, err = None, repr(e)
+        resp, err = None, None
+        for attempt in range(max(1, a.retries + 1)):
+            try:
+                resp, err = chat(a.server, model, build_lcb_prompt(it), a), None
+                break
+            except Exception as e:  # noqa: BLE001 - retried with backoff; never scored as a wrong answer
+                err = repr(e)
+                time.sleep(min(120, 10 * 2 ** attempt))
         wall = time.perf_counter() - t0
+        if err is not None:  # not a result: logged and left for the next resume
+            with lock:
+                with (out / "errors.jsonl").open("a") as f:
+                    f.write(json.dumps({"question_id": it["question_id"], "arm": a.arm, "error": err,
+                                        "t": time.strftime("%F %T")}) + "\n")
+                print(json.dumps({"question_id": it["question_id"], "error": err[:200]}), flush=True)
+            return
         choice = (resp or {}).get("choices", [{}])[0]
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
         code = extract_code(content, thinking=False)
-        passed = grade_livecodebench(it, code)
+        with grade_lock:  # one grader at a time: the per-problem wall-clock budget must not depend on --concurrency
+            passed = grade_livecodebench(it, code)
         usage = (resp or {}).get("usage") or {}
         rec = {"question_id": it["question_id"], "arm": a.arm, "difficulty": it["difficulty"],
                "platform": it["platform"], "passed": bool(passed), "cap_hit": choice.get("finish_reason") == "length",
@@ -272,7 +304,9 @@ def main(argv=None):
     todo = [(k, it) for k, it in enumerate(items) if it["question_id"] not in done]
     with ThreadPoolExecutor(max_workers=max(1, a.concurrency)) as ex:
         list(ex.map(one, todo))
+    want = {it["question_id"] for it in items}  # the summary covers exactly the --ids set
     results = [json.loads(x) for x in res_f.read_text().splitlines()]
+    results = [r for r in results if r["question_id"] in want and not r.get("error")]
     (out / "summary.json").write_text(json.dumps(summarize(results), indent=1) + "\n")
     print(json.dumps(summarize(results)))
 
