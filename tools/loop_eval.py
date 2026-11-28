@@ -11,6 +11,10 @@ Arms (repeat --arm NAME=SPEC):
   loop0:<ckpt dir>[@T]    the same checkpoint with every entry gate at 0 (LP.zero_loop): at T >= 2 the trained
                           core + coda LoRA without the looped state. loop vs loop0 at the same T is the loop's own
                           contribution, paired on the same items and the same adapters (the low-variance read).
+  loopanc:<ckpt dir>[@T]  the checkpoint with the looped state cut out but the entry's anchor adapter kept
+                          (LP.anchor_only_loop: gs = 0, the mixer's state half = 0). loop0 also drops that adapter, so
+                          loop vs loop0 credits the loop with adapter capacity; loop vs loopanc is the looped state's own
+                          contribution (review 2026-11-28)
   loopcd:<ckpt dir>@T:<omega>[:first|prev]
                           the loop arm at depth T (>= 2) with eval-only LoopCD-Hidden (LP.loop_cd) before the coda,
                           reference pass first or prev (default); omega 0 is the loop arm bit for bit
@@ -56,6 +60,9 @@ TARGET_SITE = {v: k for k, v in T.TARGET_OF.items()}
 
 
 # ---------------------------------------------------------------------------------------------------------------- arms
+LOOP_KINDS = ("loop", "loop0", "loopanc", "loopcd")
+
+
 def parse_arm(text):
     name, _, spec = text.partition("=")
     if not name or not spec:
@@ -64,8 +71,8 @@ def parse_arm(text):
     if kind == "base":
         return {"name": name, "kind": "base"}
     usage = (f"--arm {text!r}: base | adapter:<dir> | loop:<ckpt dir>[@T] | loop0:<ckpt dir>[@T] | "
-             "loopcd:<ckpt dir>@T:<omega>[:first|prev]")
-    if kind not in ("adapter", "loop", "loop0", "loopcd") or not rest:
+             "loopanc:<ckpt dir>[@T] | loopcd:<ckpt dir>@T:<omega>[:first|prev]")
+    if kind not in ("adapter",) + LOOP_KINDS or not rest:
         raise SystemExit(usage)
     path, _, depth = rest.partition("@")
     if kind != "loopcd":
@@ -189,7 +196,7 @@ def arm_identity(arm, items_sha256, entries_sha256=None):
     weight, the checkpoint's contents, the item set or the entries (e.g. GPU- instead of CPU-produced) recomputes."""
     keys = ("kind", "path", "T") + (("omega", "ref") if arm["kind"] == "loopcd" else ())
     ident = {"arm": {k: arm.get(k) for k in keys}, "items_sha256": items_sha256, "entries_sha256": entries_sha256}
-    if arm["kind"] in ("loop", "loop0", "loopcd"):
+    if arm["kind"] in LOOP_KINDS:
         ident["loop_sha256"] = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())["loop_sha256"]
     if arm["kind"] != "base" and (adapter_dir(arm["path"]) / "adapter_config.json").exists():
         ident["adapter_sha256"] = json.loads((adapter_dir(arm["path"]) / "adapter_config.json").read_text())[
@@ -236,7 +243,7 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
             lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
             scale = float(lcfg.get("training", {}).get("cfg", {}).get("scale", 2.0))
         model.passes = 1
-        if arm["kind"] in ("loop", "loop0", "loopcd"):
+        if arm["kind"] in LOOP_KINDS:
             spec, loop = LP.load_loop(Path(arm["path"]) / "loop", block.SITES)
             if spec.core != model.spec.core:
                 raise SystemExit(f"arm {arm['name']}: core {spec.core} != the model's {model.spec.core}")
@@ -244,10 +251,11 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
             model.set_loop(loop)
             lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
             model.control = bool(lcfg.get("training", {}).get("cfg", {}).get("control", False))
-            if arm["kind"] == "loop0":
+            if arm["kind"] in ("loop0", "loopanc"):
                 if model.control:
-                    raise SystemExit(f"arm {arm['name']}: loop0 of a --control checkpoint is meaningless (no entries)")
-                model.set_loop(LP.zero_loop(loop))
+                    raise SystemExit(f"arm {arm['name']}: {arm['kind']} of a --control checkpoint is meaningless "
+                                     "(no entries)")
+                model.set_loop((LP.zero_loop if arm["kind"] == "loop0" else LP.anchor_only_loop)(loop))
             model.passes = 1 if model.control else int(arm["T"] or spec.passes)
             if arm["kind"] == "loopcd" and model.passes < 2:
                 raise SystemExit(f"arm {arm['name']}: LoopCD needs a loop at T >= 2 (a --control checkpoint runs T = 1)")
@@ -372,7 +380,7 @@ def main():
     rows = [{"entry": idx[T.tokens_hex(it["input_ids"][:-1])], "input_ids": it["input_ids"],
              "loss_start": it["loss_start"], "i": k} for k, it in enumerate(items)]
     entries_sha, producers = entries_identity(rows)
-    first_loop = next((x for x in arms if x["kind"] in ("loop", "loop0", "loopcd")), None)
+    first_loop = next((x for x in arms if x["kind"] in LOOP_KINDS), None)
     spec = LP.load_loop(Path(first_loop["path"]) / "loop", block.SITES)[0] if first_loop else LP.LoopSpec(28, 36)
     t0 = time.perf_counter()
     model = LP.LoopModel(a.pack, spec, layers=LAYERS, boundary=20, frozen_spec_layers=(20,))

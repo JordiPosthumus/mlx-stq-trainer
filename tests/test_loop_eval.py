@@ -358,3 +358,19 @@ def test_batches_by_rows_and_by_token_budget():
     assert LE.batches(rows, 2) == [(0, 2), (2, 4), (4, 6)]
     assert LE.batches(rows, 2, 1000) == [(0, 2), (2, 3), (3, 6)]  # a row over the budget alone, order kept
     assert LE.batches([], 2, 1000) == []
+
+
+def test_loopanc_arm_sits_between_loop0_and_loop_and_has_its_own_cache(tmp_path):
+    a = LE.parse_arm("z=loopanc:runs/x/ckpt/step-000100@2")
+    assert a["kind"] == "loopanc" and a["T"] == 2 and a["path"] == "runs/x/ckpt/step-000100"
+    m, d = _stem_ckpt(tmp_path)
+    items = _items()
+    rows = [{"entry": 300 + k, "input_ids": it["input_ids"], "loss_start": it["loss_start"], "i": k}
+            for k, it in enumerate(items)]
+    full = _arm_scores(m, f"l=loop:{d}@2", items, rows)
+    zero = _arm_scores(m, f"z=loop0:{d}@2", items, rows)
+    anc = _arm_scores(m, f"a=loopanc:{d}@2", items, rows)
+    assert anc != zero and anc != full  # the anchor adapter is kept, the looped state is cut
+    assert _arm_scores(m, f"l=loop:{d}@2", items, rows) == full  # the next arm runs the trained loop again
+    arm = {"name": "a", "kind": "loopanc", "path": str(d), "T": 2}
+    assert LE.arm_identity(arm, "i") != LE.arm_identity(dict(arm, kind="loop0"), "i")
