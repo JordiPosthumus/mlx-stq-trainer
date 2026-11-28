@@ -220,6 +220,17 @@ def batches(rows, batch, batch_tokens=0):
     return out + ([(b0, len(rows))] if b0 < len(rows) else [])
 
 
+def apply_fast(model, cache_gb):
+    """The B20_FASTPATH combined flag set (tools/rt_fastpath_check.py COMBINED, byte-identical to OFF on the M5): the
+    frozen spec layer runs over the whole sub-batch (one expert decode per sub-batch, not per row), expert reads are
+    prefetched, decodes stay lazy (no sync per expert), experts are widened to fp32 once, kernels compiled, and decoded
+    experts kept in an LRU cache of cache_gb. Off Apple GPUs this is what keeps the GPU busy: the per-row path syncs once
+    per expert per row."""
+    flags = block.set_fast(prefetch=4, lazy_decode=True, expert_f32=True, expert_cache_gb=float(cache_gb), compile=True)
+    model.fast_spec_batch = True
+    return dict(flags, spec_batch=True)
+
+
 def cached_results(f, fm, ident, n):
     """The arm's cached results when its sidecar is `ident` and they cover all n items, else None."""
     if not (f.exists() and fm.exists()) or json.loads(fm.read_text()) != ident:
@@ -366,6 +377,11 @@ def main():
     ap.add_argument("--batch-tokens", type=int, default=0,
                     help="> 0: forwards by token budget instead of --batch rows (each forward has a large fixed cost)")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--fast", action="store_true",
+                    help="the B20_FASTPATH combined fast paths (byte-identical to OFF on the M5; tools/rt_fastpath_check.py):"
+                         " expert prefetch, lazy decode, fp32 experts, compile, the spec layer over a whole sub-batch and"
+                         " a decoded-expert cache of --fast-cache-gb. Default OFF (the Mac evals are unchanged)")
+    ap.add_argument("--fast-cache-gb", type=float, default=24.0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out = Path(a.out)
@@ -389,8 +405,9 @@ def main():
     spec = LP.load_loop(Path(first_loop["path"]) / "loop", block.SITES)[0] if first_loop else LP.LoopSpec(28, 36)
     t0 = time.perf_counter()
     model = LP.LoopModel(a.pack, spec, layers=LAYERS, boundary=20, frozen_spec_layers=(20,))
+    fast = apply_fast(model, a.fast_cache_gb) if a.fast else None
     log({"event": "loaded", "s": round(time.perf_counter() - t0, 1), "items": len(items), "arms": names,
-         "entries_sha256": entries_sha, "producers": producers})
+         "entries_sha256": entries_sha, "producers": producers, "fast": fast})
     results = {}
     items_sha = T.file_sha256(a.items)
     for arm in arms:

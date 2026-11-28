@@ -92,6 +92,20 @@ def test_summary_pairs_by_item_position_when_ids_repeat():
         LE.summarize({"base": res["base"], "loop": res["loop"][:2]}, ["base", "loop"], None)
 
 
+def test_apply_fast_sets_the_combined_flags_and_spec_batch():
+    class M:
+        fast_spec_batch = False
+    m = M()
+    try:
+        got = LE.apply_fast(m, 6.0)
+        assert m.fast_spec_batch is True
+        assert got == {"prefetch": 4, "lazy_decode": True, "expert_f32": True, "expert_cache_gb": 6.0, "compile": True,
+                       "spec_batch": True}
+    finally:
+        LE.block.set_fast()  # back to the defaults (OFF)
+    assert LE.block.FAST == LE.block.FAST_DEFAULTS
+
+
 def test_parse_arm():
     assert LE.parse_arm("b=base") == {"name": "b", "kind": "base"}
     assert LE.parse_arm("l=loop:runs/x/ckpt/step-000112@3")["T"] == 3
