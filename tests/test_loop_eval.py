@@ -81,6 +81,17 @@ def test_sign_test_and_summary():
     assert (p["wins"], p["losses"], p["nll_improved"]) == (1, 0, 2) and p["nll_delta"] == pytest.approx(-0.35)
 
 
+def test_summary_pairs_by_item_position_when_ids_repeat():
+    # the pilot's 32-row val reuses row ids across sources (direct and think rows share task "jackrong"): keyed by id,
+    # 7 of 24 rows were dropped from the paired stats
+    mk = lambda i, nll: {"id": i, "task": "t", "kind": "nll", "nll": nll}  # noqa: E731
+    res = {"base": [mk("a", 1.0), mk("a", 1.0), mk("b", 1.0)], "loop": [mk("a", 0.5), mk("a", 1.5), mk("b", 0.7)]}
+    p = LE.summarize(res, ["base", "loop"], None)["paired"]["loop_vs_base"]["t"]
+    assert p["n"] == 3 and p["nll_improved"] == 2 and p["nll_delta"] == pytest.approx((-0.5 + 0.5 - 0.3) / 3)
+    with pytest.raises(ValueError):
+        LE.summarize({"base": res["base"], "loop": res["loop"][:2]}, ["base", "loop"], None)
+
+
 def test_parse_arm():
     assert LE.parse_arm("b=base") == {"name": "b", "kind": "base"}
     assert LE.parse_arm("l=loop:runs/x/ckpt/step-000112@3")["T"] == 3

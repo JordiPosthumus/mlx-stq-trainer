@@ -291,7 +291,12 @@ def signflip_p(d, n_perm=10000, seed=0):
 
 
 def summarize(results, arms, control):
-    by = {a: {r["id"]: r for r in results[a]} for a in arms}
+    # paired by item position: every arm's results are in item order and cover every item (run_arm / cached_results);
+    # item ids need not be unique (the pilot's val reuses row ids across sources), so keying by id would drop rows
+    n = {len(results[a]) for a in arms}
+    if len(n) > 1:
+        raise ValueError(f"arms cover different item counts {sorted(n)}; results must be in item order, one per item")
+    by = {a: dict(enumerate(results[a])) for a in arms}
     tasks = sorted({r["task"] for a in arms for r in results[a]})
     summ = {"arms": {}, "paired": {}}
     for a in arms:
