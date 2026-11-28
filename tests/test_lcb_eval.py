@@ -94,3 +94,16 @@ def test_end_to_end_against_a_fake_server(tmp_path):
     assert "top_k" not in seen[0] and seen[0]["model"] == "dsv41"
     E.main(args)  # resumable: nothing re-requested (server is down)
     assert len((out / "results.jsonl").read_text().splitlines()) == 2
+
+
+def test_ids_file_order_is_the_run_order(tmp_path, monkeypatch):
+    probs = tmp_path / "p.jsonl"
+    probs.write_text("".join(json.dumps(_stdin_item(q)) + "\n" for q in ("a", "b", "c")))
+    ids = tmp_path / "ids.txt"
+    ids.write_text("c\na\nc\n")
+    seen = []
+    monkeypatch.setattr(E, "chat", lambda server, model, prompt, a: seen.append(prompt) or {"choices": [{"finish_reason": "stop", "message": {
+        "content": "```python\na,b=map(int,input().split())\nprint(a+b)\n```"}}], "usage": {"completion_tokens": 1}}
+    E.main(["--problems", str(probs), "--ids", str(ids), "--model", "m", "--out", str(tmp_path / "o")])
+    order = [json.loads(x)["question_id"] for x in (tmp_path / "o" / "results.jsonl").read_text().splitlines()]
+    assert order == ["c", "a"]

@@ -212,9 +212,10 @@ def main(argv=None):
         Path(a.select_out).write_text("".join(i + "\n" for i in ids))
         print(f"{len(ids)} ids -> {a.select_out}")
         return
-    if a.ids:
-        want = set(Path(a.ids).read_text().split())
-        items = [it for it in items if it["question_id"] in want]
+    if a.ids:  # run in the ids file's order (a subset listed first is finished first), each id once
+        order = list(dict.fromkeys(Path(a.ids).read_text().split()))
+        by_id = {it["question_id"]: it for it in items}
+        items = [by_id[q] for q in order if q in by_id]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     res_f = out / "results.jsonl"
