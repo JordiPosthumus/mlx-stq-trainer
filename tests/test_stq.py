@@ -130,12 +130,18 @@ def test_decode_ops_chunked_equals_whole_and_planted_defect_turns_red():
 
 def test_decode_backend_dispatch(monkeypatch):
     monkeypatch.setattr(stq.mx.metal, "is_available", lambda: False)
+    monkeypatch.setattr(stq.mx.cuda, "is_available", lambda: False)
     monkeypatch.delenv("STQ_DECODE", raising=False)
     assert stq.decode_backend() == "ops"
     d = _load(DECODE_CASES[0])
     assert np.array_equal(np.array(stq.decode(mx.array(d["packed"]), _dec(d))).view(np.int16), d["M_bits"])
     monkeypatch.setenv("STQ_DECODE", "cuda")
     assert stq.decode_backend() == "cuda"
+    monkeypatch.delenv("STQ_DECODE")
+    monkeypatch.setattr(stq.mx.cuda, "is_available", lambda: True)
+    assert stq.decode_backend() == "cuda"  # the default on CUDA hosts
+    monkeypatch.setenv("STQ_DECODE", "ops")
+    assert stq.decode_backend() == "ops"
 
 
 @pytest.mark.skipif(not (hasattr(mx, "cuda") and mx.cuda.is_available()), reason="needs MLX's CUDA backend")

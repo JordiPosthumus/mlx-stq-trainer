@@ -197,6 +197,7 @@ _KERNEL = None
 # The same per-weight ring-window extraction for MLX's CUDA backend (mx.fast.cuda_kernel: one thread per weight).
 _DECODE_CUDA_SRC = r"""
     unsigned int idx = (unsigned int)cooperative_groups::this_grid().thread_rank();
+    unsigned int TK = dims[0], TN = dims[1], N = dims[2];  // runtime, not template: one compile per PAIR, not per shape
     unsigned int K = TK * 16, NO = TN * 16;
     if (idx >= K * NO) return;
     unsigned int row = idx / NO, col = idx % NO;
@@ -228,20 +229,21 @@ def _kernel():
 def _cuda_kernel():
     global _CUDA_KERNEL
     if _CUDA_KERNEL is None:
-        _CUDA_KERNEL = mx.fast.cuda_kernel(name="stq_decode_dense", input_names=["packed", "lut"],
+        _CUDA_KERNEL = mx.fast.cuda_kernel(name="stq_decode_dense", input_names=["packed", "lut", "dims"],
                                            output_names=["out"], source=_DECODE_CUDA_SRC)
     return _CUDA_KERNEL
 
 
 def decode_backend() -> str:
-    """'metal' on Apple GPUs (the kernel every Mac result was made with). Elsewhere 'ops' (array ops, bit-exact on any
-    backend, checked against the spec fixtures) unless STQ_DECODE=cuda selects the CUDA kernel (bit-exact against the
-    same fixtures on the CUDA host before use: tests/test_stq.py)."""
+    """'metal' on Apple GPUs (the kernel every Mac result was made with); 'cuda' on CUDA hosts (the kernel's shape is a
+    runtime argument, so it compiles once per pair/hash mode; bit-exact on all spec fixtures on an RTX 4090); 'ops'
+    (array ops, bit-exact on any backend) elsewhere or when STQ_DECODE=ops."""
     if mx.metal.is_available():
         return "metal"
-    if os.environ.get("STQ_DECODE") == "cuda":
-        return "cuda"
-    return "ops"
+    env = os.environ.get("STQ_DECODE")
+    if env in ("ops", "cuda"):
+        return env
+    return "cuda" if (hasattr(mx, "cuda") and mx.cuda.is_available()) else "ops"
 
 
 @lru_cache(maxsize=None)
@@ -290,8 +292,8 @@ def decode(packed: mx.array, dec: StqDecode) -> mx.array:
     if backend == "ops":
         return decode_ops(packed, dec)
     if backend == "cuda":
-        (m,) = _cuda_kernel()(inputs=[packed, lut(dec, n)],
-                              template=[("TK", tk), ("TN", tn), ("N", n), ("PAIR", bool(dec.is_pair))],
+        (m,) = _cuda_kernel()(inputs=[packed, lut(dec, n), mx.array([tk, tn, n], dtype=mx.uint32)],
+                              template=[("PAIR", bool(dec.is_pair))],
                               grid=(total, 1, 1), threadgroup=(256, 1, 1), output_shapes=[(tk * 16, tn * 16)],
                               output_dtypes=[mx.float16])
         return m
