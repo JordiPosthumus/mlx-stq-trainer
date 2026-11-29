@@ -70,7 +70,7 @@ class SFTConfig:
     stop_ce_mask_below: int = 0
     guard_eos: bool = False  # B': the one-sided guard also on EOS inside thinking (B-200 ended a thought with EOS)
     kl_stride: int = 0  # B': > 0 adds every kl_stride-th (supervised) position to the KL anchor, not only the tail
-    long_row_tokens: int = 0  # B': > 0 caps the depth of a micro-batch holding a row longer than this ...
+    long_row_tokens: int = 0  # B': > 0 caps the depth of a micro-batch whose tokens sum past this ...
     long_row_max_passes: int = 2  # ... at this many passes (a 30k-token row at T = 3 does not fit in 128 GB)
     scale: float = 2.0
     seed: int = 0
@@ -208,6 +208,8 @@ class LoopSFT:
         self.step = 0
         self.stop_id = getattr(model, "stop_id", None)
         self.eos_id = getattr(model, "eos_id", None)
+        if cfg.long_row_tokens > 0 and not cfg.control and cfg.long_row_max_passes < 2:
+            raise ValueError("long_row_max_passes must be >= 2 (T = 1 trains nothing in stem mode)")
         if cfg.guard_eos and (self.eos_id is None or self.stop_id is None or cfg.lam_stop <= 0):
             raise ValueError("guard_eos needs lam_stop > 0 and the model's stop_id and eos_id")
         self.rows_digest = rows_digest(self.sup, self.ret)
@@ -230,8 +232,8 @@ class LoopSFT:
         out = []
         for g in groups:  # the depth is drawn for every group (the same rng stream with or without the cap)
             d = 1 if self.cfg.control else sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob)
-            if (self.cfg.long_row_tokens > 0 and not self.cfg.control
-                    and max(len(r["input_ids"]) - 1 for r in g) > self.cfg.long_row_tokens):
+            if (self.cfg.long_row_tokens > 0 and not self.cfg.control  # activation memory ~ the pass's total
+                    and sum(len(r["input_ids"]) - 1 for r in g) > self.cfg.long_row_tokens):
                 d = min(d, self.cfg.long_row_max_passes)
             out.append((g, d))
         return out
@@ -386,8 +388,8 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
                     ls = int(r["loss_start"])
                     pos = np.arange(ls, ls + len(lp))  # absolute position of each target
                     if r.get("loss_mask") is not None:  # multi-turn: the supervised (assistant) tokens only
-                        keep = np.asarray(r["loss_mask"][ls:], bool)
-                        lp, pos = lp[keep], pos[keep]
+                        sel = np.asarray(r["loss_mask"][ls:], bool)
+                        lp, pos = lp[sel], pos[sel]
                     vals.append(float(-np.mean(lp)))
                     if by_pos is not None:
                         b = np.searchsorted(edges, pos, side="right") - 1

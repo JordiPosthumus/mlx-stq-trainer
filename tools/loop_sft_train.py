@@ -150,6 +150,8 @@ def main(argv=None):
     if missing:
         raise SystemExit(f"{missing} rows have no cached boundary-20 entry: run the producer on rows.npz first")
     long_val = []
+    if a.long_val_rows and a.val_rows <= 0:
+        raise SystemExit("--long-val-rows runs with the val (needs --val-rows > 0)")
     if a.long_val_rows:
         long_val, lmiss = load_rows(a.long_val_rows, idx)
         if lmiss:
@@ -180,6 +182,7 @@ def main(argv=None):
     meta = {"args": vars(a), "spec": spec.to_json(), "cfg": S.asdict(cfg), "rows": {"sup": len(sup), "ret": len(ret),
             "val": len(val), "long_val": len(long_val), "think": sum(r.get("mode") == "think" for r in sup)},
             "rows_sha256": [T.file_sha256(p) for p in a.rows], "decontam_unclean": unclean,
+            "long_val_rows_sha256": [T.file_sha256(p) for p in a.long_val_rows],
             "prelude": list(model.prelude),
             "core": list(model.core), "coda": list(model.coda),
             "trainable": int(sum(v.size for v in LP.loop_to_tensors(model.loop).values())),

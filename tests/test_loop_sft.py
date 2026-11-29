@@ -510,21 +510,21 @@ def test_val_record_step0_and_ablations(tmp_path):
 
 # ------------------------------------------------------------------------------------------------ B' (long reasoning)
 def test_long_row_depth_cap_keeps_the_plan_and_caps_only_long_groups(tmp_path):
-    """long_row_tokens: a micro-batch with a row over the threshold trains at <= long_row_max_passes; every other
-    group keeps exactly the depth it draws without the cap (the rng stream is unchanged)."""
-    base, cap = _trainer(tmp_path / "a"), _trainer(tmp_path / "b", long_row_tokens=29, long_row_max_passes=2)
+    """long_row_tokens: a micro-batch whose tokens sum past the threshold (activation memory) trains at <=
+    long_row_max_passes; every other group keeps exactly the depth it draws without the cap (same rng stream)."""
+    base, cap = _trainer(tmp_path / "a"), _trainer(tmp_path / "b", long_row_tokens=58, long_row_max_passes=2)
     seen_cap = seen_keep = 0
     for step in range(30):
         for (g0, t0), (g1, t1) in zip(base.plan(step), cap.plan(step)):
             assert [r["i"] for r in g0] == [r["i"] for r in g1]
-            if max(len(r["input_ids"]) - 1 for r in g1) > 29:
+            if sum(len(r["input_ids"]) - 1 for r in g1) > 58:  # two-row passes of 52-64 tokens
                 assert t1 == min(t0, 2)
                 seen_cap += t0 == 3
             else:
                 assert t1 == t0
                 seen_keep += 1
     assert seen_cap and seen_keep  # both branches exercised
-    ctl = _trainer(tmp_path / "c", long_row_tokens=29, control=True)
+    ctl = _trainer(tmp_path / "c", long_row_tokens=58, control=True)
     assert all(t == 1 for s in range(5) for _, t in ctl.plan(s))
 
 
@@ -565,3 +565,21 @@ def test_val_nll_by_position_buckets(tmp_path):
     for name, lo, hi in (("0-15", 0, 16), ("16-23", 16, 24), ("24-end", 24, 10**9)):
         sel = np.concatenate([-lp[(p >= lo) & (p < hi)] for lp, p in zip(lps, pos)])
         assert by[2][name] == pytest.approx(float(sel.mean()), rel=1e-9)
+
+
+def test_long_row_cap_counts_the_pass_total_and_refuses_depth_one(tmp_path):
+    tr = _trainer(tmp_path / "a", rows_per_step=2, rows_per_pass=2, long_row_tokens=40)
+    for step in range(10):
+        for g, t in tr.plan(step):
+            if sum(len(r["input_ids"]) - 1 for r in g) > 40:  # two 26-34 token rows share a pass: 52-68 tokens
+                assert t <= 2
+    with pytest.raises(ValueError, match="long_row_max_passes"):
+        _trainer(tmp_path / "b", long_row_tokens=40, long_row_max_passes=1)
+
+
+def test_val_nll_restores_the_depth_after_a_masked_row(tmp_path):
+    tr = _trainer(tmp_path, rows=(_multi_rows(), []))
+    tr.m.passes = 3
+    by = {}
+    S.val_nll(tr.m, tr.sup, [2], pos_edges=[16], by_pos=by)
+    assert tr.m.passes == 3 and isinstance(tr.m.passes, int) and by[2]["0-15"] is not None
