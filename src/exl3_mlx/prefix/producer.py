@@ -25,6 +25,8 @@ CORE_FROM = 21  # layers >= this use the trainer core's Layer (ratio-1 consumers
 
 
 def dequant_rows_mlx(records: np.ndarray) -> mx.array:
+    if not mx.metal.is_available():
+        return mx.array(er.dequant_records_np(records)).astype(mx.bfloat16)
     w = mx.array(np.ascontiguousarray(records[:, :256]).view(np.uint32))
     s = mx.array(np.ascontiguousarray(records[:, 256:]))
     return mx.dequantize(w, s, group_size=32, bits=8, mode="mxfp8", dtype=mx.bfloat16)

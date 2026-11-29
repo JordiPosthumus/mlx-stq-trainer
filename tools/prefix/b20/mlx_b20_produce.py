@@ -31,7 +31,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--view", required=True, help="pack 2.0 view with unpadded model-trunk-{L} / model-layer-{L} aliases")
     ap.add_argument("--rows", required=True)
-    ap.add_argument("--sidecars", required=True)
+    ap.add_argument("--sidecars", default=None, help="sidecars dir (required unless --sushi-engram is set)")
+    ap.add_argument("--sushi-engram", action="store_true",
+                    help="read Engram rows directly from view/engram-model-0004{7,8}-of-00048.safetensors (SushiContainer)")
     ap.add_argument("--keys", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--group-tokens", type=int, default=32768)
@@ -97,16 +99,27 @@ def main():
             n += t
         return g
 
+    if not a.sidecars and not a.sushi_engram:
+        raise SystemExit("pass either --sidecars DIR or --sushi-engram")
+    sushi_eng = (er.SushiContainer({1: view / "engram-model-00047-of-00048.safetensors",
+                                    14: view / "engram-model-00048-of-00048.safetensors"}, config)
+                 if a.sushi_engram else None)
+
     while True:
         _, todo = pending()  # the key file is re-read before every group, as the CPU producer does
         g = next_group(todo)
         if not g:
             break
         toks = [rows[k] for k in g]
-        sides = [er.SidecarRows(Path(os.path.expanduser(a.sidecars)) / f"sidecar_{k}.npz", rows[k], token_map, config,
-                                layout, msha) for k in g]
+        if sushi_eng is not None:
+            sides = [None] * len(g)
+            eng_src = sushi_eng
+        else:
+            sides = [er.SidecarRows(Path(os.path.expanduser(a.sidecars)) / f"sidecar_{k}.npz", rows[k], token_map, config,
+                                    layout, msha) for k in g]
+            eng_src = MultiSidecar(sides, config["engram_layer_ids"])
         prod = MlxPrefixProducer(str(view), config, globals_path=str(view / "model-globals.safetensors"),
-                                 engram_source=MultiSidecar(sides, config["engram_layer_ids"]), token_map=token_map,
+                                 engram_source=eng_src, token_map=token_map,
                                  layout=layout, boundary=20)
         t0 = time.monotonic()
         hs, pres, sts = prod.run(toks, log=lambda m: None)
@@ -115,7 +128,9 @@ def main():
             S = state["h"].shape[1]
             for nm, dt_ in (("kv0", np.uint16), ("kv1", np.uint16), ("kv3", np.uint8), ("kv2", np.int32)):
                 state[nm] = np.zeros((1, S, 0), dtype=dt_)
-            w.put(rows[k], state, group_rows=toks, engram_source={"sidecar_sha256": side.receipt["key"]},
+            esrc = ({"sushi_container": True, "manifest_sha256": msha}
+                    if side is None else {"sidecar_sha256": side.receipt["key"]})
+            w.put(rows[k], state, group_rows=toks, engram_source=esrc,
                   numerics={"per_sequence": True})
         dt = time.monotonic() - t0
         ntok = sum(len(t) for t in toks)
