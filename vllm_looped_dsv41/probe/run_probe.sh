@@ -11,12 +11,14 @@ finish() { echo $1 > $W/DONE; log "done rc=$1"; exit $1; }
 log "start; $(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader)"
 drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1 | cut -d. -f1)
 [ "$drv" -ge 580 ] || { log "driver $drv < 580: vllm 0.34.0 wheels need CUDA 13"; finish 2; }
-command -v uv >/dev/null || pip install -q uv
-[ -x $W/venv/bin/python ] || uv venv -q -p 3.12 $W/venv
+python3 -m pip install -q -U uv && UV="python3 -m uv" && $UV --version   # the image ships an old uv (no cu130)
+[ -x $W/venv/bin/python ] || $UV venv -q -p 3.12 $W/venv
 . $W/venv/bin/activate
 # vllm 0.34.0 wheels are built for CUDA 13 (libcudart.so.13); --torch-backend=auto picked cu126 on a 595 driver
-uv pip install -q "vllm==0.34.0" --torch-backend=cu130 || finish 3
-uv pip install -q -e $W/plugin pytest numpy || finish 3
+$UV pip install -q "vllm==0.34.0" --torch-backend=cu130 \
+  || $UV pip install -q "vllm==0.34.0" --index-url https://download.pytorch.org/whl/cu130 \
+       --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match || finish 3
+$UV pip install -q -e $W/plugin pytest numpy || finish 3
 python -c "import vllm, torch; print('vllm', vllm.__version__, 'torch', torch.__version__, torch.version.cuda)"
 python -c "from vllm.platforms import current_platform as p; import vllm._C_stable_libtorch; print('platform', p.device_name)" \
   || { log "vLLM CUDA extension does not import"; finish 3; }
