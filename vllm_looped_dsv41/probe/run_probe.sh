@@ -4,14 +4,28 @@
 # results land in /workspace/probe/results; /workspace/probe/DONE holds the exit status.
 #   bash run_probe.sh            (expects /workspace/probe/{plugin,exports/{identity,random,core_only}} pushed first)
 set -uo pipefail
-W=/workspace/probe; cd $W
-exec > >(tee -a /workspace/probe.log) 2>&1
+W=${PROBE_DIR:-/workspace/probe}; cd $W
+exec > >(tee -a ${PROBE_LOG:-/workspace/probe.log}) 2>&1
 log() { echo "$(date '+%F %T') [probe] $*"; }
 finish() { echo $1 > $W/DONE; log "done rc=$1"; exit $1; }
+# ANY exit (an unset variable, a failed command under set -e paths, a signal) writes DONE: the launcher and the watchdog
+# key on it, and a probe that dies without it must never look busy (2026-11-28: a pip failure left a pod idle 11 min)
+trap 'rc=$?; [ -f $W/DONE ] || { echo ${rc:-99} > $W/DONE; log "exited rc=${rc:-99} without finish"; }' EXIT
 log "start; $(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader)"
 drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1 | cut -d. -f1)
 [ "$drv" -ge 580 ] || { log "driver $drv < 580: vllm 0.34.0 wheels need CUDA 13"; finish 2; }
-python3 -m pip install -q -U uv && UV="python3 -m uv" && $UV --version   # the image ships an old uv (no cu130)
+# a current uv in its own venv: the image's uv is too old for cu130 and its system pip is externally managed (PEP 668)
+UV=
+for how in venv uvseed script; do
+  case $how in
+    venv)   python3 -m venv $W/uvenv >/dev/null 2>&1 && $W/uvenv/bin/pip install -q -U uv && UV=$W/uvenv/bin/uv ;;
+    uvseed) command -v uv >/dev/null && uv venv -q --seed $W/uvenv2 && $W/uvenv2/bin/pip install -q -U uv && UV=$W/uvenv2/bin/uv ;;
+    script) curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$W/uvbin UV_NO_MODIFY_PATH=1 sh >/dev/null && UV=$W/uvbin/uv ;;
+  esac
+  [ -n "$UV" ] && $UV --version && break
+  log "uv via $how failed"; UV=
+done
+[ -n "$UV" ] || finish 3
 [ -x $W/venv/bin/python ] || $UV venv -q -p 3.12 $W/venv
 . $W/venv/bin/activate
 # vllm 0.34.0 wheels are built for CUDA 13 (libcudart.so.13); --torch-backend=auto picked cu126 on a 595 driver
