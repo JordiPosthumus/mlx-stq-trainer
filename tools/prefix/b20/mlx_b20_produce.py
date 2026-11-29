@@ -70,8 +70,13 @@ def main():
                       and entry_name(rows[k]) not in moved]
 
     keys, todo = pending()
-    chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
-                          check=True).stdout.strip()
+    if sys.platform == "darwin":
+        chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+    else:
+        g = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True)
+        chip = (g.stdout.splitlines()[0].strip() if g.returncode == 0 and g.stdout.strip()
+                else (platform.processor() or platform.machine() or "linux-gpu"))
     binding = {"producer": "mlx-stq", "producer_version": 1, "boundary": 20,
                "key": {"tokens": "input_ids[:-1]", "training": True, "checkpoint_blocks": True},
                "kv0_kv1_kv2_kv3": "empty (boundary 20: layer 20 recomputes kv, index keys, candidates and selection)",

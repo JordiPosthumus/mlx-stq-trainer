@@ -378,6 +378,9 @@ def select_jackrong(a, enc, gate, log=print):
         if n > a.max_tokens:
             skipped["think_too_long"] += 1
             continue
+        if n < a.min_tokens:
+            skipped["think_too_short"] += 1
+            continue
         sh = shingles(it["prompt"])
         if any(jaccard(sh, t) >= a.dup_jaccard for t in ev_sh):
             skipped["near_dup_eval"] += 1
@@ -524,6 +527,8 @@ def main(argv=None):
     jr.add_argument("--eval-sources", action="append", default=[], help="eval source jsonl (src_id, prompt, task)")
     jr.add_argument("--budget", type=int, required=True)
     jr.add_argument("--max-tokens", type=int, default=16384)
+    jr.add_argument("--min-tokens", type=int, default=0,
+                    help="skip items whose think render is shorter (a long-reasoning round: the eval's hard problems think 26-32k tokens and rounds 1-3 stopped at 16k)")
     jr.add_argument("--dup-jaccard", type=float, default=0.5)
     jr.add_argument("--out", required=True)
     ve = sub.add_parser("verify", parents=[common])

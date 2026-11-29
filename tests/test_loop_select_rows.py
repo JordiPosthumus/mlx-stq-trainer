@@ -130,6 +130,22 @@ def test_jackrong_selection_rules(tmp_path):
     assert all(c["tokens"] <= 2048 for c in rep["chosen"])
 
 
+def test_jackrong_min_tokens(tmp_path):
+    """--min-tokens keeps only long think renders (a long-reasoning round); the upper bound still applies."""
+    problems = [f"Task {w}: read {w} integers and print their {w} checksum modulo {k}, then a newline."
+                for k, w in enumerate(["oak", "elm", "ash", "fir", "yew"])]
+    rows = [_jr(0, problems[0]), _jr(1, problems[1], reasoning="step " * 600), _jr(2, problems[2]),
+            _jr(3, problems[3], reasoning="step " * 700), _jr(4, problems[4], reasoning="step " * 3000)]
+    src = _write(tmp_path / "jr.jsonl", rows)
+    out = tmp_path / "long.jsonl"
+    assert S.main(["jackrong", "--tokenizer", str(TOK), "--jackrong", src, "--budget", "100000",
+                   "--min-tokens", "400", "--max-tokens", "2048", "--out", str(out)]) == 0
+    got = {json.loads(x)["id"] for x in out.read_text().splitlines()}
+    assert got == {"j1", "j3"}  # j0 / j2 too short, j4 too long
+    rep = json.loads(out.with_suffix(".selection.json").read_text())
+    assert rep["skipped"] == {"think_too_short": 2, "think_too_long": 1}
+    assert all(400 <= c["tokens"] <= 2048 for c in rep["chosen"])
+
 def test_first_fail_order():
     orgs = ["pallets"]
     m = _meta("x", "pallets/click", "t")

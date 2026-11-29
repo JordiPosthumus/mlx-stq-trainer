@@ -25,6 +25,7 @@ from exl3_mlx import loop_sft as S  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 
 THINK_END_ID = 128822  # '</think>' in the DeepSeek-V4.1 tokenizer (loop_data_build checks it)
+EOS_ID = 1  # '<｜end▁of▁sentence｜>' in the DeepSeek-V4.1 tokenizer
 
 
 def parse_args(argv=None):
@@ -57,6 +58,17 @@ def parse_args(argv=None):
     ap.add_argument("--stop-ce-mask-below", type=int, default=0,
                     help="no CE on </think> of a thinking row with fewer reasoning tokens than this")
     ap.add_argument("--stop-id", type=int, default=THINK_END_ID)
+    ap.add_argument("--eos-id", type=int, default=EOS_ID)
+    ap.add_argument("--guard-eos", action="store_true",
+                    help="B': the one-sided guard also on EOS inside thinking (needs --lam-stop > 0)")
+    ap.add_argument("--kl-stride", type=int, default=0,
+                    help="B': > 0 adds every N-th supervised position to the KL anchor (default: the last --kl-window only)")
+    ap.add_argument("--long-row-tokens", type=int, default=0,
+                    help="B': > 0 caps the depth of a pass holding a row longer than this at --long-row-max-passes")
+    ap.add_argument("--long-row-max-passes", type=int, default=2)
+    ap.add_argument("--long-val-rows", action="append", default=[],
+                    help="B': rows files of long held-out rows (never trained): NLL at T = 1 (step 0) / T = 2 by position")
+    ap.add_argument("--long-val-edges", default="8192,16384,24576", help="position bucket edges for --long-val-rows")
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--entry-rank", type=int, default=64)
     ap.add_argument("--scale", type=float, default=2.0, help="LoRA alpha / rank")
@@ -129,7 +141,7 @@ def main(argv=None):
                        seed=a.seed + 4242, lora_rank=a.lora_rank)
     t0 = time.perf_counter()
     import loop_decontam
-    unclean = [why for why in (loop_decontam.check_receipt(p) for p in a.rows) if why]
+    unclean = [why for why in (loop_decontam.check_receipt(p) for p in a.rows + a.long_val_rows) if why]
     if unclean and not a.allow_undecontaminated:
         raise SystemExit("refusing to train on rows without a passing decontamination receipt (the benchmarks are "
                          "how this run is evaluated):\n  " + "\n  ".join(unclean))
@@ -137,6 +149,18 @@ def main(argv=None):
     rows, missing = load_rows(a.rows, idx)
     if missing:
         raise SystemExit(f"{missing} rows have no cached boundary-20 entry: run the producer on rows.npz first")
+    long_val = []
+    if a.long_val_rows and a.val_rows <= 0:
+        raise SystemExit("--long-val-rows runs with the val (needs --val-rows > 0)")
+    if a.long_val_rows:
+        long_val, lmiss = load_rows(a.long_val_rows, idx)
+        if lmiss:
+            raise SystemExit(f"{lmiss} long val rows have no cached boundary-20 entry")
+        both = {T.tokens_hex(r["input_ids"]) for r in rows} & {T.tokens_hex(r["input_ids"]) for r in long_val}
+        src = {(r.get("source"), str(r.get("src_id"))) for r in rows if r.get("src_id") is not None}
+        both_src = [r.get("src_id") for r in long_val if (r.get("source"), str(r.get("src_id"))) in src]
+        if both or both_src:
+            raise SystemExit(f"long val rows also in the training rows ({len(both)} by tokens, {len(both_src)} by src_id)")
     sup = [r for r in rows if r.get("kind", "sup") == "sup"]
     ret = [r for r in rows if r.get("kind") == "ret"]
     val, sup = sup[:a.val_rows], sup[a.val_rows:]
@@ -147,15 +171,18 @@ def main(argv=None):
                       gate_lr_mult=a.gate_lr_mult,
                       lora_lr=a.lora_lr, wd=a.wd, lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all,
                       kl_window=a.kl_window, kl_topk=a.kl_topk, lam_stop=a.lam_stop,
-                      stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed, control=a.control)
+                      stop_ce_mask_below=a.stop_ce_mask_below, guard_eos=a.guard_eos, kl_stride=a.kl_stride,
+                      long_row_tokens=a.long_row_tokens, long_row_max_passes=a.long_row_max_passes,
+                      scale=a.scale, seed=a.seed, control=a.control)
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if a.resume:
         tr.load(a.resume)
         log({"event": "resume", "step": tr.step, "from": a.resume,
              "note": "step lines after this marker supersede earlier lines with the same step"})
     meta = {"args": vars(a), "spec": spec.to_json(), "cfg": S.asdict(cfg), "rows": {"sup": len(sup), "ret": len(ret),
-            "val": len(val), "think": sum(r.get("mode") == "think" for r in sup)},
+            "val": len(val), "long_val": len(long_val), "think": sum(r.get("mode") == "think" for r in sup)},
             "rows_sha256": [T.file_sha256(p) for p in a.rows], "decontam_unclean": unclean,
+            "long_val_rows_sha256": [T.file_sha256(p) for p in a.long_val_rows],
             "prelude": list(model.prelude),
             "core": list(model.core), "coda": list(model.coda),
             "trainable": int(sum(v.size for v in LP.loop_to_tensors(model.loop).values())),
@@ -183,7 +210,9 @@ def main(argv=None):
     probe = probe_rows(val, a.probe_val_rows) if a.probe_val_every > 0 else []
 
     def val_rec(step, rows=None, event="val"):
-        return val_record(model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event)
+        return val_record(model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event,
+                          long_rows=long_val if event == "val" else None,
+                          long_edges=[int(x) for x in a.long_val_edges.split(",") if x.strip()])
 
     if val and tr.step == 0:
         log(val_rec(0))
@@ -207,7 +236,7 @@ def main(argv=None):
     log({"event": "end", "step": tr.step})
 
 
-def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val"):
+def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val", long_rows=None, long_edges=()):
     """One val / probe-val log record.
     - Step 0 (the model at init): T = 1 only. Every depth is the stock model bit for bit at init (zero gates, B = 0
       LoRA; tests/test_loop.py), so the deeper columns cost ~40 min of a full val and say nothing; T = 1 is the identity
@@ -217,7 +246,9 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
       is the same number at every depth (pilot: identical to the last digit).
     - nll_by_T_anchor / loop_state_gain_by_T (review 2026-11-28): the looped state cut out but the entry's anchor
       adapter kept (LP.anchor_only_loop), at T = 2. gates0 also removes that adapter, so loop_gain_by_T credits the loop
-      with adapter capacity; loop_state_gain_by_T is what the looped state itself is worth."""
+      with adapter capacity; loop_state_gain_by_T is what the looped state itself is worth.
+    - long_nll_by_T / long_nll_by_pos (B'): the long held-out rows at T = 1 at step 0 (the stock model, every later
+      step the same numbers) and at T = 2 after, NLL by absolute-position bucket: past 16k is where B-200 never trained."""
     t0 = time.perf_counter()
     init = step == 0 and event == "val"
     run = [1] if init else depths
@@ -231,6 +262,12 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
         anc = S.val_nll(model, rows, [2], scale, batch_tokens=pass_tokens, ablate=LP.anchor_only_loop)
         rec["nll_by_T_anchor"] = anc
         rec["loop_state_gain_by_T"] = {2: anc[2] - rec["nll_by_T"][2]}
+    if long_rows:
+        lt = [1] if init else [2]
+        by = {}
+        rec["long_nll_by_T"] = S.val_nll(model, long_rows, lt, scale, batch_tokens=pass_tokens, pos_edges=long_edges,
+                                         by_pos=by)
+        rec["long_nll_by_pos"] = by
     rec["t_val_s"] = time.perf_counter() - t0
     return rec
 
@@ -239,6 +276,7 @@ def S_model(a, spec):
     m = LP.LoopModel(a.pack, spec, layers=range(21, 40), boundary=20, frozen_spec_layers=(20,))
     m.keep_ffn_side = not a.low_mem
     m.stop_id = a.stop_id
+    m.eos_id = a.eos_id
     m.set_loop(m.new_loop())
     return m
 

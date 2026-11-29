@@ -45,13 +45,25 @@ def preflight(rec=None, *, min_watts=60, min_pct=20):
     return None
 
 
-def midrun(rec=None, *, stop_pct=15):
-    """None while it is fine to continue, else the reason to stop at the next checkpoint."""
-    r = rec or record()
+def midrun(rec=None, *, stop_pct=15, grace_s=None, rec_fn=None, sleep=time.sleep):
+    """None while it is fine to continue, else the reason to stop at the next checkpoint.
+    grace_s (env POWER_FLIP_GRACE_S, default 0): 2026-11-28, a 100 W adapter under a full-GPU step makes macOS flip to
+    "Battery Power" for seconds at a time (AC 17:09:08, Batt 17:09:47, AC 17:10:48); a drop to battery only stops the
+    run if it lasts grace_s (re-read every 10 s). A real unplug still stops it, and so does battery < stop_pct."""
+    import os
+    rf = rec_fn or record
+    r = rec or rf()
     if not r["has_battery"]:
         return None
+    if grace_s is None:
+        grace_s = float(os.environ.get("POWER_FLIP_GRACE_S", "0") or 0)
+    waited = 0.0
+    while not r["on_ac"] and waited < grace_s and (r["battery_pct"] is None or r["battery_pct"] >= stop_pct):
+        sleep(10)
+        waited += 10
+        r = rf()
     if not r["on_ac"]:
-        return f"dropped to battery ({r['battery_pct']}%)"
+        return f"dropped to battery ({r['battery_pct']}%)" + (f" for {waited:.0f} s" if waited else "")
     if r["battery_pct"] is not None and r["battery_pct"] < stop_pct:
         return f"battery {r['battery_pct']}% < {stop_pct}%"
     return None

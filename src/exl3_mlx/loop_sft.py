@@ -68,6 +68,10 @@ class SFTConfig:
     kl_topk: int = 128
     lam_stop: float = 0.0
     stop_ce_mask_below: int = 0
+    guard_eos: bool = False  # B': the one-sided guard also on EOS inside thinking (B-200 ended a thought with EOS)
+    kl_stride: int = 0  # B': > 0 adds every kl_stride-th (supervised) position to the KL anchor, not only the tail
+    long_row_tokens: int = 0  # B': > 0 caps the depth of a micro-batch whose tokens sum past this ...
+    long_row_max_passes: int = 2  # ... at this many passes (a 30k-token row at T = 3 does not fit in 128 GB)
     scale: float = 2.0
     seed: int = 0
     control: bool = False  # the matched no-loop control: same core + coda LoRA, same data, trained at T = 1
@@ -160,6 +164,8 @@ def row_objective(r, cfg):
         te = r.get("think_end")
         spans = [] if te is None else [(ls, int(te), int(r.get("think_tokens", 0)))]
         rel = np.arange(max(0, n - cfg.kl_window), n)
+        if cfg.kl_stride > 0:
+            rel = np.union1d(np.arange(0, n, cfg.kl_stride), rel)
         n_sup = n
     else:
         m = np.asarray(mask[ls:], np.float64)
@@ -168,6 +174,8 @@ def row_objective(r, cfg):
         spans = [(int(a), int(b), int(b) - int(a)) for a, b in r.get("think_spans") or []]
         cand = np.flatnonzero(m)
         rel = cand[max(0, len(cand) - cfg.kl_window):]
+        if cfg.kl_stride > 0:
+            rel = np.union1d(cand[::cfg.kl_stride], rel)
     if sup and cfg.stop_ce_mask_below:
         for _, e, k in spans:
             if k < cfg.stop_ce_mask_below:
@@ -199,6 +207,11 @@ class LoopSFT:
         self.opt = T.new_opt(LP.loop_to_tensors(model.loop))
         self.step = 0
         self.stop_id = getattr(model, "stop_id", None)
+        self.eos_id = getattr(model, "eos_id", None)
+        if cfg.long_row_tokens > 0 and not cfg.control and cfg.long_row_max_passes < 2:
+            raise ValueError("long_row_max_passes must be >= 2 (T = 1 trains nothing in stem mode)")
+        if cfg.guard_eos and (self.eos_id is None or self.stop_id is None or cfg.lam_stop <= 0):
+            raise ValueError("guard_eos needs lam_stop > 0 and the model's stop_id and eos_id")
         self.rows_digest = rows_digest(self.sup, self.ret)
         self._cursors = {0: (0, 0)}
 
@@ -238,8 +251,14 @@ class LoopSFT:
             picks.append(pool[int(perm[k % len(pool)])])
         self._cursors[step + 1] = (ks, kr)
         groups = pass_groups(picks, self.cfg.rows_per_pass, self.cfg.pass_tokens)
-        return [(g, 1 if self.cfg.control else sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob))
-                for g in groups]
+        out = []
+        for g in groups:  # the depth is drawn for every group (the same rng stream with or without the cap)
+            d = 1 if self.cfg.control else sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob)
+            if (self.cfg.long_row_tokens > 0 and not self.cfg.control  # activation memory ~ the pass's total
+                    and sum(len(r["input_ids"]) - 1 for r in g) > self.cfg.long_row_tokens):
+                d = min(d, self.cfg.long_row_max_passes)
+            out.append((g, d))
+        return out
 
     # ---- objective
     def _head(self, rows, metrics):
@@ -256,13 +275,16 @@ class LoopSFT:
             if want_kl or (cfg.lam_stop > 0 and thinks):
                 rel = o["rel"]
                 guard = cfg.lam_stop > 0 and thinks and self.stop_id is not None
+                gids = (self.stop_id, self.eos_id) if cfg.guard_eos else (self.stop_id,)
                 pos = np.arange(n) if guard else rel
                 idx, lp, ex = LP.teacher_topk(m, teacher[0], teacher[1], pos + ls - 1, k=cfg.kl_topk,
-                                              extra_ids=(self.stop_id,) if guard else ())
+                                              extra_ids=gids if guard else ())
                 if want_kl:
                     sel = mx.array(np.searchsorted(pos, rel).astype(np.int32))
                     kl = {"rel": rel, "idx": idx[sel], "lp": lp[sel], "w": w_kl}
-                if guard:
+                if guard and cfg.guard_eos:
+                    stop = {"ids": list(gids), "mask": o["stop_mask"], "ref": ex, "w": cfg.lam_stop}
+                elif guard:
                     stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0], "w": cfg.lam_stop}
             dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=o["ce_w"], kl=kl, stop=stop)
             metrics.append({"kind": r.get("kind", "sup"), "ce": info["ce_sum"], "kl": info["kl_mean"],
@@ -360,15 +382,19 @@ class LoopSFT:
                 on_step(rec)
 
 
-def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0, ablate=None):
+def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0, ablate=None, pos_edges=None,
+            by_pos=None):
     """Mean supervised NLL (a masked row: over its loss_mask tokens) of held-out rows at each depth (T = 1 is the stock
     model in stem mode). zero_gates: the same model with every entry gate at 0 (LP.zero_loop) - the within-run
     ablation: at T >= 2 it is the trained core + coda LoRA without the looped state, so nll(gates 0) - nll(trained) is
     what the loop itself contributes. batch_tokens > 0 batches the rows by token budget (pass_groups) instead of `batch`
     rows: each forward pays the per-pass expert decode once, and rows go through a layer one by one either way.
     ablate: any loop -> loop map applied for this call only (LP.anchor_only_loop: the looped state cut out, the
-    entry's anchor adapter kept); zero_gates is ablate=LP.zero_loop."""
+    entry's anchor adapter kept); zero_gates is ablate=LP.zero_loop.
+    by_pos (a dict, B'): also fills by_pos[T] = {"a-b": token-weighted mean NLL of the supervised targets at absolute
+    positions a..b} for the buckets cut at pos_edges (e.g. 8192, 16384: where B-200 never trained past ~15k)."""
     out, none = {}, {L: {} for L in model.layers}
+    edges = [0, *sorted(int(e) for e in (pos_edges or ())), 1 << 30]
     keep, keep_loop = model.passes, model.loop
     if zero_gates:
         ablate = LP.zero_loop
@@ -377,14 +403,24 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
     try:
         for t in depths:
             model.passes = t
-            vals = []
+            vals, bsum, bcnt = [], np.zeros(len(edges) - 1), np.zeros(len(edges) - 1)
             for grp in pass_groups(rows, batch, batch_tokens):
                 for r, lp in zip(grp, model.logprobs_batched(grp, none, scale)):
                     lp = np.asarray(lp, np.float64)
+                    ls = int(r["loss_start"])
+                    pos = np.arange(ls, ls + len(lp))  # absolute position of each target
                     if r.get("loss_mask") is not None:  # multi-turn: the supervised (assistant) tokens only
-                        lp = lp[np.asarray(r["loss_mask"][int(r["loss_start"]):], bool)]
+                        sel = np.asarray(r["loss_mask"][ls:], bool)
+                        lp, pos = lp[sel], pos[sel]
                     vals.append(float(-np.mean(lp)))
+                    if by_pos is not None:
+                        b = np.searchsorted(edges, pos, side="right") - 1
+                        np.add.at(bsum, b, -lp)
+                        np.add.at(bcnt, b, 1)
             out[int(t)] = float(np.mean(vals)) if vals else None
+            if by_pos is not None:
+                by_pos[int(t)] = {f"{edges[i]}-{edges[i + 1] - 1 if i + 2 < len(edges) else 'end'}":
+                                  (float(bsum[i] / bcnt[i]) if bcnt[i] else None) for i in range(len(edges) - 1)}
     finally:
         model.passes = keep
         if ablate is not None:
