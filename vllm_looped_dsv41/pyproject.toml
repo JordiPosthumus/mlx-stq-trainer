@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-looped-dsv41"
+version = "0.1.0"
+description = "vLLM plugin: DeepSeek-V4.1-Flash with kforge's looped core (stem layout), served from a sushi-dsv41-loop-v1 export"
+requires-python = ">=3.10"
+dependencies = ["safetensors>=0.4.0"]
+
+[project.entry-points."vllm.general_plugins"]
+looped_dsv41 = "vllm_looped_dsv41:register"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["vllm_looped_dsv41*"]
