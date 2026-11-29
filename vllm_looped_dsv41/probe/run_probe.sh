@@ -14,9 +14,12 @@ drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1 | cu
 command -v uv >/dev/null || pip install -q uv
 [ -x $W/venv/bin/python ] || uv venv -q -p 3.12 $W/venv
 . $W/venv/bin/activate
-uv pip install -q "vllm==0.34.0" --torch-backend=auto || finish 3
+# vllm 0.34.0 wheels are built for CUDA 13 (libcudart.so.13); --torch-backend=auto picked cu126 on a 595 driver
+uv pip install -q "vllm==0.34.0" --torch-backend=cu130 || finish 3
 uv pip install -q -e $W/plugin pytest numpy || finish 3
 python -c "import vllm, torch; print('vllm', vllm.__version__, 'torch', torch.__version__, torch.version.cuda)"
+python -c "from vllm.platforms import current_platform as p; import vllm._C_stable_libtorch; print('platform', p.device_name)" \
+  || { log "vLLM CUDA extension does not import"; finish 3; }
 (cd $W/plugin && python -m pytest -q -p no:asyncio tests/ 2>&1 | tail -2)
 # small-expert config from the official one (real dims; 16 routed experts, small engram tables)
 python - <<'PY' || finish 4
