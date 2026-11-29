@@ -103,6 +103,13 @@ NVRTC_DIR=$(nvrtc_dir)
 [ -n "$NVRTC_DIR" ] || { $UV pip install "nvidia-cuda-nvrtc>=13.0,<14"; NVRTC_DIR=$(nvrtc_dir); }
 [ -n "$NVRTC_DIR" ] || { log "libnvrtc-builtins.so.13 not found in the venv"; finish 3; }
 export LD_LIBRARY_PATH=$NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+# DeepGEMM / deep_jit JIT-compiles with nvcc and needs >= 12.9 (2026-11-28 probe: "NVCC version must be at least 12.9"
+# on the cu12.8 image). The launchers use a CUDA 13.0 image; verify the toolkit before any server starts.
+export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}; export PATH=$CUDA_HOME/bin:$PATH
+nv=$(nvcc --version 2>/dev/null | grep -o 'release [0-9]*\.[0-9]*' | awk '{print $2}')
+log "nvcc ${nv:-missing} at $CUDA_HOME"
+python3 -c "import sys; v=tuple(int(x) for x in '${nv:-0.0}'.split('.')); sys.exit(0 if v >= (12, 9) else 1)" \
+  || { log "nvcc ${nv:-missing} < 12.9: DeepGEMM JIT will fail; wrong image"; finish 3; }
 python -c "import ctypes, glob; [ctypes.CDLL(f) for f in sorted(glob.glob('$NVRTC_DIR/libnvrtc*.so*'))]; print('nvrtc ok: $NVRTC_DIR')" \
   || { log "NVRTC libraries do not load"; finish 3; }
 
