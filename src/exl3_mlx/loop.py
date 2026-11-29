@@ -425,7 +425,8 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
     """Loss and (d h, d pre) of one row's head: sum_t ce_w[t] * NLL_t over the supervised span (ids[loss_start:]) +
     kl['w'] * mean over kl['rel'] positions of the looped-Qwen sparse KL(teacher top-k || student) (with the tail mass)
     + stop['w'] * mean over stop['mask'] positions of relu(logp(stop_id) - teacher logp(stop_id))^2 (the v3 one-sided
-    </think> guard). Positions are supervised-span relative. Gradients by autodiff per row chunk (the head and the KL
+    </think> guard; stop['ids'] with stop['ref'] [n, k] guards k tokens, e.g. </think> and EOS, the squared gaps summed
+    over the ids at each position). Positions are supervised-span relative. Gradients by autodiff per row chunk (the head and the KL
     are cheap next to the layers), then the VJP of the final collapse."""
     ids = [int(t) for t in ids]
     s = len(ids) - 1
@@ -465,7 +466,11 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
                 q_tail = mx.maximum(1.0 - mx.minimum(mx.sum(mx.exp(s_top), axis=-1), 1.0 - 1e-7), 1e-7)
                 klv = mx.sum(kl_top + mx.maximum(p_tail * (mx.log(p_tail) - mx.log(q_tail)), 0.0))
             stv = mx.array(0.0)
-            if sm is not None:
+            if sm is not None and "ids" in stop:  # several guarded tokens (B': </think> and EOS inside thinking)
+                lp_s = lg[:, mx.array([int(t) for t in stop["ids"]])] - lse[:, None]
+                gap = mx.maximum(lp_s - stop["ref"][c0:c1], 0.0)
+                stv = mx.sum(gap * gap * sm[:, None])
+            elif sm is not None:
                 lp_s = lg[:, stop["id"]] - lse
                 gap = mx.maximum(lp_s - stop["ref"][c0:c1], 0.0)
                 stv = mx.sum(gap * gap * sm)

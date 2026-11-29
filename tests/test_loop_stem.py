@@ -121,8 +121,14 @@ def _ref_loss(m, h, pre, ids, ls, ce_w, kl, stop):
     pt = mx.maximum(1.0 - mx.sum(p, axis=-1), 1e-7)
     qt = mx.maximum(1.0 - mx.minimum(mx.sum(mx.exp(s_top), axis=-1), 1.0 - 1e-7), 1e-7)
     loss = loss + kl["w"] * mx.mean(kl_top + mx.maximum(pt * (mx.log(pt) - mx.log(qt)), 0.0))
-    gap = mx.maximum(lg[:, stop["id"]] - lse - stop["ref"], 0.0)
     msk = mx.array(np.asarray(stop["mask"], np.float32))
+    if "ids" in stop:  # unvectorised on purpose: one guarded token at a time
+        tot = mx.array(0.0)
+        for j, t_id in enumerate(stop["ids"]):
+            gap = mx.maximum(lg[:, t_id] - lse - stop["ref"][:, j], 0.0)
+            tot = tot + mx.sum(gap * gap * msk)
+        return loss + stop["w"] * tot / max(1.0, float(np.sum(stop["mask"])))
+    gap = mx.maximum(lg[:, stop["id"]] - lse - stop["ref"], 0.0)
     return loss + stop["w"] * mx.sum(gap * gap * msk) / max(1.0, float(np.sum(stop["mask"])))
 
 
@@ -152,6 +158,35 @@ def test_head_ce_kl_matches_unchunked_autodiff():
     got = info["ce_sum"] + 0.4 * info["kl_mean"] + 0.7 * info["stop_mean"]
     assert got == pytest.approx(want, rel=1e-5)
 
+
+def test_head_ce_kl_guards_several_stop_tokens():
+    """B': the one-sided guard on </think> AND EOS inside the thinking (B-200 stopped mid-thought with EOS); gradients
+    and loss match the unchunked reference, and with one id it is the old single-token guard."""
+    m, none = _stem(passes=2)
+    rows = _rows(n=1, s=(70,))
+    m.set_loop(_open(m.new_loop(), np.random.default_rng(2)))
+    hs, pres = m.final_states(rows, none, 2.0)
+    h, pre = hs[0].astype(mx.float32), pres[0]
+    ids, ls = rows[0]["input_ids"], 5
+    n = len(ids) - 1 - ls + 1
+    g = np.random.default_rng(4)
+    ce_w = (np.ones(n) / n).astype(np.float32)
+    rel = np.arange(n - 20, n)
+    tl = m.final_states(rows, none, 2.0)
+    idx, lp, _ = LP.teacher_topk(m, tl[0][0], tl[1][0], rel + ls - 1, k=16)
+    kl = {"rel": rel, "idx": idx, "lp": lp, "w": 0.3}
+    ref2 = mx.array((g.standard_normal((n, 2)) - 6).astype(np.float32))  # low enough that both gaps are active
+    stop2 = {"ids": [3, 1], "mask": (np.arange(n) < 40), "ref": ref2, "w": 0.9}
+    dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=ce_w, kl=kl, stop=stop2, chunk=16)
+    _, (rh, rp) = mx.vjp(lambda a, b: _ref_loss(m, a, b, ids, ls, ce_w, kl, stop2), [h, pre], [mx.array(1.0)])
+    assert np.allclose(np.array(dh), np.array(rh), rtol=1e-4, atol=1e-6)
+    assert np.allclose(np.array(dpre), np.array(rp), rtol=1e-4, atol=1e-6)
+    assert info["stop_mean"] > 0
+    one = {"ids": [3], "mask": stop2["mask"], "ref": ref2[:, :1], "w": 0.9}
+    old = {"id": 3, "mask": stop2["mask"], "ref": ref2[:, 0], "w": 0.9}
+    a = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=ce_w, kl=kl, stop=one, chunk=16)[2]["stop_mean"]
+    b = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=ce_w, kl=kl, stop=old, chunk=16)[2]["stop_mean"]
+    assert a == pytest.approx(b, rel=1e-6) and info["stop_mean"] > a
 
 def test_kl_against_itself_is_zero():
     m, none = _stem(passes=2)
