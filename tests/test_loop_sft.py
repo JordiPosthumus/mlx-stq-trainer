@@ -59,6 +59,24 @@ def test_plan_is_replayable(tmp_path):
     for step in range(5):
         pa, pb = a.plan(step), b.plan(step)
         assert [([r["i"] for r in g], t) for g, t in pa] == [([r["i"] for r in g], t) for g, t in pb]
+    # direct out-of-order replay (e.g. fresh resumed trainer jumping straight to step 4) matches sequential calls
+    c = _trainer(tmp_path / "c")
+    assert [([r["i"] for r in g], t) for g, t in c.plan(4)] == [([r["i"] for r in g], t) for g, t in a.plan(4)]
+
+
+def test_plan_visits_every_sup_row_despite_ret_draws(tmp_path):
+    sup, ret = _rows()
+    tr = _trainer(tmp_path / "cov", rows=(sup, ret), ret_frac=0.5, rows_per_step=2)
+    seen_sup = []
+    for step in range(20):
+        for g, _ in tr.plan(step):
+            for r in g:
+                if r["kind"] == "sup":
+                    seen_sup.append(r["i"])
+        if len(seen_sup) >= len(sup):
+            break
+    # First len(sup) supervised draws must cover 100% of sup without ret-induced holes
+    assert set(seen_sup[:len(sup)]) == {r["i"] for r in sup}
 
 
 def test_training_lowers_supervised_loss_and_keeps_T1_stock(tmp_path):

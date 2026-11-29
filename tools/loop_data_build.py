@@ -108,7 +108,8 @@ def items_from(kind, rows, stats=None):
             if reasoning is None and answer is not None and THINK_END in str(answer):
                 reasoning, answer = split_think(answer)
             out.append({"src_id": str(r.get("id", i)), "prompt": prompt, "answer": answer,
-                        "reasoning": None if kind == "ret" else (reasoning or None)})
+                        "reasoning": None if kind == "ret" else (reasoning or None),
+                        "effort": None if kind == "ret" else r.get("effort")})
     return [x for x in out if "messages" in x or (x["prompt"] and x["answer"])]
 
 
@@ -157,6 +158,8 @@ def main():
                     help="share of supervised items that keep their reasoning (when it fits); the rest are direct")
     ap.add_argument("--verified-ids", default=None, help="file of src_ids (one per line) a test runner passed")
     ap.add_argument("--exclude", action="append", default=[], help="eval items.jsonl whose prompts are excluded")
+    ap.add_argument("--no-direct-fallback", action="store_true",
+                    help="drop over-long thinking rows instead of stripping <think> into fake direct rows (r5 fix)")
     ap.add_argument("--seed", type=int, default=7)
     a = ap.parse_args()
     enc = Encoder(a.tokenizer)
@@ -206,8 +209,9 @@ def main():
                 kept += 1
                 continue
             think = kind != "ret" and it["reasoning"] is not None and rng.random() < a.think_frac
-            ids, ls, info = enc.row(it["prompt"], it["answer"], reasoning=it["reasoning"] if think else None)
-            if think and len(ids) - 1 > a.max_tokens:  # too long with its reasoning: fall back to the direct answer
+            ids, ls, info = enc.row(it["prompt"], it["answer"], reasoning=it["reasoning"] if think else None,
+                                    effort=it.get("effort") if think else None)
+            if think and len(ids) - 1 > a.max_tokens and not a.no_direct_fallback:
                 ids, ls, info = enc.row(it["prompt"], it["answer"])
             if len(ids) - 1 > a.max_tokens:
                 stats["dropped_long"] += 1

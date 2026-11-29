@@ -200,21 +200,43 @@ class LoopSFT:
         self.step = 0
         self.stop_id = getattr(model, "stop_id", None)
         self.rows_digest = rows_digest(self.sup, self.ret)
+        self._cursors = {0: (0, 0)}
 
-    # ---- data order (deterministic in (seed, step))
+    # ---- data order (deterministic in (seed, step); independent sup/ret cursors so ret draws never skip sup rows)
     def _perm(self, n, epoch, salt):
         return np.random.default_rng([self.cfg.seed, salt, epoch]).permutation(n)
 
+    def _cursors_at(self, step):
+        if step in self._cursors:
+            return self._cursors[step]
+        s0 = max((s for s in self._cursors if s < step), default=0)
+        ks, kr = self._cursors[s0]
+        for s in range(s0, step):
+            rng = random.Random(self.cfg.seed * 1_000_003 + s)
+            for _ in range(self.cfg.rows_per_step):
+                if bool(self.ret) and rng.random() < self.cfg.ret_frac:
+                    kr += 1
+                else:
+                    ks += 1
+            self._cursors[s + 1] = (ks, kr)
+        return ks, kr
+
     def plan(self, step):
-        """[(row, depth)] for optimizer step `step`: replayable from the seed alone."""
+        """[(row, depth)] for optimizer step `step`: replayable from the seed alone, visiting 100% of sup and ret."""
+        ks, kr = self._cursors_at(step)
         rng = random.Random(self.cfg.seed * 1_000_003 + step)
         picks = []
-        for j in range(self.cfg.rows_per_step):
+        for _ in range(self.cfg.rows_per_step):
             use_ret = bool(self.ret) and rng.random() < self.cfg.ret_frac
-            pool, salt = (self.ret, 2) if use_ret else (self.sup, 1)
-            k = step * self.cfg.rows_per_step + j
+            if use_ret:
+                pool, salt, k = self.ret, 2, kr
+                kr += 1
+            else:
+                pool, salt, k = self.sup, 1, ks
+                ks += 1
             perm = self._perm(len(pool), k // len(pool), salt)
             picks.append(pool[int(perm[k % len(pool)])])
+        self._cursors[step + 1] = (ks, kr)
         groups = pass_groups(picks, self.cfg.rows_per_pass, self.cfg.pass_tokens)
         return [(g, 1 if self.cfg.control else sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob))
                 for g in groups]

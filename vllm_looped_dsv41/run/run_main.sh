@@ -4,11 +4,10 @@
 # was 0). Results under /workspace/main/results (the M5 launcher copies them every few minutes).
 #   P0 preflight (driver >= 580, 4 GPUs, disk)      P1 install (uv, vllm 0.34.0 cu130, plugin)
 #   P2 download the official checkpoint (pinned revision) to local NVMe, sizes checked against the HF listing
-#   P3 stock server (plugin, no export): held-out NLL on pilot-val / evalset-code / evalset-agent
-#   P4 until the B export arrives (/workspace/exports/READY): stock LiveCodeBench calibration (hard80, seed 42); once
-#      the calibration is over, at most EXPORT_WAIT_MIN (30) idle minutes more, then give up (rc 7)
-#   P5 loop server (export, T=2, LoopCD off): the same NLL sets -> GATE (fail = stop, rc 10)
-#   P6 LiveCodeBench hard80 x seeds 42..45, DeepInfra's settings (effort high, 32768, temperature 1, top_p 1)
+#   P3 stock server (plugin, no export): held-out NLL on pilot-val / evalset-code / evalset-agent (NO stock LCB generation on paid GPUs; use DeepInfra stock baselines)
+#   P4 until the export arrives (/workspace/exports/READY): wait at most EXPORT_WAIT_MIN (30) min, then give up (rc 7)
+#   P5 loop server (export, T=${LOOP_DEPTH:-2}, optional LoopCD): the same NLL sets -> GATE (fail = stop, rc 10)
+#   P6 LiveCodeBench hard80 x seeds (${LCB_SEEDS:-42 43}), EFFORT=${LCB_EFFORT:-max}, 32768, temperature 1, top_p 1
 # Expects (pushed by the launcher): /workspace/main/{plugin,lcb,items/{pilot-val,evalset-code,evalset-agent}},
 # /workspace/main/lcb/{lcb_eval.py,hard80.jsonl,hard80.txt}; later /workspace/exports/<name>/ + READY (name inside).
 # The PID file is written HERE (the launcher waits for it), after clearing a stale DONE/PID from an earlier attempt and
@@ -225,48 +224,41 @@ score_sets() {  # arm, spec
 }
 LCB() {  # arm, seed, out
   python $W/lcb/lcb_eval.py --server http://127.0.0.1:8000 --model dsv41 --problems $W/lcb/hard80.jsonl \
-    --ids $W/lcb/hard80.txt --arm $1 --seed $2 --effort high --max-tokens 32768 --temperature 1.0 --top-p 1.0 \
-    --concurrency 16 --out $3
+    --ids $W/lcb/hard80.txt --arm $1 --seed $2 --effort ${LCB_EFFORT:-max} --max-tokens 32768 --temperature 1.0 --top-p 1.0 \
+    --concurrency ${LCB_CONCURRENCY:-16} --out $3
 }
 
 log "P3 stock server + held-out NLL"
 start_server stock || finish 5
 score_sets stock "official $REPO@$REV via vllm 0.34 plugin, no export (stock), TP4 eager"
 
-# P4: wait for $X/READY (the launcher ships the export once the training's validation passes) while the stock
-# calibration ($CAL, background) runs; once it is over, wait at most EXPORT_WAIT_MIN more idle minutes, then give up
-# (finish 7). The idle wait logs "waiting for the export" every 5 min: a declared, BOUNDED wait (log growth is what
-# the supervisor counts as progress, so without these lines it would delete the pod as stalled after ~13 min with
-# the GPUs idle); the launcher alerts on these lines and has its own deadline (SHIP_MAX_MIN, exit 86).
+# P4: wait for $X/READY (pre-shipped by the launcher, or at most EXPORT_WAIT_MIN min; NEVER run stock LCB generation on paid GPUs).
 wait_for_export() {
-  local idle_t0= last_note=0 now ms=${MIN_S:-60}
+  local idle_t0=$(date +%s) last_note=0 now ms=${MIN_S:-60}
   while [ ! -f $X/READY ]; do
-    if [ -n "$CAL" ] && ! kill -0 $CAL 2>/dev/null; then log "stock calibration finished before the export arrived"; CAL=; fi
-    if [ -z "$CAL" ]; then
-      now=$(date +%s); [ -n "$idle_t0" ] || idle_t0=$now
-      if [ $(( now - idle_t0 )) -ge $(( EXPORT_WAIT_MIN * ms )) ]; then
-        log "no export after $EXPORT_WAIT_MIN idle min: giving up (rc 7)"; finish 7
-      fi
-      if [ $(( now - last_note )) -ge $(( 5 * ms )) ]; then
-        log "waiting for the export: $(( (now - idle_t0) / ms )) of $EXPORT_WAIT_MIN idle min"; last_note=$now
-      fi
+    now=$(date +%s)
+    if [ $(( now - idle_t0 )) -ge $(( EXPORT_WAIT_MIN * ms )) ]; then
+      log "no export after $EXPORT_WAIT_MIN idle min: giving up (rc 7)"; finish 7
+    fi
+    if [ $(( now - last_note )) -ge $(( 5 * ms )) ]; then
+      log "waiting for the export: $(( (now - idle_t0) / ms )) of $EXPORT_WAIT_MIN idle min"; last_note=$now
     fi
     bgwait sleep ${EXPORT_POLL_S:-20}
   done
 }
-log "P4 waiting for the export; stock LiveCodeBench calibration meanwhile (then at most $EXPORT_WAIT_MIN idle min)"
-LCB vllm-stock 42 $R/lcb-stock-s42 > $W/lcb_stock.log 2>&1 & CAL=$!
+log "P4 checking export readiness ($X/READY; at most $EXPORT_WAIT_MIN idle min)"
 wait_for_export
-[ -z "$CAL" ] || { kill $CAL 2>/dev/null; wait $CAL 2>/dev/null; }
 EXP=$X/$(cat $X/READY)
 log "export $EXP arrived"
 stop_server
 
-log "P5 loop server (T=2, LoopCD off) + held-out NLL + gate"
-# LoopCD OFF (2026-11-28 design review: at T=2 ref=first it extrapolates the adapter, not the loop, and hurt thinking)
-start_server loop VLLM_LOOPED_DSV41_EXPORT=$EXP VLLM_LOOPED_DSV41_DEPTH=2 || finish 6
+LOOP_DEPTH=${LOOP_DEPTH:-2}
+LOOP_ENV=(VLLM_LOOPED_DSV41_EXPORT=$EXP VLLM_LOOPED_DSV41_DEPTH=$LOOP_DEPTH)
+[ -n "${LOOPCD_OMEGA:-}" ] && LOOP_ENV+=(VLLM_LOOPED_DSV41_OMEGA=$LOOPCD_OMEGA VLLM_LOOPED_DSV41_REF=${LOOPCD_REF:-prev})
+log "P5 loop server (T=$LOOP_DEPTH, omega=${LOOPCD_OMEGA:-off}) + held-out NLL + gate"
+start_server loop "${LOOP_ENV[@]}" || finish 6
 grep -m1 "looped DSV4.1" $W/serve_loop.log || { log "loop not installed in the server"; finish 6; }
-score_sets loop "$EXP T=2 no LoopCD on official $REPO@$REV, TP4 eager"
+score_sets loop "$EXP T=$LOOP_DEPTH omega=${LOOPCD_OMEGA:-off} on official $REPO@$REV, TP4 eager"
 for s in pilot-val evalset-code evalset-agent; do
   $NLL compare --out $R/nll --base stock --arm loop --items $W/items/$s/items.jsonl > $R/compare_$s.json || true
 done
@@ -281,9 +273,10 @@ print("GATE", "PASS" if ok else "FAIL", "pilot-val rel %.4f (wins %d / losses %d
 raise SystemExit(0 if ok else 1)
 PY
 
-log "P6 LiveCodeBench hard80 x 4 seeds (loop)"
+LCB_SEEDS=${LCB_SEEDS:-"42 43"}
+log "P6 LiveCodeBench hard80 x seeds ($LCB_SEEDS) at effort=${LCB_EFFORT:-max}"
 pids=()
-for s in 42 43 44 45; do LCB loop-b $s $R/lcb-loop-s$s > $W/lcb_loop_s$s.log 2>&1 & pids+=($!); done
+for s in $LCB_SEEDS; do LCB ${LOOP_ARM:-loop} $s $R/lcb-loop-s$s > $W/lcb_loop_s$s.log 2>&1 & pids+=($!); done
 for p in "${pids[@]}"; do wait $p; done
 stop_server
 finish 0
