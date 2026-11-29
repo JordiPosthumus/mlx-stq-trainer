@@ -155,3 +155,36 @@ def test_regrade_writes_new_files_only(tmp_path):
     assert json.loads((out / "results.jsonl").read_text())["passed"] is False  # untouched
     summ = json.loads((out / "summary.regraded.json").read_text())
     assert summ["pass"] == 1 and summ["regrade_changed"] == ["a"]
+
+
+def test_lenient_code_takes_the_last_complete_block_and_skips_placeholders():
+    from tools.bench import lcb_eval as L
+    reasoning = ("think...\n```python\nimport sys\nn = int(input())\nprint(n * 2)\n```\nNow final.\n"
+                 "```python\n...\n```\nLet's output.\n```python\n...\n```\nDone.")
+    code = L.lenient_code(reasoning)
+    assert code is not None and "print(n * 2)" in code
+    assert L.lenient_code("no code here") is None
+    assert L.lenient_code("```python\n...\n```") is None
+
+
+def test_lenient_pass_uses_content_when_present_and_reasoning_when_empty():
+    from tools.bench import lcb_eval as L
+    graded = []
+    def fake_grade(item, code):
+        graded.append(code)
+        return "print(n * 2)" in code
+    r_code = "```python\nimport sys\nn = int(input())\nprint(n * 2)\n```"
+    assert L.lenient_pass({}, "```python\nprint(1)\n```", r_code, True, grade=fake_grade) == (True, "content")
+    assert graded == []  # content had code: the strict verdict is reused, nothing regraded
+    assert L.lenient_pass({}, "", r_code, False, grade=fake_grade) == (True, "reasoning")
+    assert L.lenient_pass({}, "", "nothing", False, grade=fake_grade) == (False, None)
+
+
+def test_summary_counts_empty_answers_and_lenient_passes():
+    from tools.bench import lcb_eval as L
+    rs = [dict(passed=True, cap_hit=False, completion_tokens=10, wall_s=1, difficulty="hard", platform="x",
+               content="```python\nprint(1)\n```", passed_lenient=True),
+          dict(passed=False, cap_hit=False, completion_tokens=10, wall_s=1, difficulty="hard", platform="x",
+               content="", passed_lenient=True)]
+    s = L.summarize(rs)
+    assert s["pass"] == 1 and s["pass_lenient"] == 2 and s["empty_answers"] == 1

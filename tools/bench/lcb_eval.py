@@ -83,6 +83,29 @@ def _norm_stdout(s: str) -> list[str]:
     return [line.strip() for line in s.strip().splitlines() if line.strip()]
 
 
+def lenient_code(reasoning: str) -> Optional[str]:
+    """The last COMPLETE code block written inside the reasoning, for a run that ended in its thinking without an
+    answer (an EOS inside the thinking: empty content). Placeholder blocks (just "...", or under 3 real lines) are
+    skipped. Used only for the secondary `passed_lenient` score; `passed` stays strict (content only)."""
+    for block in reversed(CODE_BLOCK_RE.findall(reasoning or "")):
+        lines = [ln for ln in block.strip().splitlines() if ln.strip() and ln.strip() not in ("...", "…", "pass")]
+        if len(lines) >= 3:
+            return block.strip()
+    return None
+
+
+def lenient_pass(item: dict, content: str, reasoning: str, strict_passed: bool, grade=None):
+    """(passed_lenient, source): the strict verdict when the content holds code; else the reasoning's last complete
+    block, graded; else (False, None)."""
+    grade = grade or grade_livecodebench
+    if extract_code(content, thinking=False) is not None:
+        return bool(strict_passed), "content"
+    code = lenient_code(reasoning)
+    if code is None:
+        return False, None
+    return bool(grade(item, code)), "reasoning"
+
+
 def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0) -> bool:
     if not code:
         return False
@@ -190,6 +213,9 @@ def summarize(results):
          "mean_completion_tokens": (sum(r["completion_tokens"] or 0 for r in results) / max(1, len(results))),
          "wall_h": sum(r["wall_s"] for r in results) / 3600, "by": {}}
     s["pass_at_1"] = s["pass"] / max(1, s["n"])
+    s["empty_answers"] = sum(1 for r in results if not (r.get("content") or "").strip())
+    if any("passed_lenient" in r for r in results):
+        s["pass_lenient"] = sum(bool(r.get("passed_lenient", r["passed"])) for r in results)
     for key in ("difficulty", "platform"):
         g = defaultdict(list)
         for r in results:
@@ -246,6 +272,9 @@ def main(argv=None):
             if r["question_id"] in by_id and not r.get("error"):
                 r = dict(r, passed_before_regrade=r["passed"],
                          passed=bool(grade_livecodebench(by_id[r["question_id"]], extract_code(r["content"], thinking=False))))
+                if "reasoning" in r:
+                    r["passed_lenient"], r["lenient_source"] = lenient_pass(by_id[r["question_id"]], r["content"],
+                                                                            r["reasoning"], r["passed"])
                 new.append(r)
         (out / "results.regraded.jsonl").write_text("".join(json.dumps(r) + "\n" for r in new))
         changed = [r["question_id"] for r in new if r["passed"] != r["passed_before_regrade"]]
@@ -288,16 +317,22 @@ def main(argv=None):
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
         code = extract_code(content, thinking=False)
+        reasoning = msg.get("reasoning_content") or ""
         with grade_lock:  # one grader at a time: the per-problem wall-clock budget must not depend on --concurrency
             passed = grade_livecodebench(it, code)
+            passed_lenient, lenient_src = lenient_pass(it, content, reasoning, passed)
         usage = (resp or {}).get("usage") or {}
         rec = {"question_id": it["question_id"], "arm": a.arm, "difficulty": it["difficulty"],
                "platform": it["platform"], "passed": bool(passed), "cap_hit": choice.get("finish_reason") == "length",
                "finish_reason": choice.get("finish_reason"), "completion_tokens": usage.get("completion_tokens"),
                "wall_s": round(wall, 1), "error": err, "content": content,
-               "reasoning_chars": len(msg.get("reasoning_content") or ""),
+               "reasoning_chars": len(reasoning),
                # the reasoning's end: shows why a run stopped without an answer (an EOS inside the thinking) or looped
-               "reasoning_tail": (msg.get("reasoning_content") or "")[-REASONING_TAIL:]}
+               "reasoning_tail": reasoning[-REASONING_TAIL:],
+               # 2026-11-28: the FULL reasoning, and a secondary lenient score (the reasoning's last complete code block
+               # when the answer is empty), separating "can't solve" from "can't emit"; `passed` stays strict
+               "reasoning": reasoning, "passed_lenient": passed_lenient, "lenient_source": lenient_src,
+               "empty_answer": not content.strip()}
         with lock:
             with res_f.open("a") as f:
                 f.write(json.dumps(rec) + "\n")
