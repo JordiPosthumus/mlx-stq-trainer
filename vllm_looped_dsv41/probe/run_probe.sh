@@ -77,6 +77,23 @@ progress "installing the plugin" $W/venv $UVC -- $UV pip install -e $W/plugin py
 python -c "import vllm, torch; print('vllm', vllm.__version__, 'torch', torch.__version__, torch.version.cuda)"
 python -c "from vllm.platforms import current_platform as p; import vllm._C_stable_libtorch; print('platform', p.device_name)" \
   || { log "vLLM CUDA extension does not import"; finish 3; }
+# NVRTC: vLLM's JIT kernels dlopen libnvrtc-builtins.so.13.0, which lives in the venv's nvidia/ wheels and is not on the
+# loader path (2026-11-28 probe: "nvrtc: error: failed to open libnvrtc-builtins.so.13.0"). Find it (install the
+# cu13 NVRTC wheel if absent), export its dir, and dlopen it now so a miss fails here, not at server start.
+nvrtc_dir() { python - <<'PYN'
+import glob, os, site
+for sp in site.getsitepackages():
+    hits = sorted(glob.glob(os.path.join(sp, "nvidia", "**", "libnvrtc-builtins.so.13*"), recursive=True))
+    if hits:
+        print(os.path.dirname(hits[0])); break
+PYN
+}
+NVRTC_DIR=$(nvrtc_dir)
+[ -n "$NVRTC_DIR" ] || { $UV pip install "nvidia-cuda-nvrtc>=13.0,<14"; NVRTC_DIR=$(nvrtc_dir); }
+[ -n "$NVRTC_DIR" ] || { log "libnvrtc-builtins.so.13 not found in the venv"; finish 3; }
+export LD_LIBRARY_PATH=$NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+python -c "import ctypes, glob; [ctypes.CDLL(f) for f in sorted(glob.glob('$NVRTC_DIR/libnvrtc*.so*'))]; print('nvrtc ok: $NVRTC_DIR')" \
+  || { log "NVRTC libraries do not load"; finish 3; }
 (cd $W/plugin && python -m pytest -q -p no:asyncio tests/ 2>&1 | tail -2)
 # small-expert config from the official one (real dims; 16 routed experts, small engram tables)
 python - <<'PY' || finish 4
