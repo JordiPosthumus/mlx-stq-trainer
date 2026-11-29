@@ -1,41 +1,98 @@
 #!/bin/bash
 # Probe on one or two Hopper GPUs (pod side): install vLLM 0.34.0 + the plugin, build a small-expert DeepSeek-V4.1 config with
 # random ("dummy") weights, and run the four gates (probe_client.py compare). Everything logs to /workspace/probe.log;
-# results land in /workspace/probe/results; /workspace/probe/DONE holds the exit status.
+# results land in /workspace/probe/results/tp<N>/; /workspace/probe/DONE holds the exit status (an integer, written
+# atomically): 0 gates passed; the gate's rc otherwise; 143/130/129 killed by TERM/INT/HUP; any exit that skipped
+# finish() writes its own non-zero status (99 when that status was 0).
 #   bash run_probe.sh            (expects /workspace/probe/{plugin,exports/{identity,random,core_only}} pushed first)
-# The PID file is written HERE (the launcher waits for it), after clearing a stale DONE/PID from an earlier attempt.
+# The PID file is written HERE (the launcher waits for it), after clearing a stale DONE/PID from an earlier attempt and
+# cancelling an earlier run's collector deadline. On exit every process the job started is killed.
 set -uo pipefail
 W=${PROBE_DIR:-/workspace/probe}
-rm -f $W/DONE $W/PID  # a DONE from a previous attempt must not count
-echo $$ > $W/PID
-cd $W
-exec > >(tee -a ${PROBE_LOG:-/workspace/probe.log}) 2>&1
 log() { echo "$(date '+%F %T') [probe] $*"; }
-finish() { echo $1 > $W/DONE; log "done rc=$1"; exit $1; }
+# ---- job lifecycle: BEGIN (identical in probe/run_probe.sh and run/run_main.sh; tested by cloud/harness/t_joblib.sh)
+FINISHED=0; TICK=; SPID=; TEE_PID=
+mt() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
+write_done() { echo "$1" > $W/DONE.tmp && mv -f $W/DONE.tmp $W/DONE; }
+finish() { FINISHED=1; write_done "$1"; log "done rc=$1"; exit "$1"; }
+# run a long step in the background and wait for it: a TERM/INT/HUP then interrupts the wait at once (a foreground
+# command would hold the trap until it ends), and the EXIT trap kills the step
+bgwait() { "$@" & wait $!; }
+# every process this job started: descendants of this shell, plus the rest of its process group when it leads one
+# (setsid on the pod: catches servers' orphaned workers too); never this shell or its log tee. TERM, KILL after 10 s.
+kill_job_tree() {
+  local pg pids alive p i
+  pg=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
+  pids=$(ps -eo pid=,ppid=,pgid= 2>/dev/null | awk -v me=$$ -v pg="$pg" -v tee="${TEE_PID:-0}" '
+    { pp[$1] = $2; g[$1] = $3 }
+    END { for (p in pp) { if (p == me || p == tee) continue
+            x = p; d = 0; while ((x in pp) && x != me && x > 1 && d < 64) { x = pp[x]; d++ }
+            if (x == me || (pg == me && g[p] == me)) print p } }')
+  [ -n "$pids" ] || return 0
+  kill -TERM $pids 2>/dev/null
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    alive=; for p in $pids; do kill -0 $p 2>/dev/null && alive="$alive $p"; done
+    [ -n "$alive" ] || return 0
+    sleep 1
+  done
+  kill -KILL $alive 2>/dev/null; log "killed leftover job processes:$alive"
+}
 # After the job ends, a detached deadline removes the pod if it still exists COLLECT_DEADLINE_S (15 min) later, i.e.
-# nobody collected + deleted it (the Mac may be asleep); a normal delete kills it with the pod. Logs either way.
+# nobody collected + deleted it (the Mac may be asleep); a normal delete kills it with the pod. It removes nothing if a
+# NEWER run started on this pod meanwhile (PID or DONE changed), and a newer run cancels it at its start (pid file).
 collector_deadline() {
+  local pidc sig
+  pidc=$(cat $W/PID 2>/dev/null); sig="$(mt $W/DONE):$(cat $W/DONE 2>/dev/null)"
   setsid nohup bash -c '
-    L=$1; D=$2
+    L=$1; D=$2; W=$3; PIDC=$4; SIG=$5
+    echo $$ > $W/collector_deadline.pid
     log() { echo "$(date "+%F %T") [collector-deadline] $*" >> $L; }
+    mt() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
     if [ -z "${RUNPOD_POD_ID:-}" ] || [ -z "${RUNPOD_API_KEY:-}" ]; then  # an ssh-started job may lack the pod env
       while IFS= read -r kv; do case $kv in RUNPOD_POD_ID=*|RUNPOD_API_KEY=*) export "$kv" ;; esac
       done < <(tr "\0" "\n" < /proc/1/environ 2>/dev/null)
     fi
-    log "armed: remove the pod in $D s unless it is deleted first; runpodctl $(command -v runpodctl || echo MISSING); RUNPOD_POD_ID ${RUNPOD_POD_ID:-MISSING}"
+    log "armed (pid $$): remove the pod in $D s unless it is deleted first or a newer run starts; runpodctl $(command -v runpodctl || echo MISSING); RUNPOD_POD_ID ${RUNPOD_POD_ID:-MISSING}"
     sleep $D
+    if [ "$(cat $W/PID 2>/dev/null)" != "$PIDC" ] || [ "$(mt $W/DONE):$(cat $W/DONE 2>/dev/null)" != "$SIG" ]; then
+      log "a newer run started on this pod (PID/DONE changed): NOT removing it"; exit 0
+    fi
     if command -v runpodctl >/dev/null && [ -n "${RUNPOD_POD_ID:-}" ]; then
       log "the pod still exists $D s after the job ended: runpodctl remove pod $RUNPOD_POD_ID"
       runpodctl remove pod "$RUNPOD_POD_ID" >> $L 2>&1; log "runpodctl rc=$?"
     else
       log "the pod still exists $D s after the job ended, but runpodctl or RUNPOD_POD_ID is missing: cannot remove it"
-    fi' collector-deadline $W/collector_deadline.log ${COLLECT_DEADLINE_S:-900} >/dev/null 2>&1 </dev/null &
+    fi' collector-deadline $W/collector_deadline.log ${COLLECT_DEADLINE_S:-900} $W "$pidc" "$sig" >/dev/null 2>&1 </dev/null &
   log "collector deadline armed: pod removal in ${COLLECT_DEADLINE_S:-900} s unless deleted first ($W/collector_deadline.log)"
 }
-# ANY exit (an unset variable, a failed command under set -e paths, a signal) writes DONE: the launcher and the watchdog
-# key on it, and a probe that dies without it must never look busy (2026-11-28: a pip failure left a pod idle 11 min)
-TICK=
-trap 'rc=$?; [ -f $W/DONE ] || { echo ${rc:-99} > $W/DONE; log "exited rc=${rc:-99} without finish"; }; [ -z "$TICK" ] || kill $TICK 2>/dev/null; collector_deadline' EXIT
+cancel_previous_deadline() {  # an earlier run's deadline must never remove the pod under this run
+  local op; op=$(cat $W/collector_deadline.pid 2>/dev/null)
+  if [[ $op =~ ^[0-9]+$ ]] && ps -o command= -p $op 2>/dev/null | grep -q collector-deadline; then
+    kill $op 2>/dev/null; sleep 1; kill -0 $op 2>/dev/null && kill -KILL $op 2>/dev/null
+    kill -0 $op 2>/dev/null && log "COULD NOT cancel an earlier run's collector deadline (pid $op)" \
+      || log "cancelled an earlier run's collector deadline (pid $op)"
+  fi
+  rm -f $W/collector_deadline.pid
+}
+# ANY exit writes DONE: finish() its rc; a signal 143/130/129 (via finish); anything else (set -u, a bare exit) its own
+# non-zero status, 99 if that was 0. Then the job's processes are killed and the collector deadline armed.
+on_exit() {
+  local rc=$?
+  trap ':' TERM INT HUP  # a no-op handler, not an ignore: the collector deadline forked below must stay killable
+  if [ "$FINISHED" != 1 ]; then
+    [ "$rc" != 0 ] || rc=99
+    write_done $rc; log "exited rc=$rc without finish (DONE=$rc)"
+  fi
+  [ -z "$TICK" ] || kill $TICK 2>/dev/null
+  kill_job_tree
+  collector_deadline
+}
+arm_traps() {
+  trap on_exit EXIT
+  trap 'log "got SIGTERM"; finish 143' TERM
+  trap 'log "got SIGINT"; finish 130' INT
+  trap 'log "got SIGHUP"; finish 129' HUP
+}
 # progress <label> <path>... -- <cmd...>: run a long, quiet step with a log line every 30 s while <paths> keep changing
 # (silent once they stop changing for 10 min, so a hung step still looks stalled to the supervisor)
 progress() {
@@ -46,10 +103,18 @@ progress() {
       if [ "$kb" != "$last" ]; then last=$kb; still=0; else still=$((still + 30)); fi
       [ $still -lt 600 ] && log "$label: $(( $(date +%s) - t0 )) s, $((kb / 1024)) MB"
     done ) & TICK=$!
-  "$@"; local rc=$?
+  "$@" & local cp=$!; wait $cp; local rc=$?
   kill $TICK 2>/dev/null; wait $TICK 2>/dev/null; TICK=
   return $rc
 }
+# ---- job lifecycle: END
+mkdir -p $W
+rm -f $W/DONE $W/DONE.tmp $W/PID  # a DONE from a previous attempt must not count
+echo $$ > $W/PID
+cd $W
+exec > >(tee -a ${PROBE_LOG:-/workspace/probe.log}) 2>&1; TEE_PID=$!
+arm_traps
+cancel_previous_deadline
 log "start; $(timeout 20 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader)"
 drv=$(timeout 20 nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1 | cut -d. -f1)
 [[ $drv =~ ^[0-9]+$ ]] && [ "$drv" -ge 580 ] || { log "driver '$drv' < 580 (or nvidia-smi failed): vllm 0.34.0 wheels need CUDA 13"; finish 2; }
@@ -57,8 +122,8 @@ drv=$(timeout 20 nvidia-smi --query-gpu=driver_version --format=csv,noheader | h
 UV=
 for how in venv uvseed script; do
   case $how in
-    venv)   python3 -m venv $W/uvenv >/dev/null 2>&1 && $W/uvenv/bin/pip install -q -U uv && UV=$W/uvenv/bin/uv ;;
-    uvseed) command -v uv >/dev/null && uv venv -q --seed $W/uvenv2 && $W/uvenv2/bin/pip install -q -U uv && UV=$W/uvenv2/bin/uv ;;
+    venv)   python3 -m venv $W/uvenv >/dev/null 2>&1 && bgwait $W/uvenv/bin/pip install -q -U uv && UV=$W/uvenv/bin/uv ;;
+    uvseed) command -v uv >/dev/null && uv venv -q --seed $W/uvenv2 && bgwait $W/uvenv2/bin/pip install -q -U uv && UV=$W/uvenv2/bin/uv ;;
     script) curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$W/uvbin UV_NO_MODIFY_PATH=1 sh >/dev/null && UV=$W/uvbin/uv ;;
   esac
   [ -n "$UV" ] && $UV --version && break
@@ -101,7 +166,7 @@ python3 -c "import sys; v=tuple(int(x) for x in '${nv:-0.0}'.split('.')); sys.ex
   || { log "nvcc ${nv:-missing} < 12.9: DeepGEMM JIT will fail; wrong image"; finish 3; }
 python -c "import ctypes, glob; [ctypes.CDLL(f) for f in sorted(glob.glob('$NVRTC_DIR/libnvrtc*.so*'))]; print('nvrtc ok: $NVRTC_DIR')" \
   || { log "NVRTC libraries do not load"; finish 3; }
-(cd $W/plugin && python -m pytest -q -p no:asyncio tests/ 2>&1 | tail -2)
+(cd $W/plugin && bgwait python -m pytest -q -p no:asyncio tests/ 2>&1 | tail -2)
 # small-expert config from the official one (real dims; 16 routed experts, small engram tables)
 python - <<'PY' || finish 4
 import json, urllib.request
@@ -141,16 +206,16 @@ mkdir -p $W/results
 serve_and_run() {  # name, env..., -- extra args
   local name=$1; shift; local envs=(); while [ "$1" != "--" ]; do envs+=("$1"); shift; done; shift
   log "== $name"
-  env "${envs[@]}" vllm serve $W/tiny "${COMMON[@]}" "$@" > $W/serve_$name.log 2>&1 & local pid=$!
+  env "${envs[@]}" vllm serve $W/tiny "${COMMON[@]}" "$@" > $W/serve_$name.log 2>&1 & SPID=$!
 
   for i in $(seq 1 900); do curl -sf localhost:8000/health >/dev/null && break
-    kill -0 $pid 2>/dev/null || { log "$name: server died"; tail -40 $W/serve_$name.log; return 1; }; sleep 1; done
-  python $W/plugin/probe/probe_client.py run --model tiny --out $W/results/$name.json; local rc=$?
-  kill $pid; wait $pid 2>/dev/null; return $rc
+    kill -0 $SPID 2>/dev/null || { log "$name: server died"; tail -40 $W/serve_$name.log; return 1; }; sleep 1; done
+  bgwait python $W/plugin/probe/probe_client.py run --model tiny --out $W/results/$name.json; local rc=$?
+  kill $SPID; wait $SPID 2>/dev/null; SPID=; return $rc
 }
 E=VLLM_LOOPED_DSV41_
-gates() {  # suffix, tp
-  local x=$1 tp=$2; local R=$W/results$x; mkdir -p $R
+gates() {  # suffix, tp: per-arm outputs in results/, then moved into results/tp<N>/ (all under the declared results dir)
+  local x=$1 tp=$2; local R=$W/results/tp$tp; mkdir -p $R
   local T=(--tensor-parallel-size $tp)
   local G=CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((tp-1)))
   serve_and_run stock$x $G $TS $SX -- "${T[@]}" || return 5
