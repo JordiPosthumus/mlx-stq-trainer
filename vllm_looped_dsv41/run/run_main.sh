@@ -177,11 +177,11 @@ EXP=/workspace/exports/$(cat /workspace/exports/READY)
 log "export $EXP arrived"
 stop_server
 
-log "P5 loop server (T=2, LoopCD 0.25 first) + held-out NLL + gate"
-start_server loop VLLM_LOOPED_DSV41_EXPORT=$EXP VLLM_LOOPED_DSV41_DEPTH=2 VLLM_LOOPED_DSV41_CD_OMEGA=0.25 \
-  VLLM_LOOPED_DSV41_CD_REF=first || finish 6
+log "P5 loop server (T=2, LoopCD off) + held-out NLL + gate"
+# LoopCD OFF (2026-11-28 design review: at T=2 ref=first it extrapolates the adapter, not the loop, and hurt thinking)
+start_server loop VLLM_LOOPED_DSV41_EXPORT=$EXP VLLM_LOOPED_DSV41_DEPTH=2 || finish 6
 grep -m1 "looped DSV4.1" $W/serve_loop.log || { log "loop not installed in the server"; finish 6; }
-score_sets loop "$EXP T=2 LoopCD 0.25 first on official $REPO@$REV, TP4 eager"
+score_sets loop "$EXP T=2 no LoopCD on official $REPO@$REV, TP4 eager"
 for s in pilot-val evalset-code evalset-agent; do
   $NLL compare --out $R/nll --base stock --arm loop --items $W/items/$s/items.jsonl > $R/compare_$s.json || true
 done
