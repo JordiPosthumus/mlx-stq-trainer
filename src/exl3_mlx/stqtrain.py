@@ -455,6 +455,7 @@ class Model:
             }
             self.fast_spec_batch = False
             self.head, self.norm = qmm_moe.load_mxfp4_head_norm(idx)
+            idx.close_all()
             return
         trunk = stq.quant_from_config(str(pack / "config.json"), "trunk_quant")
         expert = stq.quant_from_config(str(pack / "config.json"), "expert_quant")

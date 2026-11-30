@@ -133,29 +133,77 @@ def _read_st_raw_slice(path: str, name: str) -> tuple[np.ndarray, str, list[int]
 
 
 class _SafetensorIndex:
-    """Lightweight cached reader over a HF `model.safetensors.index.json` directory."""
+    """Lightweight cached reader over a HF `model.safetensors.index.json` directory.
 
-    def __init__(self, root: str | Path):
+    Reads each shard sequentially ONCE into a small LRU byte buffer (2 shards max) and advises the OS
+    to drop page cache via `POSIX_FADV_DONTNEED`, avoiding thousands of random FUSE/overlay pread syscalls.
+    """
+
+    def __init__(self, root: str | Path, max_cached_shards: int = 2):
         self.root = Path(root)
         idx = json.loads((self.root / "model.safetensors.index.json").read_text())
         self.weight_map: dict[str, str] = idx["weight_map"]
         self._headers: dict[str, tuple[int, dict]] = {}
+        self._buffers: dict[str, memoryview] = {}
+        self._order: list[str] = []
+        self._max_cached = max(1, int(max_cached_shards))
 
-    def _header(self, shard: str) -> tuple[int, dict]:
-        if shard not in self._headers:
-            p = self.root / shard
-            with open(p, "rb") as f:
-                hlen = struct.unpack("<Q", f.read(8))[0]
-                hdr = json.loads(f.read(hlen))
-            self._headers[shard] = (8 + hlen, hdr)
-        return self._headers[shard]
+    def _load_shard(self, shard: str) -> tuple[int, dict, memoryview]:
+        mv = self._buffers.get(shard)
+        if mv is not None:
+            base, hdr = self._headers[shard]
+            return base, hdr, mv
+        while len(self._order) >= self._max_cached:
+            old = self._order.pop(0)
+            old_mv = self._buffers.pop(old, None)
+            if old_mv is not None:
+                old_mv.release()
+        path = self.root / shard
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            st_size = os.fstat(fd).st_size
+            # Sequential read in large 64 MB chunks into a single bytearray
+            buf = bytearray(st_size)
+            view = memoryview(buf)
+            pos = 0
+            while pos < st_size:
+                chunk = os.pread(fd, min(64 << 20, st_size - pos), pos)
+                if not chunk:
+                    break
+                n = len(chunk)
+                view[pos : pos + n] = chunk
+                pos += n
+            try:
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+        hlen = struct.unpack("<Q", view[:8])[0]
+        hdr = json.loads(bytes(view[8 : 8 + hlen]))
+        base = 8 + hlen
+        self._headers[shard] = (base, hdr)
+        self._buffers[shard] = view
+        self._order.append(shard)
+        return base, hdr, view
+
+    def drop_shard_cache(self, shard: str) -> None:
+        pass  # Managed automatically by the 2-shard LRU buffer
+
+    def close_all(self) -> None:
+        while self._order:
+            old = self._order.pop(0)
+            old_mv = self._buffers.pop(old, None)
+            if old_mv is not None:
+                old_mv.release()
 
     def has(self, name: str) -> bool:
         return name in self.weight_map
 
     def read_raw(self, name: str) -> tuple[np.ndarray, str]:
         shard = self.weight_map[name]
-        base, hdr = self._header(shard)
+        base, hdr, view = self._load_shard(shard)
         meta = hdr[name]
         dt_str = meta["dtype"]
         shape = meta["shape"]
@@ -171,9 +219,8 @@ class _SafetensorIndex:
             "I32": np.int32,
             "U32": np.uint32,
         }[dt_str]
-        count = (off1 - off0) // np.dtype(raw_dt).itemsize
-        arr = np.fromfile(self.root / shard, dtype=raw_dt, count=count, offset=base + off0)
-        return arr.reshape(shape), dt_str
+        arr = np.frombuffer(view[base + off0 : base + off1], dtype=raw_dt).reshape(shape)
+        return arr, dt_str
 
     def read_f32(self, name: str) -> mx.array:
         arr, dt_str = self.read_raw(name)
@@ -258,8 +305,11 @@ class QMMExpertBank:
     ) -> "QMMExpertBank":
         """Load official DeepSeek-V4.1-Flash-1017 `MXFP4` experts (`I8` weight + `F8_E8M0` scale) directly."""
         tris = []
+        shards_used = set()
         for proj in ("w1", "w3", "w2"):
-            w0, _ = index.read_raw(f"layers.{layer}.ffn.experts.0.{proj}.weight")
+            k0 = f"layers.{layer}.ffn.experts.0.{proj}.weight"
+            shards_used.add(index.weight_map[k0])
+            w0, _ = index.read_raw(k0)
             s0, _ = index.read_raw(f"layers.{layer}.ffn.experts.0.{proj}.scale")
             o, ib = w0.shape
             if ib % 4 != 0:
@@ -269,14 +319,21 @@ class QMMExpertBank:
             W_all[0] = np.ascontiguousarray(w0).view(np.uint32)
             S_all[0] = s0
             for e in range(1, n_exp):
-                we, _ = index.read_raw(f"layers.{layer}.ffn.experts.{e}.{proj}.weight")
+                ke = f"layers.{layer}.ffn.experts.{e}.{proj}.weight"
+                shards_used.add(index.weight_map[ke])
+                we, _ = index.read_raw(ke)
                 se, _ = index.read_raw(f"layers.{layer}.ffn.experts.{e}.{proj}.scale")
                 W_all[e] = np.ascontiguousarray(we).view(np.uint32)
                 S_all[e] = se
             if pin_gpu:
-                tris.append((mx.array(W_all), mx.array(S_all), None))
+                wm, sm = mx.array(W_all), mx.array(S_all)
+                mx.eval(wm, sm)
+                del W_all, S_all
+                tris.append((wm, sm, None))
             else:
                 tris.append((W_all, S_all, None))
+        for sh in shards_used:
+            index.drop_shard_cache(sh)
         if not pin_gpu:
             obj = cls.__new__(cls)
             obj.mode_name = "mxfp4"
@@ -507,12 +564,18 @@ class MXFP4LayerWeights:
         )
         self.limit = float(config["swiglu_limit"])
         tc = int(os.environ.get("EXL3_QMM_TOKEN_CHUNK", "1024"))
+        t_load0 = time.perf_counter()
         self.qmm_bank = QMMExpertBank.from_mxfp4_index(
             index, layer, int(config["n_routed_experts"]), pin_gpu=pin_gpu, token_chunk=tc
         )
         mx.eval(
             self.wq_a.w, self.wq_b.w, self.wkv.w, self.wo_b.w,
             self.w1.w, self.w3.w, self.w2.w, *[g.w for g in self.wo_a],
+        )
+        print(
+            f"[mxfp4-load] layer {layer} ready ({self.qmm_bank.nbytes() / 1e9:.2f} GB "
+            f"{'VRAM' if pin_gpu else 'hostRAM'}) in {time.perf_counter() - t_load0:.1f}s",
+            flush=True,
         )
 
 
