@@ -244,8 +244,8 @@ def prefix_layer_group(W: PrefixWeights, hs, pres, states, engram_rows=None):
         mx.eval(xf, ffn_pre, post2, comb2, idx, w)
         xfs.append(xf); mids.append((h_mid, post2, comb2, ffn_pre)); idxs.append(idx); wts.append(w)
     layer = Layer(B, scale=0.0)
-    slots = [expert_slots(np.array(i), layer.n_exp) for i in idxs]
-    routed = layer._moe_forward(slots, xfs, wts)
+    slots = None if layer._qmm_bank() is not None else [expert_slots(np.array(i), layer.n_exp) for i in idxs]
+    routed = layer._moe_forward(slots, xfs, wts, idxs=idxs)
     outs = []
     for r in range(len(hs)):
         h_mid, post2, comb2, _ = mids[r]

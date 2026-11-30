@@ -432,15 +432,32 @@ class Model:
                  keep_attn_side=False):
         pack = Path(pack)
         self.keep_attn_side = keep_attn_side
-        self.cfg = json.loads((pack / "config.json").read_text())["text_config"]
+        raw_cfg = json.loads((pack / "config.json").read_text())
+        self.cfg = raw_cfg.get("text_config", raw_cfg)
         chain = spec_chain(self.cfg, layers, boundary, frozen_spec_layers)
         self.boundary, self.kv_ratio = int(boundary), chain["kv_ratio"]
         self.spec_kv_source = chain["spec_kv_source"]
-        trunk = stq.quant_from_config(str(pack / "config.json"), "trunk_quant")
-        expert = stq.quant_from_config(str(pack / "config.json"), "expert_quant")
         self.layers = tuple(int(L) for L in layers)
         self.spec_layers = tuple(int(L) for L in frozen_spec_layers)
         self.spec_weights = {}
+        from . import qmm_moe
+        if qmm_moe.is_mxfp4_checkpoint(pack):
+            idx = qmm_moe._SafetensorIndex(pack)
+            pinned = qmm_moe.parse_pin_layers(self.layers)
+            if self.spec_layers:
+                self.spec_weights = {
+                    L: qmm_moe.MXFP4PrefixWeights(idx, L, self.cfg, pin_gpu=(L in pinned))
+                    for L in self.spec_layers
+                }
+            self.weights = {
+                L: qmm_moe.MXFP4LayerWeights(idx, L, self.cfg, pin_gpu=(L in pinned))
+                for L in self.layers
+            }
+            self.fast_spec_batch = False
+            self.head, self.norm = qmm_moe.load_mxfp4_head_norm(idx)
+            return
+        trunk = stq.quant_from_config(str(pack / "config.json"), "trunk_quant")
+        expert = stq.quant_from_config(str(pack / "config.json"), "expert_quant")
         if self.spec_layers:
             from .prefix.layers import PrefixWeights  # the forward-only spec port (compressor, index keys, candidates)
             self.spec_weights = {L: PrefixWeights(str(pack), L, self.cfg, trunk, expert) for L in self.spec_layers}

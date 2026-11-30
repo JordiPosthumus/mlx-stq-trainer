@@ -414,9 +414,10 @@ class Layer:
             ev(h_mid, xf, ffn_pre, post2, comb2, idx, w)
             t0 = _tick("fwd_A2_F1_gate", t0)
             xfs.append(xf); mids.append((h_mid, post2, comb2, ffn_pre, attn_pre)); idxs.append(idx); wts.append(w)
-        slots = [expert_slots(np.array(i), self.n_exp) for i in idxs]
+        qmm_bank = self._qmm_bank(lora.get(XEXP))
+        slots = None if qmm_bank is not None else [expert_slots(np.array(i), self.n_exp) for i in idxs]
         t0 = time.perf_counter()
-        routed = self._moe_forward(slots, xfs, wts, lora.get(XEXP))
+        routed = self._moe_forward(slots, xfs, wts, lora.get(XEXP), idxs=idxs)
         t0 = _tick("fwd_moe_routed", t0)
         outs, moe_outs = [], []
         for r in range(n):
@@ -433,9 +434,21 @@ class Layer:
             store["attn_side"] = attn_keep
         return outs, [m[3] for m in mids], store
 
-    def _moe_forward(self, slots, xs, ws, xlora=None):
+    def _qmm_bank(self, xlora=None):
+        if xlora is not None:
+            return None
+        bank = getattr(self.W, "qmm_bank", None)
+        if bank is not None:
+            return bank
+        from . import qmm_moe
+        return qmm_moe.get_or_build_stq_qmm_bank(self.W)
+
+    def _moe_forward(self, slots, xs, ws, xlora=None, *, idxs=None):
         """xlora: {expert id: {w1, w3, w2: (a, b)}} - those experts run the spec LoRALinear on each projection (the
         down delta sees the route-weighted hidden, as the base w2 does); every other expert is unchanged."""
+        bank = self._qmm_bank(xlora)
+        if bank is not None and idxs is not None:
+            return bank.forward(xs, idxs, ws, self.W.limit)
         outs = [mx.zeros((x.shape[0], x.shape[1]), dtype=mx.float32) for x in xs]
         if self._fast_moe(xlora):
             return self._moe_forward_fast(slots, xs, ws, outs)
@@ -512,7 +525,7 @@ class Layer:
         t0 = time.perf_counter()
         xlora = lora.get(XEXP)
         dx_routed, dws, xg = self._moe_backward(store["slots"], [f[2] for f in ffn], store["w"], [p[0] for p in part],
-                                                xlora)
+                                                xlora, idxs=store["idx"])
         t0 = _tick("bwd_moe_routed", t0)
         g1 = [mx.zeros(a.shape, dtype=mx.float32) for a in p1]
         g2 = [mx.zeros(a.shape, dtype=mx.float32) for a in p2]
@@ -583,11 +596,15 @@ class Layer:
             return dh_in, dpre_in, [*grads["wq_a"], *grads["wo_b"]]
         return dh_in, dpre_in, grads
 
-    def _moe_backward(self, slots, xs, ws, cots, xlora=None):
+    def _moe_backward(self, slots, xs, ws, cots, xlora=None, *, idxs=None):
         """Returns (dx per row, d route-weight per row, xexp grads per row). For an adapted expert the per-expert VJP
         also returns dA/dB of its three projections; they go to that expert's slot of THIS row's grads, so the
         caller's per-row fold stays in row order (bitwise rpp-2 equivalence). An expert a row never routes to gets
         exact zeros in that row's grads."""
+        bank = self._qmm_bank(xlora)
+        if bank is not None and idxs is not None:
+            dxs, dws = bank.backward(xs, idxs, ws, cots, self.W.limit)
+            return dxs, dws, None
         dxs = [mx.zeros(x.shape, dtype=mx.float32) for x in xs]
         dws = [mx.zeros(w.shape, dtype=mx.float32) for w in ws]
         xg = [{e: {p: (mx.zeros(xlora[e][p][0].shape, dtype=mx.float32), mx.zeros(xlora[e][p][1].shape,
