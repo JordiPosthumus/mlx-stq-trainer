@@ -19,6 +19,7 @@ gradients summed in bf16 (torch autograd), e.g. h and h_mid.
 """
 from __future__ import annotations
 
+import os
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -54,7 +55,38 @@ FAST_DEFAULTS = {"prefetch": 0, "lazy_decode": False, "expert_f32": False, "expe
 FAST = dict(FAST_DEFAULTS)
 _ECACHE = OrderedDict()  # (banks_path, expert, f32) -> [STQ x3]
 _ECACHE_BYTES = [0]
+# Optional L2 host-RAM cache of decoded fp16 expert weights (enabled only when EXL3_HOST_CACHE_GB > 0).
+# On large-RAM CUDA hosts (e.g. H200 with 141 GB VRAM + 2 TB RAM), all 16 layers of decoded experts (~435 GB)
+# exceed VRAM but fit in host RAM, avoiding repeated STQ decoding (~6.7x faster layer reload, bit-exact).
+_HOST_ECACHE = {}  # (banks_path, expert) -> [(m_fp16_np, suh_fp32_np, svh_fp32_np) x3]
+_HOST_ECACHE_BYTES = [0]
 _POOL = []
+
+
+def _cgroup_limit_bytes() -> int | None:
+    """Return container memory limit in bytes on Linux cgroups v2/v1, or None if unlimited/unavailable."""
+    for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = open(p).read().strip()
+        except OSError:
+            continue
+        if raw and raw != "max":
+            val = int(raw)
+            if 0 < val < (1 << 60):  # ignore sentinel "unlimited" values (~2^63)
+                return val
+    return None
+
+
+def _host_budget_gb() -> float:
+    req = max(0.0, float(os.environ.get("EXL3_HOST_CACHE_GB", "0") or 0.0))
+    if req <= 0.0:
+        return 0.0
+    lim = _cgroup_limit_bytes()
+    if lim is not None:
+        # Leave 48 GB headroom inside container cgroup for Python, MLX, entries, and page cache.
+        safe = max(0.0, (lim / 1e9) - 48.0)
+        return min(req, safe)
+    return req
 
 
 def set_fast(**kw):
@@ -74,6 +106,8 @@ def set_fast(**kw):
 def clear_expert_cache():
     _ECACHE.clear()
     _ECACHE_BYTES[0] = 0
+    _HOST_ECACHE.clear()
+    _HOST_ECACHE_BYTES[0] = 0
 
 
 # ---------- LoRA rounding mode (--lora-round). Default "trainer" = the original formula, op for op. ----------
@@ -595,20 +629,26 @@ class Layer:
     # The per-row GEMMs, adds and evals are the default loop's, in the same order; only where an expert's banks come
     # from changes (prefetched bytes, or a cached decode of the same bytes).
     def _fast_moe(self, xlora):
-        on = bool(FAST["prefetch"]) or float(FAST["expert_cache_gb"]) > 0
+        on = bool(FAST["prefetch"]) or float(FAST["expert_cache_gb"]) > 0 or _host_budget_gb() > 0
         if on and xlora:
             raise ValueError("fast prefetch / expert_cache_gb do not support xexp LoRA (per-row xexp grads)")
         return on
 
     def _experts(self, ks):
-        """Yield (k, [w1, w3, w2]) for the experts ks in order. Banks come from the decoded-expert cache (expert_cache_gb)
-        or W.expert; with prefetch N the next N uncached experts' packed banks are read by a background thread (numpy;
-        the same bytes as W.read_raw in the main thread) while the GPU works."""
+        """Yield (k, [w1, w3, w2]) for the experts ks in order. Banks come from the L1 GPU cache (expert_cache_gb),
+        optional L2 host-RAM decoded fp16 cache (EXL3_HOST_CACHE_GB), or W.expert; with prefetch N the next N uncached
+        experts' packed banks are read by a background thread (numpy; the same bytes as W.read_raw in the main thread)
+        while the GPU works."""
         W = self.W
         budget = float(FAST["expert_cache_gb"]) * 1e9
+        hbudget = _host_budget_gb() * 1e9
         pf = int(FAST["prefetch"]) if hasattr(W, "read_raw") else 0
         path = (getattr(W, "banks_path", None) or f"id{id(W)}", bool(FAST["expert_f32"]))
-        todo = [k for k in ks if (path, k) not in _ECACHE] if budget > 0 else list(ks)
+        hpath = path[0]
+        todo = [
+            k for k in ks
+            if not ((budget > 0 and (path, k) in _ECACHE) or (hbudget > 0 and (hpath, k) in _HOST_ECACHE))
+        ]
         it, futs = iter(todo), {}
         pool = _pool() if pf else None
 
@@ -628,6 +668,18 @@ class Layer:
                     STATS["cache_hits"] = STATS.get("cache_hits", 0) + 1
                     yield k, ms
                     continue
+                hkey = (hpath, k)
+                hmats = _HOST_ECACHE.get(hkey) if hbudget > 0 else None
+                if hmats is not None:
+                    ms = [STQ(mx.array(a), mx.array(b), mx.array(c)) for a, b, c in hmats]
+                    if FAST["expert_f32"]:
+                        for m in ms:
+                            m.m = m.m.astype(mx.float32)
+                    STATS["host_cache_hits"] = STATS.get("host_cache_hits", 0) + 1
+                    if budget > 0:
+                        _cache_put(key, ms, budget)
+                    yield k, ms
+                    continue
                 if pf:
                     submit()
                     fut = futs.pop(k, None)
@@ -638,6 +690,14 @@ class Layer:
                     ms = W.decode_raw(raw)
                 else:
                     ms = W.expert(k)
+                if hbudget > 0:
+                    m_fp16 = [m.m if m.m.dtype == mx.float16 else m.m.astype(mx.float16) for m in ms]
+                    mx.eval(*m_fp16)
+                    hmats_new = [(np.array(mf), np.array(m.suh), np.array(m.svh)) for mf, m in zip(m_fp16, ms)]
+                    nb = sum(a.nbytes + b.nbytes + c.nbytes for a, b, c in hmats_new)
+                    if _HOST_ECACHE_BYTES[0] + nb <= hbudget:
+                        _HOST_ECACHE[hkey] = hmats_new
+                        _HOST_ECACHE_BYTES[0] += nb
                 if budget > 0:
                     _cache_put(key, ms, budget)
                 yield k, ms

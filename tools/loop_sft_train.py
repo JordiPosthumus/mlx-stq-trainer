@@ -9,6 +9,7 @@ The file name ends in ..._train.py; tools/run_guard.sh matches 'r0_train.py', so
 """
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -238,6 +239,7 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
 def S_model(a, spec):
     m = LP.LoopModel(a.pack, spec, layers=range(21, 40), boundary=20, frozen_spec_layers=(20,))
     m.keep_ffn_side = not a.low_mem
+    m.keep_attn_side = (not a.low_mem) and (os.environ.get("EXL3_KEEP_ATTN_SIDE", "0") == "1")
     m.stop_id = a.stop_id
     m.set_loop(m.new_loop())
     return m
