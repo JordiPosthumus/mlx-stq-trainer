@@ -127,16 +127,17 @@ def test_tp4_fp8_block_padded_shared_experts_sharding_exact():
     scale = 2.0
 
     x = torch.randn(T, H, dtype=torch.bfloat16)
-    a1, b1 = torch.randn(H, r), torch.randn(r, I)
-    a3, b3 = torch.randn(H, r), torch.randn(r, I)
-    a2, b2 = torch.randn(I, r), torch.randn(r, H)
+    a1, b1 = torch.randn(H, r) * (H ** -0.5), torch.randn(r, I) * (r ** -0.5)
+    a3, b3 = torch.randn(H, r) * (H ** -0.5), torch.randn(r, I) * (r ** -0.5)
+    a2, b2 = torch.randn(I, r) * (I ** -0.5), torch.randn(r, H) * (r ** -0.5)
 
-    # Full unsharded reference (in fp32 then bf16)
+    # Full unsharded reference (in fp32 and bf16)
     d1_ref = lora_delta(x, a1, b1, scale, torch.bfloat16)
     d3_ref = lora_delta(x, a3, b3, scale, torch.bfloat16)
     # Apply SiLU(gate) * up on full I=2304
     act_ref = torch.nn.functional.silu(d1_ref.float()).to(torch.bfloat16) * d3_ref
-    out_ref = lora_delta(act_ref, a2, b2, scale, torch.bfloat16)
+    out_ref_f32 = lora_delta(act_ref, a2, b2, scale, torch.float32)
+    out_ref = out_ref_f32.to(torch.bfloat16)
 
     # TP=4 sharded + zero-padded execution (sum partial outputs across ranks)
     partials = []
@@ -151,9 +152,12 @@ def test_tp4_fp8_block_padded_shared_experts_sharding_exact():
         # Trailing padded columns on rank 3 are 0 * 0 = 0, contributing exact 0 to down_proj!
         partials.append(lora_delta(act_s, a2_s, b2, scale, torch.float32))
 
-    out_tp4 = sum(partials).to(torch.bfloat16)
-    diff = (out_tp4.float() - out_ref.float()).abs().max().item()
-    assert diff < 1e-1, f"TP=4 padded shared_experts mismatch: {diff}"
+    out_tp4_f32 = sum(partials)
+    f32_rel = (out_tp4_f32 - out_ref_f32).abs().max().item() / max(1e-6, out_ref_f32.abs().max().item())
+    assert f32_rel < 1e-5, f"TP=4 padded shared_experts fp32 rel mismatch: {f32_rel}"
+    out_tp4 = out_tp4_f32.to(torch.bfloat16)
+    bf16_rel = (out_tp4.float() - out_ref.float()).abs().max().item() / max(1e-6, out_ref.float().abs().max().item())
+    assert bf16_rel < 2e-2, f"TP=4 padded shared_experts bf16 rel mismatch: {bf16_rel}"
 
 
 def test_grouped_wo_a_tp4_sharding_exact():

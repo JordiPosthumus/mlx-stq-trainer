@@ -668,9 +668,19 @@ def register() -> None:
 
     dsv41_mod.DeepseekV4MoE.defer_finalize = patched_defer_finalize
 
-    # P0-4 fix: ensure attention subclass uses standard un-interleaved Q and dsv41_o_proj!
+    # P0-4 fix: ensure attention subclass uses standard un-interleaved Q and dsv41_o_proj,
+    # including GB10 DGX Spark (SM121 compute capability 12.1 -> DeepseekV4FlashInferSM120Attention)!
     def patched_select_attn_cls(vllm_config: Any) -> Any:
         cls = orig_select_attn_cls(vllm_config)
+        if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12:
+            sm120_cls = getattr(dsv41_mod, "DeepseekV4FlashInferSM120Attention", None)
+            if sm120_cls is not None and cls is not sm120_cls:
+                logger.info(
+                    "dsv41_loop: SM12x Blackwell detected; selecting %s instead of %s.",
+                    sm120_cls.__name__,
+                    cls.__name__,
+                )
+                return sm120_cls
         if cls.__name__ in ("DeepseekV4MegaAttnAttention", "DeepseekV41HopperAttention"):
             logger.info(
                 "dsv41_loop: overriding %s -> DeepseekV4FlashMLAAttention for LoRA/loop compatibility.",
@@ -817,16 +827,13 @@ def register() -> None:
                 bind_layer(lid, raw)
 
         self._dsv41_loop_weights_bound = True
-        logger.info(
-            "dsv41_loop: bound weights on tp_rank=%d/%d device=%s (entries=%d core=%d coda=%d anchor_only=%s)",
-            tp_rank,
-            tp_size,
-            device,
-            len(self._dsv41_loop_entries),
-            len(bundle.core_lora),
-            len(bundle.coda_lora),
-            cfg.anchor_only,
+        msg = (
+            f"dsv41_loop: bound weights on tp_rank={tp_rank}/{tp_size} device={device} "
+            f"(depth={cfg.depth} zero={cfg.zero} cd_omega={cfg.cd_omega:.3f} entries={len(self._dsv41_loop_entries)} "
+            f"core={len(bundle.core_lora)} coda={len(bundle.coda_lora)} anchor_only={cfg.anchor_only})"
         )
+        logger.info("%s", msg)
+        print(f"[{msg}]", flush=True)
 
     def patched_load_weights(self: Any, weights: Any) -> set[str]:
         loaded = orig_model_load_weights(self, weights)

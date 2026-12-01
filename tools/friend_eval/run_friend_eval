@@ -1,0 +1,605 @@
+#!/usr/bin/env bash
+# Turnkey Loop x LoopCD Grid Evaluator for M3 Ultra (512GB sushi) & DGX Sparks / CUDA (vLLM)
+#
+# Examples:
+#   ./run_friend_eval 2-3                 # Default: loops 2 & 3, both w/o and w/ LoopCD (omega=0.3)
+#   ./run_friend_eval 4-6                 # Loops 4, 5, 6, both w/o and w/ LoopCD (omega=0.3)
+#   ./run_friend_eval 2-3 --suite smoke4  # Quick 4-problem hard canary first
+#   ./run_friend_eval 2-3 --ckpt r5a-300  # Explicit checkpoint (auto-picks r5a-000300 > r5a-000250 > r4bp-000200)
+#   ./run_friend_eval 2-3 --shard 1/2     # Split work across 2 separate machines (machine 1 runs 1/2, machine 2 runs 2/2)
+set -uo pipefail
+
+KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$KIT_DIR/../.." 2>/dev/null && pwd || echo "$KIT_DIR")"
+RELEASE_URL="https://github.com/jasontitus/dsv41-loop-eval/releases/latest/download/dsv41-loop-friend-eval-kit.tar.gz"
+
+# Top-level process tracking & clean signal teardown (prevents orphaned 130GB sushi / 400GB vLLM servers!)
+ACTIVE_PIDS=()
+cleanup() {
+  local p
+  for p in "${ACTIVE_PIDS[@]:-}"; do
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && kill -TERM "$p" 2>/dev/null || true
+  done
+  sleep 1
+  for p in "${ACTIVE_PIDS[@]:-}"; do
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null || true
+  done
+}
+trap cleanup EXIT INT TERM HUP
+
+RANGE="2-3"
+if [ $# -gt 0 ] && [[ "$1" != --* ]]; then
+  RANGE="$1"
+  shift
+fi
+
+CKPT_ARG="auto"
+SUITE="all33"
+BACKEND="auto"
+OMEGA="0.3"
+CD_MODE="both"   # both | off | on
+WORKERS="auto"
+SHARD="1/1"
+MAX_TOKENS="32768"
+OUT_ROOT="$KIT_DIR/results"
+VLLM_TP="auto"
+MODEL_DIR="${HF_MODEL_DIR:-$HOME/.cache/dsv41_fullres/DeepSeek-V4.1-Flash-1017}"
+STQ_PACK="${STQ_PACK_DIR:-$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw}"
+STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
+FP_REPO="deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+usage() {
+  cat <<'EOF'
+Usage: ./run_friend_eval [DEPTH_RANGE] [OPTIONS]
+
+  DEPTH_RANGE           Loop depth or range, e.g. `2-3` (default), `4-6`, `2`, `2-6`
+
+Options:
+  --ckpt <name|path>    Adapter checkpoint: auto (default: r5a-000300 > r5a-000250 > r4bp-000200),
+                        r5a-300, r5a-250, r4bp-200, or path to loop export dir
+  --suite <name>        Problem suite: all33 (default: smoke4 + lcb_v6_20 + R13 deduplicated),
+                        fast4 (4 fast baseline fails), smoke4 (4 hard), lcb20 (20), r13 (13), lcb60 (60)
+  --cd <both|off|on>    Run LoopCD OFF + ON (`both`, default), OFF only (`off`), or ON only (`on`)
+  --omega <float>       LoopCD omega when ON (default: 0.3)
+  --backend <mode>      auto (default: sushi on macOS arm64, vllm on Linux CUDA), sushi, or vllm
+  --workers <N>         Sushi servers on Mac (default: 1 for full uncontended Metal bandwidth)
+  --shard <k/N>         Run shard k of N across multiple standalone machines (e.g. --shard 1/2)
+  --tp <N>              vLLM tensor-parallel size (auto: Ray cluster GPUs or local nvidia-smi count)
+  --out <dir>           Output directory (default: ./results)
+  -h, --help            Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ckpt)       CKPT_ARG="$2"; shift 2 ;;
+    --suite)      SUITE="$2"; shift 2 ;;
+    --cd)         CD_MODE="$2"; shift 2 ;;
+    --omega)      OMEGA="$2"; shift 2 ;;
+    --backend)    BACKEND="$2"; shift 2 ;;
+    --workers)    WORKERS="$2"; shift 2 ;;
+    --shard)      SHARD="$2"; shift 2 ;;
+    --tp)         VLLM_TP="$2"; shift 2 ;;
+    --max-tokens) MAX_TOKENS="$2"; shift 2 ;;
+    --out)        OUT_ROOT="$2"; shift 2 ;;
+    -h|--help)    usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
+  esac
+done
+
+log() { echo "$(date '+%F %T') [friend-eval] $*"; }
+
+# ---- 1. Parse depth range (e.g. 2-3 -> "2 3", 4-6 -> "4 5 6", 2 -> "2") ----
+if [[ "$RANGE" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+  D_START="${BASH_REMATCH[1]}"
+  D_END="${BASH_REMATCH[2]}"
+elif [[ "$RANGE" =~ ^([0-9]+)$ ]]; then
+  D_START="${BASH_REMATCH[1]}"
+  D_END="$D_START"
+else
+  echo "Invalid depth range '$RANGE' (expected e.g. 2-3 or 4-6)" >&2
+  exit 2
+fi
+[ "$D_START" -ge 1 ] && [ "$D_END" -ge "$D_START" ] || { echo "Invalid depth range '$RANGE'" >&2; exit 2; }
+DEPTHS=()
+for ((d = D_START; d <= D_END; d++)); do DEPTHS+=("$d"); done
+
+# ---- 2. Locate benchmark files & Python environment ----
+if [ -d "$KIT_DIR/bench_data" ]; then
+  BDATA="$KIT_DIR/bench_data"
+else
+  BDATA="$KIT_DIR"
+fi
+PROBS="$BDATA/problems_lcb60_plus.jsonl"
+LCB_EVAL="$BDATA/lcb_eval.py"
+if [ ! -f "$PROBS" ] || [ ! -f "$LCB_EVAL" ]; then
+  echo "FATAL: benchmark data/adapters not found in $KIT_DIR." >&2
+  echo "       Please download and unpack the full release bundle:" >&2
+  echo "       curl -fL $RELEASE_URL | tar xz && cd dsv41-loop-friend-eval-kit" >&2
+  exit 2
+fi
+
+SUITE_FILE="$BDATA/${SUITE}.txt"
+if [ ! -f "$SUITE_FILE" ]; then
+  case "$SUITE" in
+    all33)  SUITE_FILE="$REPO_ROOT/bench/lcb_all33.txt" ;;
+    smoke4) SUITE_FILE="$REPO_ROOT/bench/lcb_smoke4.txt" ;;
+    lcb20)  SUITE_FILE="$REPO_ROOT/bench/lcb_v6_20.txt" ;;
+    r13)    SUITE_FILE="$REPO_ROOT/bench/lcb_hard_R13.txt" ;;
+    lcb60)  SUITE_FILE="$REPO_ROOT/bench/lcb_v6_60.txt" ;;
+  esac
+fi
+[ -f "$SUITE_FILE" ] || { echo "FATAL: unknown suite '$SUITE' ($SUITE_FILE not found)" >&2; exit 2; }
+
+# On macOS, ensure TMPDIR=/tmp so sandbox-exec inside lcb_eval.py always permits temp file writes
+if [ "$(uname -s)" = "Darwin" ]; then
+  export TMPDIR="/tmp"
+fi
+
+# Prefer existing active vLLM/Ray venv when running vLLM backend, else create/use $KIT_DIR/.venv
+VENV="$KIT_DIR/.venv"
+if [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python" ]; then
+  PY="$VIRTUAL_ENV/bin/python"
+elif [ -x "$VENV/bin/python" ]; then
+  PY="$VENV/bin/python"
+else
+  log "Creating local Python venv at $VENV..."
+  if command -v uv >/dev/null 2>&1; then
+    uv venv -q "$VENV" && uv pip install -q --python "$VENV/bin/python" "huggingface_hub[hf_xet]"
+  else
+    python3 -m venv "$VENV" && "$VENV/bin/pip" install -q --upgrade pip "huggingface_hub[hf_xet]"
+  fi
+  PY="$VENV/bin/python"
+fi
+
+# ---- 3. Resolve checkpoint (auto: r5a-000300 > r5a-000250 > r4bp-000200) ----
+resolve_ckpt() {
+  local arg="$1"
+  if [ -d "$arg" ] && [ -f "$arg/loop.json" ]; then echo "$arg"; return 0; fi
+  local cands=()
+  case "$arg" in
+    auto)               cands=("r5a-000300" "step-000300" "r5a-000250" "step-000250" "r5a-000225" "r4bp-000200") ;;
+    r5a-300|r5-300|300) cands=("r5a-000300" "step-000300") ;;
+    r5a-250|r5-250|250) cands=("r5a-000250" "step-000250") ;;
+    r4bp-200|r4-200)    cands=("r4bp-000200") ;;
+    *)                  cands=("$arg") ;;
+  esac
+  for c in "${cands[@]}"; do
+    [ -f "$KIT_DIR/adapters/$c/loop.json" ] && { echo "$KIT_DIR/adapters/$c"; return 0; }
+  done
+  return 1
+}
+
+CKPT_DIR="$(resolve_ckpt "$CKPT_ARG" || true)"
+if [ -z "$CKPT_DIR" ] || [ ! -f "$CKPT_DIR/loop.json" ]; then
+  echo "FATAL: could not find loop adapter checkpoint for '--ckpt $CKPT_ARG' in $KIT_DIR/adapters/" >&2
+  echo "       Please unpack the full release kit from: $RELEASE_URL" >&2
+  exit 2
+fi
+CKPT_NAME="$(basename "$CKPT_DIR")"
+log "Using loop checkpoint: $CKPT_NAME ($CKPT_DIR)"
+
+# ---- 4. Auto-detect OS / hardware / backend ----
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+if [ "$BACKEND" = "auto" ]; then
+  if [ "$OS_NAME" = "Darwin" ] && [ "$ARCH_NAME" = "arm64" ]; then
+    BACKEND="sushi"
+  else
+    BACKEND="vllm"
+  fi
+fi
+
+mkdir -p "$OUT_ROOT"
+
+# Apply optional problem sharding (--shard k/N)
+SHARD_TAG=""
+ACTIVE_IDS_FILE="$SUITE_FILE"
+if [ "$SHARD" != "1/1" ]; then
+  SHARD_K="${SHARD%/*}"
+  SHARD_N="${SHARD#*/}"
+  SHARD_TAG="_shard${SHARD_K}of${SHARD_N}"
+  ACTIVE_IDS_FILE="$OUT_ROOT/.ids_${SUITE}${SHARD_TAG}.txt"
+  "$PY" - "$SUITE_FILE" "$ACTIVE_IDS_FILE" "$SHARD_K" "$SHARD_N" <<'PY' || exit 2
+import pathlib, sys
+ids = [x for x in pathlib.Path(sys.argv[1]).read_text().split() if x.strip()]
+k, n = int(sys.argv[3]), int(sys.argv[4])
+assert 1 <= k <= n, f"Invalid shard {k}/{n}"
+sliced = [x for i, x in enumerate(ids) if (i % n) == (k - 1)]
+pathlib.Path(sys.argv[2]).write_text("\n".join(sliced) + "\n")
+print(f"[shard] Selected {len(sliced)}/{len(ids)} problems for shard {k}/{n}")
+PY
+fi
+
+# Build ordered list of (depth, omega, label) cells in the grid
+CELLS=()
+for d in "${DEPTHS[@]}"; do
+  case "$CD_MODE" in
+    both)
+      CELLS+=("${d}:0.0:T${d}")
+      [ "$d" -ge 2 ] && CELLS+=("${d}:${OMEGA}:T${d}_cd")
+      ;;
+    off)
+      CELLS+=("${d}:0.0:T${d}")
+      ;;
+    on)
+      [ "$d" -ge 2 ] && CELLS+=("${d}:${OMEGA}:T${d}_cd") || CELLS+=("${d}:0.0:T${d}")
+      ;;
+    *) echo "Invalid --cd '$CD_MODE' (expected both|off|on)" >&2; exit 2 ;;
+  esac
+done
+
+log "Grid cells (${#CELLS[@]}): ${CELLS[*]} | suite=$SUITE ($ACTIVE_IDS_FILE) | backend=$BACKEND"
+
+pick_free_port() {
+  local base=$1 p
+  for ((p = base; p < base + 40; p++)); do
+    if ! curl -sf --max-time 1 "http://127.0.0.1:$p/health" >/dev/null 2>&1 \
+      && ! "$PY" -c "import socket,sys; s=socket.socket(); rc=s.connect_ex(('127.0.0.1',$p)); s.close(); sys.exit(0 if rc==0 else 1)" 2>/dev/null; then
+      echo "$p"
+      return 0
+    fi
+  done
+  echo "FATAL: no free TCP port found near $base" >&2
+  return 1
+}
+
+summarize_progress() {
+  "$PY" - "$OUT_ROOT" "$BDATA" "$REPO_ROOT" <<'PY'
+import json, pathlib, platform, socket, statistics, sys
+
+out_root = pathlib.Path(sys.argv[1])
+bdata = pathlib.Path(sys.argv[2])
+repo = pathlib.Path(sys.argv[3])
+
+def read_ids(names):
+    for n in names:
+        for base in (bdata, repo / "bench"):
+            p = base / n
+            if p.exists():
+                return p.read_text().split()
+    return []
+
+subsets = {
+    "all33": read_ids(["all33.txt", "lcb_all33.txt"]),
+    "smoke4": read_ids(["smoke4.txt", "lcb_smoke4.txt"]),
+    "lcb20": read_ids(["lcb20.txt", "lcb_v6_20.txt"]),
+    "r13": read_ids(["r13.txt", "lcb_hard_R13.txt"]),
+}
+
+baselines = [
+    ("all33",  "Stock 1.75-bpw STQ (no loop)", "18/33 (54.5%)", "18/33", "21,950"),
+    ("all33",  "Stock Full-Precision (no loop)", "22/33 (66.7%)", "22/33", "18,410"),
+    ("all33",  "R4-B'@200 (loop=2, 1.75-bpw)", "22/33 (66.7%)", "23/33 (69.7%)", "19,380"),
+    ("smoke4", "Stock 1.75-bpw STQ (no loop)", "1/4 (25.0%)", "1/4", "30,939"),
+    ("smoke4", "Stock Full-Precision (no loop)", "4/4 (100.0%)", "4/4", "24,334"),
+    ("lcb20",  "Stock Full-Precision (no loop)", "15/20 (75.0%)", "15/20", "12,686"),
+    ("r13",    "Stock 1.75-bpw STQ (no loop)", "4/13 (30.8%)", "4/13", "31,431"),
+    ("r13",    "Stock Full-Precision (no loop)", "8/13 (61.5%)", "8/13", "24,882"),
+]
+
+host = f"{socket.gethostname().split('.')[0]} ({platform.machine()})"
+summary = {"host": host, "arms": {}}
+md = [
+    f"# Friend Eval Scoreboard — `{host}`\n",
+    "| Subset | Arm | Strict Pass@1 | Lenient Pass@1 | Caps | Mean Tok (Pass Tok) | Mean Req Wall | 1-Seq Tok/s (Batch Tok/s) |",
+    "|---|---|---:|---:|---:|---:|---:|---:|",
+]
+for sub, label, sp, lp, mt in baselines:
+    md.append(f"| `{sub}` | *{label} [ref]* | {sp} | {lp} | - | {mt} | - | - |")
+
+for rf in sorted(out_root.glob("*/results.jsonl")):
+    arm_dir = rf.parent.name
+    rows = [json.loads(x) for x in rf.read_text().splitlines() if x.strip() and not json.loads(x).get("error")]
+    if not rows:
+        continue
+    by_id = {r["question_id"]: r for r in rows}
+    bmeta_f = rf.parent / "batch_meta.json"
+    bwall = json.loads(bmeta_f.read_text()).get("batch_wall_s") if bmeta_f.exists() else None
+    summary["arms"][arm_dir] = {}
+    eval_sets = [("run_total", list(by_id.keys()))] + [(k, v) for k, v in subsets.items() if v]
+    for sname, sids in eval_sets:
+        hit = [by_id[q] for q in sids if q in by_id]
+        if not hit:
+            continue
+        p = sum(bool(r.get("passed")) for r in hit)
+        pl = sum(bool(r.get("passed_lenient") or r.get("passed")) for r in hit)
+        c = sum(bool(r.get("cap_hit")) for r in hit)
+        toks = [int(r.get("completion_tokens") or 0) for r in hit]
+        ptoks = [int(r.get("completion_tokens") or 0) for r in hit if r.get("passed")]
+        walls = [float(r.get("wall_s") or 0.0) for r in hit]
+        mt = round(statistics.mean(toks))
+        mpt = round(statistics.mean(ptoks)) if ptoks else "-"
+        mw = round(statistics.mean(walls))
+        req_tps = round(sum(toks) / max(0.1, sum(walls)), 1)
+        btps = round(sum(toks) / max(0.1, bwall), 1) if (bwall and len(hit) == len(by_id)) else None
+        tps_str = f"{req_tps}" + (f" ({btps})" if btps else "")
+        tot_expected = len(sids) if sname != "run_total" else len(hit)
+        summary["arms"][arm_dir][sname] = {
+            "done": f"{len(hit)}/{tot_expected}", "strict": p, "lenient": pl,
+            "caps": c, "mean_tokens": mt, "mean_req_wall_s": mw,
+            "req_tok_per_s": req_tps, "batch_tok_per_s": btps,
+        }
+        # Only suppress run_total when an entire standard subset matches 100% of by_id
+        if sname == "run_total" and any(len(v) == len(by_id) and all(q in by_id for q in v) for v in subsets.values() if v):
+            continue
+        md.append(
+            f"| `{sname}` (`{len(hit)}/{tot_expected}`) | **{arm_dir}** | **{p}/{len(hit)} ({100*p/len(hit):.1f}%)** "
+            f"| {pl}/{len(hit)} ({100*pl/len(hit):.1f}%) | {c} | {mt} ({mpt}) | {mw}s | {tps_str} |"
+        )
+
+md_text = "\n".join(md) + "\n"
+(out_root / "FRIEND_EVAL_SUMMARY.md").write_text(md_text)
+(out_root / "FRIEND_EVAL_SUMMARY.json").write_text(json.dumps(summary, indent=2) + "\n")
+print("\n" + md_text)
+PY
+}
+
+# ==============================================================================
+# BACKEND A: macOS Apple Silicon `sushi` (M3 Ultra 512 GB / M-series Mac)
+# ==============================================================================
+if [ "$BACKEND" = "sushi" ]; then
+  # Clear browser quarantine xattrs on bundled Mach-O binaries & dylibs if downloaded via Safari/Chrome
+  xattr -dr com.apple.quarantine "$KIT_DIR/bin/darwin-arm64" 2>/dev/null || true
+
+  MACOS_VER=$(sw_vers -productVersion 2>/dev/null || echo "0.0")
+  MACOS_MAJOR="${MACOS_VER%%.*}"
+  if [ "${MACOS_MAJOR:-0}" -lt 26 ]; then
+    echo "WARN: Bundled sushi Metal NAX binary was compiled for macOS 26.2+ (detected macOS $MACOS_VER)." >&2
+    echo "      If dyld fails to launch sushi, upgrade macOS to 26.2+ or run via DGX Spark vLLM." >&2
+  fi
+
+  RAM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 137438953472)
+  RAM_GB=$(( RAM_BYTES / 1073741824 ))
+  if [ "$WORKERS" = "auto" ]; then
+    # Default to 1 worker so M3 Ultra's single Metal GPU gets 100% uncontended bandwidth & accurate Tok/s
+    WORKERS=1
+  fi
+  if [ "$RAM_GB" -ge 380 ]; then
+    # 180 GB pins 100% of the ~125 GB STQ pack + experts in RAM while staying well below macOS's 384 GiB wired cap!
+    SSD_BUDGET=$(( 180 / WORKERS ))
+    [ "$SSD_BUDGET" -lt 140 ] && SSD_BUDGET=140
+  elif [ "$RAM_GB" -ge 180 ]; then
+    SSD_BUDGET=135
+  else
+    SSD_BUDGET=80
+  fi
+  log "Apple Silicon detected (${RAM_GB} GB RAM, macOS $MACOS_VER): workers=$WORKERS, --ssd-budget-gb=$SSD_BUDGET"
+
+  # Auto-download public 1.75-bpw STQ model pack if needed
+  if [ ! -d "$STQ_PACK" ] || [ -z "$(ls -A "$STQ_PACK" 2>/dev/null)" ]; then
+    log "Downloading public 1.75-bpw STQ pack ($STQ_REPO -> $STQ_PACK)..."
+    mkdir -p "$STQ_PACK"
+    "$PY" - "$STQ_REPO" "$STQ_PACK" <<'PY' || exit 3
+import sys
+from huggingface_hub import snapshot_download
+snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=8)
+PY
+  fi
+
+  find_sushi_bin() {
+    local d=$1
+    if [ "$d" -ge 4 ]; then
+      for cand in "$KIT_DIR/bin/darwin-arm64/sushi/sushi-d8" "$KIT_DIR/bin/darwin-arm64/sushi-d8/sushi"; do
+        [ -x "$cand" ] && { echo "$cand"; return 0; }
+      done
+    fi
+    for cand in "$KIT_DIR/bin/darwin-arm64/sushi/sushi" "$HOME/.local/share/sushi-loop-181-cd-dspark/sushi" "$(command -v sushi || true)"; do
+      [ -n "$cand" ] && [ -x "$cand" ] && { echo "$cand"; return 0; }
+    done
+    return 1
+  }
+
+  run_sushi_cell() {
+    local cell=$1 base_port=$2
+    IFS=: read -r d om tag <<< "$cell"
+    local sbin port
+    sbin="$(find_sushi_bin "$d" || true)"
+    [ -n "$sbin" ] || { log "ERROR: sushi binary not found for depth=$d"; return 1; }
+    port="$(pick_free_port "$base_port")" || return 1
+
+    local arm_name="${CKPT_NAME}_${tag}${SHARD_TAG}"
+    local out_dir="$OUT_ROOT/$arm_name"
+    mkdir -p "$out_dir"
+    local cd_args=()
+    if [ "$om" != "0.0" ] && [ "$om" != "0" ]; then
+      cd_args=(--loopcd-omega "$om" --loopcd-ref prev)
+    fi
+    log "[port $port] Starting $arm_name (depth=$d, omega=$om, ssd_budget=${SSD_BUDGET}GB)..."
+    "$sbin" --serve --model "$STQ_PACK" --port "$port" --ssd-budget-gb "$SSD_BUDGET" \
+      --ctx-size 36864 --loop "$CKPT_DIR" --loop-depth "$d" "${cd_args[@]}" \
+      --log-file "$out_dir/serve.log" &
+    local spid=$!
+    ACTIVE_PIDS+=("$spid")
+
+    local up=0
+    for _ in $(seq 1 900); do
+      # Check our own child PID is alive BEFORE polling /health so we never hit a stale process!
+      kill -0 "$spid" 2>/dev/null || break
+      if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then up=1; break; fi
+      sleep 1
+    done
+    if [ "$up" != 1 ]; then
+      log "ERROR: sushi failed to start for $arm_name (see $out_dir/serve.log)"
+      tail -n 25 "$out_dir/serve.log" 2>/dev/null || true
+      kill -TERM "$spid" 2>/dev/null || true
+      return 1
+    fi
+
+    local t0=$(date +%s)
+    "$PY" "$LCB_EVAL" --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
+      --arm "$arm_name" --effort high --max-tokens "$MAX_TOKENS" --retries 3 --out "$out_dir"
+    local rc=$?
+    if [ "$rc" = 3 ] && kill -0 "$spid" 2>/dev/null; then
+      log "[port $port] Retrying transient incomplete items in $arm_name..."
+      "$PY" "$LCB_EVAL" --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
+        --arm "$arm_name" --effort high --max-tokens "$MAX_TOKENS" --retries 2 --out "$out_dir"
+      rc=$?
+    fi
+    local wall=$(( $(date +%s) - t0 ))
+    echo "{\"batch_wall_s\": $wall}" > "$out_dir/batch_meta.json"
+
+    kill -TERM "$spid" 2>/dev/null || true
+    wait "$spid" 2>/dev/null || true
+    log "[port $port] Finished $arm_name in ${wall}s (rc=$rc)"
+    return $rc
+  }
+
+  idx=0
+  while [ "$idx" -lt "${#CELLS[@]}" ]; do
+    if [ "$WORKERS" -le 1 ] || [ $(( idx + 1 )) -ge "${#CELLS[@]}" ]; then
+      run_sushi_cell "${CELLS[$idx]}" 11435
+      idx=$(( idx + 1 ))
+    else
+      log "Launching 2 cells in parallel: ${CELLS[$idx]} & ${CELLS[$((idx+1))]}"
+      run_sushi_cell "${CELLS[$idx]}" 11435 & p1=$!; ACTIVE_PIDS+=("$p1")
+      run_sushi_cell "${CELLS[$((idx+1))]}" 11455 & p2=$!; ACTIVE_PIDS+=("$p2")
+      wait "$p1"; wait "$p2"
+      idx=$(( idx + 2 ))
+    fi
+    summarize_progress
+  done
+
+# ==============================================================================
+# BACKEND B: Full-Precision `vLLM` + `dsv41_loop` (Merged DGX Sparks / Multi-GPU)
+# ==============================================================================
+else
+  VLLM_BIN="${VLLM_BIN:-$(command -v vllm || echo "$VENV/bin/vllm")}"
+  [ -x "$VLLM_BIN" ] || { echo "FATAL: vllm not found ($VLLM_BIN). On DGX Sparks run ./run_sparks_vllm_cluster.sh first!" >&2; exit 2; }
+
+  EXTRA_DIST=()
+  if [ "$VLLM_TP" = "auto" ]; then
+    if command -v ray >/dev/null 2>&1 && ray status >/dev/null 2>&1; then
+      VLLM_TP=$(ray status 2>/dev/null | awk '/GPU/ {split($1,a,"/"); print int(a[2]); exit}')
+      [ -z "${VLLM_TP:-}" ] || [ "$VLLM_TP" -lt 1 ] && VLLM_TP=4
+      EXTRA_DIST=(--distributed-executor-backend ray)
+    else
+      VLLM_TP=$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l | tr -d ' ')
+    fi
+  elif command -v ray >/dev/null 2>&1 && ray status >/dev/null 2>&1; then
+    EXTRA_DIST=(--distributed-executor-backend ray)
+  fi
+
+  # Detect unified-memory DGX Spark (128 GB = ~119 GiB MemTotal shared between CPU & GPU!):
+  # At TP=4, DeepSeek-V4.1 has TWO Engram layers totaling 47.2 GiB/rank if cpu_offload=true (which + 78 GiB weights OOMs 128 GB!).
+  # On <200 GiB unified-RAM nodes at TP<8, use disk_offload=true (reads Engram from NVMe via preadv) + 0.80 util!
+  NODE_RAM_GIB=$(awk '/MemTotal:/ {print int($2/1048576)}' /proc/meminfo 2>/dev/null || echo 512)
+  if [ "${NODE_RAM_GIB:-512}" -lt 200 ] && [ "${VLLM_TP:-4}" -lt 8 ]; then
+    ENGRAM_CFG='{"disk_offload":true}'
+    GPU_UTIL="0.80"
+    MAX_SEQS="12"
+    MAX_BTOK="2048"
+    VLLM_CONC="12"
+    log "Unified-memory node detected (${NODE_RAM_GIB} GiB RAM, TP=$VLLM_TP): using Engram disk_offload=true, util=$GPU_UTIL, concurrency=$VLLM_CONC"
+  else
+    ENGRAM_CFG='{"cpu_offload":true}'
+    GPU_UTIL="0.95"
+    MAX_SEQS="35"
+    MAX_BTOK="4096"
+    VLLM_CONC="33"
+  fi
+
+  LM_ONLY_ARG=()
+  if "$VLLM_BIN" serve --help 2>&1 | grep -q -- '--language-model-only'; then
+    LM_ONLY_ARG=(--language-model-only)
+  fi
+
+  if [ ! -d "$MODEL_DIR" ] || [ -z "$(ls -A "$MODEL_DIR" 2>/dev/null)" ]; then
+    log "Downloading Full-Precision $FP_REPO -> $MODEL_DIR..."
+    mkdir -p "$MODEL_DIR"
+    "$PY" - "$FP_REPO" "$MODEL_DIR" <<'PY' || exit 4
+import sys
+from huggingface_hub import snapshot_download
+snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=12)
+PY
+  fi
+
+  for cell in "${CELLS[@]}"; do
+    IFS=: read -r d om tag <<< "$cell"
+    arm_name="fullres_${CKPT_NAME}_${tag}${SHARD_TAG}"
+    out_dir="$OUT_ROOT/$arm_name"
+    mkdir -p "$out_dir"
+    port="$(pick_free_port 8000)" || exit 1
+    log "Starting Full-Precision vLLM [$arm_name] on port $port (TP=$VLLM_TP ${EXTRA_DIST[*]:-local}, depth=$d, omega=$om, engram=$ENGRAM_CFG)..."
+
+    # CRITICAL: VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY ensures Ray copies DSV41_LOOP_* & CUDA_HOME to all remote Spark workers!
+    env \
+      VLLM_ENGINE_READY_TIMEOUT_S=3600 \
+      VLLM_USE_RUST_FRONTEND=1 \
+      PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+      VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY="DSV41_LOOP_,CUDA_,NCCL_,GLOO_,TP_,PYTORCH_,TORCH_,FLASHINFER_" \
+      VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="DSV41_LOOP_DIR,DSV41_LOOP_DEPTH,DSV41_LOOP_ZERO,DSV41_LOOP_CD_OMEGA,DSV41_LOOP_CD_REF,DSV41_LOOP_ANCHOR_ONLY,CUDA_HOME,CUDA_PATH,LIBRARY_PATH,LD_LIBRARY_PATH,PATH" \
+      DSV41_LOOP_DIR="$CKPT_DIR" \
+      DSV41_LOOP_DEPTH="$d" \
+      DSV41_LOOP_ZERO="0" \
+      DSV41_LOOP_CD_OMEGA="$om" \
+      DSV41_LOOP_CD_REF="prev" \
+      "$VLLM_BIN" serve "$MODEL_DIR" \
+        --served-model-name "deepseek-v41-flash-1017" \
+        --host 127.0.0.1 --port "$port" \
+        --tensor-parallel-size "$VLLM_TP" \
+        "${EXTRA_DIST[@]}" \
+        "${LM_ONLY_ARG[@]}" \
+        --tokenizer-mode deepseek_v41 \
+        --reasoning-parser deepseek_v41 \
+        --kv-cache-dtype fp8_ds_mla \
+        --engram-config "$ENGRAM_CFG" \
+        --max-model-len 36864 \
+        --max-num-seqs "$MAX_SEQS" \
+        --max-num-batched-tokens "$MAX_BTOK" \
+        --gpu-memory-utilization "$GPU_UTIL" \
+        --enforce-eager \
+        --no-swa-bounded-replay \
+        --trust-remote-code \
+        > "$out_dir/vllm.log" 2>&1 &
+    spid=$!
+    ACTIVE_PIDS+=("$spid")
+
+    up=0
+    for _ in $(seq 1 1800); do
+      kill -0 "$spid" 2>/dev/null || break
+      if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then up=1; break; fi
+      sleep 2
+    done
+    if [ "$up" != 1 ]; then
+      log "ERROR: vLLM failed to start for $arm_name (see $out_dir/vllm.log)"
+      tail -n 50 "$out_dir/vllm.log" 2>/dev/null || true
+      kill -TERM "$spid" 2>/dev/null || true
+      exit 1
+    fi
+
+    # Verify all TP ranks actually bound the dsv41_loop adapter when depth > 1 (zero chance of silent stock T=1 fallback!)
+    if [ "$d" -gt 1 ]; then
+      bound_cnt=$(grep -c "dsv41_loop: bound weights on tp_rank=" "$out_dir/vllm.log" 2>/dev/null || echo 0)
+      if [ "${bound_cnt:-0}" -lt "$VLLM_TP" ]; then
+        log "FATAL: Expected $VLLM_TP TP ranks to bind dsv41_loop weights, but saw $bound_cnt in $out_dir/vllm.log!"
+        grep "dsv41_loop" "$out_dir/vllm.log" || true
+        kill -TERM "$spid" 2>/dev/null || true
+        exit 6
+      fi
+      log "Verified all $bound_cnt/$VLLM_TP TP ranks bound dsv41_loop (depth=$d, omega=$om)!"
+    fi
+
+    t0=$(date +%s)
+    "$PY" "$LCB_EVAL" --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
+      --arm "$arm_name" --effort high --max-tokens "$MAX_TOKENS" --concurrency "$VLLM_CONC" \
+      --request-timeout 10800 --retries 2 --out "$out_dir"
+    rc=$?
+    if [ "$rc" = 3 ] && kill -0 "$spid" 2>/dev/null; then
+      log "Retrying incomplete items for $arm_name..."
+      "$PY" "$LCB_EVAL" --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
+        --arm "$arm_name" --effort high --max-tokens "$MAX_TOKENS" --concurrency "$VLLM_CONC" \
+        --request-timeout 10800 --retries 2 --out "$out_dir"
+    fi
+    wall=$(( $(date +%s) - t0 ))
+    echo "{\"batch_wall_s\": $wall}" > "$out_dir/batch_meta.json"
+
+    kill -TERM "$spid" 2>/dev/null || true
+    for _ in $(seq 1 20); do kill -0 "$spid" 2>/dev/null || break; sleep 1; done
+    kill -KILL "$spid" 2>/dev/null || true
+    wait "$spid" 2>/dev/null || true
+    summarize_progress
+  done
+fi
+
+log "ALL REQUESTED EVALS COMPLETE! Share back: $OUT_ROOT/FRIEND_EVAL_SUMMARY.md and $OUT_ROOT/FRIEND_EVAL_SUMMARY.json"
