@@ -36,13 +36,16 @@ Evaluated on `2x NVIDIA H100 80GB HBM3` (`0p3yo610l5puyy` @ `\$8.78/h`, `B=52` s
 | **DeepInfra Baseline** | `Stock T=1` | `T=1`, OFF | `29 / 52` | `55.77%` | `0.00 pp` | — | `1,630.0` / — | `11` | `0` / — | API | `<\$0.20` |
 | **Option A (`ckpt_0025`)** | **`t3`** | `T=3`, OFF (`ω=0.0`) | **`31 / 52`** | **`59.62%`** | **`+3.85 pp`** | `+4` / `-2` (`p=0.688`) | `1,606.1` / `1,012.0` | `12` | `0` glitch / `11` prose | `1,338.2s` (`62.4`) | `\$3.26` |
 | **Option A (`ckpt_0025`)** | `t3_cd15_first` | `T=3`, ON (`ω=0.15, ref=first`) | `29 / 52` | `55.77%` | `0.00 pp` | `+4` / `-4` (`p=1.000`) | `1,724.6` / `905.0` | `15` | `0` glitch / `11` prose | `1,273.6s` (`70.4`) | `\$3.11` |
-| **Option B (`SFT-v2 ckpt_0020`)** | **`t3` *(Recommended)*** | `T=3`, OFF (`ω=0.0`) | **`31 / 52`** | **`59.62%`** | **`+3.85 pp`** | **`+7` / `-5`** (`p=0.774`) | **`757.5` / `367.0`** (`-53.5%`) | **`3`** | **`0` glitch / `0` prose** | `1,282.6s` (`114.7` pk) | `\$3.13` |
-| *Oracle Union (`Opt A t3` $\cup$ `Opt B t3`)* | — | `T=3` | **`37 / 52`** | **`71.15%`** | **`+15.38 pp`** | `+8` unique wins over `T=1` | — | — | — | — | — |
+| **Option B (`SFT-v2 ckpt_0020`)** | `t3` *(Ultra-Concise)* | `T=3`, OFF (`ω=0.0`) | **`31 / 52`** | **`59.62%`** | **`+3.85 pp`** | **`+7` / `-5`** (`p=0.774`) | **`757.5` / `367.0`** (`-53.5%`) | **`3`** | **`0` glitch / `0` prose** | `1,282.6s` (`114.7` pk) | `\$3.13` |
+| **Choice 2 (`SFT-v2.1 ckpt_0024`)** | **`t3` *(Best Accuracy)*** | `T=3`, OFF (`ω=0.0`) | **`32 / 52`** | **`61.54%`** | **`+5.77 pp`** | **`+5` / `-2`** (`p=0.453`) | `1,454.8` / `883.5` (`-10.7%`) | `7` | **`0` glitch / `0` prose** | `760.5s` (`152.9` pk) | `\$1.14` |
+| *Oracle Union (`Opt A` $\cup$ `SFT-v2` $\cup$ `SFT-v2.1`)* | — | `T=3` | **`38 / 52`** | **`73.08%`** | **`+17.31 pp`** | `+9` unique wins over `T=1` | — | — | — | — | — |
+| **Out-of-Domain Guard (`SFT-v2.1 ckpt_0024`)** | `GPQA Diamond 30` (`xhigh @ 20,480`) | `T=3`, OFF (`ω=0.0`) | **`26 / 30`** | **`86.67%`** | `-3.33 pp` (`T=1`: `27/30`) | `0` / `-1` (`p=1.000`) | `6,693.3` / `3,784.0` | `4` | `0` early-`</think>` | `3,350.7s` (`136.4` pk) | `\$5.01` |
 
 ---
 
-## 4. Pod Cleanup & Budget Ledger (`2026-12-01 07:25 PST`)
+## 4. Dual-Format Open-Source Release, Pod Cleanup & Budget Ledger (`2026-12-01 13:58 PST`)
 
-* **Zero Active Pods (`GET 404` / `GONE` Confirmed):** `0p3yo610l5puyy` (`2× H100 80GB`) confirmed deleted via `HTTP 204` + `GET 404`; `0` `qwen4next` pods active.
-* **Option A + Option B Incremental Spend:** **`\$27.51`** (`188m @ \$8.78/h`, **`\$2.49` under the `\$30.00` ceiling**; cumulative total `\$117.82`).
-* **Exported `mlx-serve` Sidecar Bundles:** `sft_v2_ckpt_0020_t3` (recommended), `sft_v2_ckpt_0020_t3_cd15_first`, and `sft_v1_ckpt_0025_t3` under `/Volumes/Mover/model-work/loopedqwen-next/runs/mlx_serve_export/`.
+* **Public Repository (`https://github.com/jasontitus/loopedqwen-next`, MIT):** Supports **both** `looped-qwen4-exp-v1` (`SFT-v2` / `SFT-v2.1`) and [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (`version: 3`) bit-for-bit (`13/13` `pytest`) across PyTorch, 2-GPU cached decode, `vLLM`, and `scripts/export_mlx_serve_loop.py`.
+* **Zero Active Pods (`GET 404` / `GONE` Confirmed):** `0p3yo610l5puyy` (`2× H100 80GB`) and `85zw89ydy60rgy` (`2× RTX PRO 6000 Blackwell 192 GB`) both confirmed deleted via `HTTP 204` + `GET 404`; `0` `qwen4next` pods active.
+* **Choice 2 (`SFT-v2.1`) Incremental Spend:** **`\$13.27`** (`148m @ \$5.38/h`, **`\$4.73` under the `\$18.00` ceiling**; cumulative project total `\$131.09`).
+* **Exported `mlx-serve` Sidecar Bundles:** `sft_v21_ckpt_0024_t3` (recommended), `sft_v2_ckpt_0020_t3`, `sft_v2_ckpt_0020_t3_cd15_first`, and `sft_v1_ckpt_0025_t3` under `/Volumes/Mover/model-work/loopedqwen-next/runs/mlx_serve_export/`.
