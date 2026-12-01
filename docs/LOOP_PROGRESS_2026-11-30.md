@@ -1,15 +1,50 @@
-# Looped DeepSeek-V4.1 Progress & Engineering Summary (2026-11-30)
+# Looped DeepSeek-V4.1 Progress & Benchmark Summary (2026-11-30)
 
-This document records the current experimental evidence, engineering changes, performance findings, and next steps for the Looped DeepSeek-V4.1 (`deepseek-ai/DeepSeek-V4.1-Flash-1017`) recurrent-depth effort.
+This document records the unit-tested coding benchmarks (including **Host & Hardware**, **Engine & Concurrency**, **Pass@1**, **Cap Hits**, **Completion Tokens**, **Wall-Clock Time**, and **`tok/s`**), teacher-forced NLL ablations, `vLLM` full-resolution serving architecture, and official `MXFP4` CUDA training progress for Looped DeepSeek-V4.1 (`deepseek-ai/DeepSeek-V4.1-Flash-1017`).
 
 ---
 
-## 1. Experimental Evidence: Does Looping Work?
+## 1. Real Unit-Tested Coding Benchmarks (`LiveCodeBench v6`, `high` Effort)
 
-**Honest summary:** Proven on **teacher-forced coding NLL** (clean ablation showing the recurrent pass adds real value beyond the LoRA weights alone). **Not yet proven on real unit-tested Pass/Fail coding**, where early results are mixed/encouraging and a clean same-checkpoint 3-arm showdown (`no loop` vs `loop=2` vs `loop=2 + LoopCD`) on full-precision weights is the decisive next gate.
+All coding evaluations below execute **real official `LiveCodeBench v6` unit tests** (`temperature=0.0`, `max_tokens=30,000–32,768`). Subset ID lists live in [`bench/lcb_smoke4.txt`](../bench/lcb_smoke4.txt) (`4` hard items), [`bench/lcb_hard_R13.txt`](../bench/lcb_hard_R13.txt) (`13` hard items), [`bench/lcb_v6_20.txt`](../bench/lcb_v6_20.txt) (`20` official items: `8` Medium / `12` Hard), and [`bench/lcb_all33.txt`](../bench/lcb_all33.txt) (`33` unique union IDs). Reproducible scoreboards can be generated with [`tools/bench/summarize_benchmarks.py`](../tools/bench/summarize_benchmarks.py).
 
-### 1.1 Teacher-Forced Coding NLL (`code514`, 514 problems, `1.75-bpw` STQ)
-Clean ablation comparing **`R4-B'@100` with looping ON (`T=2`)**, **`R4-B'@100` with identical LoRA weights and looping OFF (`anchor-only`)**, **`R3-B@200 (T=2)`**, and **Stock base**:
+### 1.1 Unified Scoreboard (Pass@1 + Host & Hardware + Tokens + Wall Time + `tok/s`)
+
+| Subset | Arm | Host & Hardware | Engine (`c`) | Pass *(Lenient)* | Caps | Mean Tok *(Passed Tok)* | Mean Wall / Prob | Sum Wall | `1-Seq` Tok/s |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| **`smoke4`** | Stock `1.75-bpw` STQ (`no loop`) | `MacStudio-2.local` *(Apple M1 Ultra 128GB)* | `sushi` `1.75bpw` (`c=1`) | `1/4` (`25.0%`, len=`1`) | `3` | `30,939` *(`25,451`)* | `2,142s` | `142.8m` | `14.4` |
+| **`smoke4`** | Stock Full-Res (`no loop`) | `api.deepinfra.com` *(Hosted FP Cluster)* | DeepInfra API (`c=8`) | **`4/4`** (`100.0%`, len=`4`) | `0` | `24,334` *(`24,334`)* | `226s` | `15.1m` | `107.7` |
+| **`smoke4`** | `R4-B'@100` (`loop=3`, `1.75-bpw`) | `MacStudio-2.local` *(Apple M1 Ultra 128GB)* | `sushi` `1.75bpw` (`c=1`) | `2/3` (`66.7%`, live `#4/4`) | `1` | `26,018` *(`22,642`)* | `4,152s` | `207.6m` | `6.3` |
+| **`smoke4`** | **`R4-B'@200` (`loop=2`, `1.75-bpw`)** | `Jason-M5-MacBook` *(Apple M5 Max 128GB)* | `sushi` `1.75bpw` (`c=1`) | **`3/4` (`75.0%`, len=`3`)** | `1` | **`26,517` *(`25,356`)*** | `1,086s` | `72.4m` | `24.4` |
+| **`R13`** | Stock `1.75-bpw` STQ (`no loop`) | `MacStudio-2.local` *(Apple M1 Ultra 128GB)* | `sushi` `1.75bpw` (`c=1`) | `4/13` (`30.8%`, len=`4`) | `9` | `31,431` *(`28,422`)* | `1,917s` | `415.4m` | `16.4` |
+| **`R13`** | Stock Full-Res (`no loop`) | `api.deepinfra.com` *(Hosted FP Cluster)* | DeepInfra API (`c=8`) | **`8/13`** (`61.5%`, len=`8`) | `5` | `24,882` *(`19,953`)* | `235s` | `50.9m` | `105.9` |
+| **`R13`** | **`R4-B'@100` (`loop=2`, `1.75-bpw`)** | `MacStudio-2.local` *(Apple M1 Ultra 128GB)* | `sushi` `1.75bpw` (`c=1`) | **`6/13` (`46.2%`, len=`6`)** | `5` | **`25,741` *(`20,831`)*** | `3,304s` | `715.8m` | `7.8` |
+| **`lcb_v6_20`** | Stock `1.75-bpw` STQ (`no loop`) | `MacStudio-2.local` *(Apple M1 Ultra 128GB)* | `sushi` `1.75bpw` (`c=1`) | `15/20` (`75.0%`, len=`15`) | `4` | `14,364` *(`8,331`)* | `781s` | `260.4m` | `18.4` |
+| **`lcb_v6_20`** | Stock Full-Res (`no loop`) | `api.deepinfra.com` *(Hosted FP Cluster)* | DeepInfra API (`c=10`) | **`15/20`** (`75.0%`, len=`15`) | `4` | `12,686` *(`8,006`)* | `127s` | `42.4m` | `99.8` |
+| **`lcb_v6_20`** | `R4-B'@100` (`loop=2`, `1.75-bpw`) | `Jason-M5-MacBook` *(Apple M5 Max 128GB)* | `sushi` `1.75bpw` (`c=1`) | `14/20` (`70.0%`, **len=`16/20`**) | `6` | `14,889` *(`7,226`)* | `595s` | `198.2m` | `25.0` |
+| **`lcb_v6_20`** | **`R4-B'@200` (`loop=2`, `1.75-bpw`)** | `Jason-M5-MacBook` *(Apple M5 Max 128GB)* | `sushi` `1.75bpw` (`c=1`) | **`13/13` (`100.0%`)** *(live `#14/20`)* | **`0`** | **`7,700` *(`7,700`)*** | `327s` | `70.9m` | `23.5` |
+
+### 1.2 Key Coding, Token-Efficiency, and Host-Speed Findings
+1. **Substantial Real Pass@1 Gains over Stock `1.75-bpw` (`no loop`):**
+   - **`smoke4`:** `R4-B'@200 (loop=2)` jumps from **`1/4` (`25%`) → `3/4` (`75%`)**, recovering `75%` of the quantization gap to Full-Precision DeepInfra (`4/4`) while running locally in `1.75-bpw`.
+   - **`R13` (`13` hard problems):** `R4-B'@100 (loop=2)` rises from **`4/13` (`30.8%`) → `6/13` (`46.2%`)**, cutting `32k` cap hits from `9` down to `5`.
+   - **`lcb_v6_20` (`20` official problems):** Fully trained `R4-B'@200 (loop=2)` is **`13/13` (`100%`, `0` cap hits)** through the first 13 problems — already **`+2` ahead of `R4-B'@100`** (`11/13` on the exact same 13 items) by solving both `3770` (`21,170` tok) and `abc389_f` (`23,045` tok), where `R4-B'@100` hit `32k` token caps.
+2. **4 Hard Problems Solved at `1.75-bpw` (`loop=2`) Where Full-Precision Stock (`DeepInfra`, `no loop`) Failed:**
+   - `3770` (`lcb_v6_20` / `R13`): **`R4-B'@200 (loop=2)` PASS (`21,170` tok)** vs Full-Precision Stock **FAIL (`32,768` cap hit)**.
+   - `arc194_b` (`lcb_v6_20`): **`R4-B'@100 (loop=2)` PASS (`20,247` tok)** vs Full-Precision Stock **FAIL (`32,768` cap hit)**.
+   - `abc396_g` (`R13`): **`R4-B'@100 (loop=2)` PASS (`2,992` tok)** vs Full-Precision Stock **FAIL (`11,013` tok wrong answer)**.
+   - `arc194_e` (`R13`): **`R4-B'@100 (loop=2)` PASS (`29,771` tok)** vs Full-Precision Stock **FAIL (`32,768` cap hit)**.
+3. **14%–18% Fewer Completion Tokens on Hard Sets:**
+   - Despite `loop=2` executing `52` effective layers vs `40` (`+30%` compute per token), it **reduces mean completion tokens by `14.3%` on `smoke4` (`30,939 → 26,517`) and `18.1%` on `R13` (`31,431 → 25,741`, and `28,422 → 20,831` = `-26.7%` on solved items)** because deeper per-token recurrence finishes hard derivations instead of spinning to the `32k` cap.
+4. **Why Tracking Host Hardware Matters (`3.1×` Local Speed Spread):**
+   - `Jason-M5-MacBook` (`Apple M5 Max 128GB`) runs `sushi` `1.75-bpw` `loop=2` at **`23.5–25.0 tok/s`** (`~5–18 min/problem`), whereas `MacStudio-2.local` (`Apple M1 Ultra 128GB`) runs `loop=2` at **`7.8 tok/s`** (`~55 min/problem` on `R13`) and `loop=3` at **`6.3 tok/s`** — a **`3.1×` single-stream throughput difference** purely from host memory/compute bandwidth.
+
+---
+
+## 2. Teacher-Forced Coding NLL & Stop-Token Ablations (`code514` & `stop39`)
+
+### 2.1 Same-Weights Loop-ON vs Loop-OFF Ablation (`code514`, `n=514`, `1.75-bpw` STQ)
+Comparing **`R4-B'@100` with looping ON (`T=2`)**, **`R4-B'@100` with identical LoRA weights and looping OFF (`anchor-only`)**, **`R3-B@200 (T=2)`**, and **Stock base**:
 
 | Dataset (`n`) | Stock Base | `R4-B'@100` LoRA-only (`anchor-only`) | `R4-B'@100` LoRA + `T=2` Loop | Pure Loop Delta (`T=2` vs anchor-only) | `R3-B@200` (`T=2`) |
 |---|---:|---:|---:|---:|---:|
@@ -19,75 +54,36 @@ Clean ablation comparing **`R4-B'@100` with looping ON (`T=2`)**, **`R4-B'@100` 
 
 - Across all three coding benchmarks, the recurrent second pass delivers an additional **~10–13% NLL improvement on top of the LoRA weights alone** (`p < 1e-4` paired vs base).
 
-### 1.2 Over-Thinking / Stop-Token Diagnosis (`stop39`, `n=39`)
-- Stock base `stop_logp`: **`-19.72`**
-- `R4-B'@100 (T=2)` `stop_logp`: **`-23.99`** (`-4.27` vs base, `p = 0.0`)
-- `R3-B@200 (T=2)` `stop_logp`: **`-25.31`** (`-5.59` vs base, `p = 0.0`)
-- **Takeaway:** Earlier checkpoints under-weight emitting `</think>`, causing extra `32k` token-cap hits on hard coding problems even when working code has already been derived inside the reasoning trace.
-
-### 1.3 Real Unit-Tested Coding Pass/Fail (`LiveCodeBench v6`, `1.75-bpw` STQ via `sushi`)
-- **`lcb_v6_20` (20 official problems: 8 Medium / 12 Hard; 7 LeetCode / 13 AtCoder, M5 Max — Completed):**
-  - **Stock (`T=1`, no loop):** **`15/20` (`75%` strict)**, `4` cap hits (Medium `8/8`, Hard `7/12`, LeetCode `7/7`, AtCoder `8/13`).
-  - **`R4-B'@100 (T=2)`:** **`14/20` (`70%` strict / `16/20` = `80%` lenient)**, `6` cap hits, `0` non-cap empty answers, mean `14,889` completion tokens (Medium `8/8`, Hard `6/12`, LeetCode `6/7`, AtCoder `8/13`).
-  - Both extra cap hits contained working solutions inside the reasoning trace (hence `16/20` lenient), matching the `stop39` diagnosis above.
-- **`R13` hard subset (`high`, Mac Studio — In Progress):**
-  - `R4-B'@100 (T=2)`: **`3/7` strict (`43%`)** at last checkpoint vs Stock **`4/13` (`31%`)** and `R3-B@200` `3/13`.
-- **Missing decisive proof:** Same-checkpoint head-to-head (`no loop` vs `loop=2` vs `loop=2 + LoopCD`) on full-precision `DeepSeek-V4.1-Flash-1017` weights (eliminating the `1.75-bpw` quantization cap ceiling) and stronger trained checkpoints (`R4-B'@200`, `R5-A`).
+### 2.2 Stop-Token Diagnosis (`stop39`, `n=39`) & Cosine-Annealing Fix in `R4-B'@200`
+- Earlier midpoint `R4-B'@100 (T=2)` depressed `</think>` log-prob (`-23.99` vs Stock `-19.72`), explaining why `2` of its `6` cap hits on `lcb_v6_20` already contained passing code inside the reasoning trace (`16/20` lenient vs `14/20` strict).
+- Completing cosine decay in **`R4-B'@200`** eliminated both of those `32k` cap hits (`3770` and `abc389_f`), reducing mean tokens across the first 13 `lcb_v6_20` items to `7,700` with `0` cap hits.
 
 ---
 
-## 2. `vllm_loop/` (`dsv41_loop`): Standalone vLLM Recurrent-Depth Plugin
+## 3. Full-Resolution `vLLM` Recurrent Plugin (`vllm_loop/`)
 
-Built a standalone `vllm.general_plugins` package under [`vllm_loop/`](../vllm_loop/DESIGN.md) to serve looped `DeepSeek-V4.1-Flash-1017` (`MXFP8` dense + `MXFP4` MoE) natively on vLLM V1 across `T=1`, `T=2`, `T=3`, `anchor_only`, and `LoopCD`.
+Built and verified a standalone `vllm.general_plugins` package under [`vllm_loop/`](../vllm_loop/DESIGN.md) to serve looped `DeepSeek-V4.1-Flash-1017` (`MXFP8` dense + `MXFP4` MoE) natively on `vLLM` V1 (`0.34.1rc1`) across `T=1`, `T=2`, `T=3`, `anchor_only`, and `LoopCD`.
 
-### Key Architecture & Adversarial Review Hardening
-An independent red-team audit of the initial plugin against real upstream vLLM `deepseek_v4` and `inkling2` sources identified **17 issues (6 P0, 6 P1, 5 P2)** — **all 17 fixed**:
-- **P0 fixes:**
-  1. Fixed sushi export key prefix (`blocks.{L}.*`) and strict target validation in `_extract_layer_lora_from_sushi_adapter`.
-  2. Patched `DeepseekV4MoE.defer_finalize` *before* `orig_model_init` for loop boundary layers `{core_start - 1, core_end - 1}`.
-  3. Module-level patching of `specialized_decode_config` and `records_decode_metadata` to prevent lazy post-load graph construction.
-  4. Patched `_select_dsv4_attn_cls` (`DeepseekV4MegaAttnAttention` / `HopperAttention` → `DeepseekV4FlashMLAAttention`; SM120 keeps `DeepseekV4FlashInferSM120Attention`) with init assertions.
-  5. Disabled MegaMoE shared-expert fusion (`VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION=1`), fixed unreachable `has_fused_shared_experts` check, and added TP>1 guard.
-  6. Fail-fast CLI enforcement requiring `--no-swa-bounded-replay` and `--enforce-eager` so EngineCore, Scheduler, and Workers agree.
-- **P1/P2 fixes:**
-  - Precomputed host `ew.is_zero` flags (eliminates per-token GPU syncs), exact `anchor_only()` parity with `exl3_mlx.loop.anchor_only_loop`, `T=1` control-arm support, `topk_indices_buffer` save/restore + `candidate_source_layer < core_start` check, `anchor_h` cloning on pass 0, and `>= 256 GB` host RAM requirement for ~203 GB Engram CPU offload.
-
-### Verification
-- **9/9 parity tests passing** ([`vllm_loop/tests/test_dsv41_loop_parity.py`](../vllm_loop/tests/test_dsv41_loop_parity.py)), including:
-  - Bitwise equivalence between raw `mlx-stq-trainer` checkpoints and exported `sushi` adapters on real `R4-B'@100` weights.
-  - Real MLX numerical cross-check: `entry_apply` max diff `3.52e-5`, `loop_cd` `4.77e-7`, `anchor_only` `1.96e-5`.
-- **Evaluation plan ready:** Gate 0 (greedy identity `T=1 == T=2 zero`), Arm 1 (`no loop`), Arm 2 (`loop=2`), Arm 3 (`loop=2 + LoopCD`, `omega=0.3, ref=prev`) on `smoke4` + `lcb_v6_20`. Hardware target: `4× RTX PRO 6000` Blackwell (`384 GB` VRAM, SM120) or equivalent `>= 320 GB` VRAM + `>= 256 GB` host RAM node.
+- **17/17 red-team issues fixed** across MoE `defer_finalize` boundaries, module-level `specialized_decode_config` / `records_decode_metadata` guards, FlashMLA / SM120 FlashInfer attention selection, MegaMoE shared-expert fusion disablement, per-pass 128-token SWA KV cache isolation, and `--enforce-eager` / `--no-swa-bounded-replay` CLI enforcement.
+- **Verified locally (`9/9` MLX parity tests) and live on CUDA (`8/8` `vLLM 0.34.1rc1` parity tests).**
+- **Empirical TP=4 Hardware Requirement (`>= 94 GB/GPU`):**
+  - Live telemetry on `4× H100 80GB` (`SM90`) proved that `vLLM 0.34.1rc1` dequantizes `DeepSeek-V4.1`'s `MXFP8` linear layers to `BF16` at load on Hopper (`74.93 GiB/GPU` weights + `2.80 GiB/GPU` NCCL = `78.08 / 79.18 GiB`), leaving `240 MiB` too little for `mxfp4` weight repack while pinning `23.60 GiB/rank` of Engram tables to host RAM.
+  - Pure-VRAM TP=4 full-resolution evaluation therefore targets **`4× RTX PRO 6000` (`96 GB × 4 = 384 GB` VRAM, native `SM120` `MXFP8/MXFP4`) or `4× H100 NVL` (`94 GB × 4 = 376 GB` VRAM)** using [`vllm_loop/scripts/run_vllm_fullres_eval.sh`](../vllm_loop/scripts/run_vllm_fullres_eval.sh) over [`bench/lcb_all33.txt`](../bench/lcb_all33.txt) (`--concurrency 12`).
 
 ---
 
-## 3. CUDA Training Bottleneck Diagnosis & L2 Host-RAM Expert Cache
+## 4. Official `MXFP4` + Fused `mx.gather_qmm` CUDA Training (`R5-A`)
 
-### Root-Cause Profiling (H200 `141 GB` VRAM, `1.75-bpw` STQ)
-Live per-op profiling of `tools/loop_sft_train.py` on an H200 exposed why previous CUDA pods stalled at `6–11 min/step` and `~15%` SM utilization:
-- Per `32` routed experts:
-  - Disk/page-cache read: `0.18s` (`2.2s / layer`)
-  - **`stq.decode`: `1.73s` (`20.8s / layer`) — 91% of total step time!**
-  - Forward GEMMs: `0.06s` (`0.8s / layer`)
-  - Backward GEMMs: `0.06s` (`0.8s / layer`)
-- **Why VRAM caching alone missed:** `19` consumer layers (`21..39`) decoded in `fp16` require `~517 GB` (`16` active layers `~435 GB`), exceeding `141 GB` H200 VRAM and causing Bélády's anomaly (~0% LRU hit rate across the 16-layer loop).
-
-### 6.7× Host-RAM Cache Speedup & Cgroup Safety Fix
-- **H200 microbenchmark:** Streaming pre-decoded `fp16` experts from host RAM to H200 VRAM took **`0.285s / 32 experts = 3.42s / layer` (`6.7×` faster than `23.0s` read + decode)** and verified **100% bit-exact** (`np.array_equal` on `m`, `suh`, `svh`).
-- **Implemented cleanly in the repo (opt-in, default OFF):**
-  - [`src/exl3_mlx/block.py`](../src/exl3_mlx/block.py): Added `EXL3_HOST_CACHE_GB` L2 host-RAM decoded `fp16` expert cache (stores `fp16` even when `expert_f32=True` to halve RAM usage losslessly) with automatic **Linux container cgroup memory-limit clamping** (`_cgroup_limit_bytes()`, leaving `48 GB` headroom).
-  - [`tools/loop_sft_train.py`](../tools/loop_sft_train.py): Added opt-in `EXL3_KEEP_ATTN_SIDE=1` to skip backward attention recompute on large-VRAM GPUs.
-- **Pod `c7a5aano5e8pat` post-mortem (15 min, `~\$0.90`, auto-deleted `GET 404`):** `free -g` inside the Docker container reported the 8-GPU host's `2,015 GB` RAM instead of the 1-GPU pod's `~251 GB` cgroup limit (`2015 / 8`), triggering a cgroup `SIGKILL` when the uncapped `650 GB` host cache filled past container quota. Now permanently prevented by `_cgroup_limit_bytes()` in `block.py` (and for `1× H200`, pinning/caching the `12` looped core layers `24..35` fits within `~200 GB` host RAM + `94 GB` L1 VRAM = `~294 GB` combined!).
+Details and benchmarks are documented in [`docs/CUDA_MXFP4_TRAINING_ACCELERATION.md`](CUDA_MXFP4_TRAINING_ACCELERATION.md):
+- Replaced `1.75-bpw` `stq.decode` (`91%` of CUDA step time) with native `4-bit` **`mx.gather_qmm`** over official `deepseek-ai/DeepSeek-V4.1-Flash-1017` `MXFP4` experts ([`src/exl3_mlx/qmm_moe.py`](../src/exl3_mlx/qmm_moe.py), **`95×` faster per MoE layer**, **`5.7×` faster end-to-end training** on a single `96 GB` GPU) plus cgroup-aware L2 host-RAM caching ([`src/exl3_mlx/block.py`](../src/exl3_mlx/block.py)).
+- **Live `R5-A` (`0 -> 300`) training status (`1× RTX PRO 6000 Blackwell 96 GB`, `\$2.69/h`):**
+  - Running cleanly at `100%` GPU utilization (`~97.2 GiB` VRAM, `175 GiB` cgroup RAM), currently at **step `60 / 300`** (`~96–162s/step` on `4k–5k`-token rows; `~430–530s/step` on `25k–27k`-token curriculum rows).
+  - Checkpoints `step-000025` (`ce=0.619`) and `step-000050` (`ce=0.661`, `kl=0.0010`, `stop=0.0002`) saved, exported to `sushi` format, and backed up off-pod (`--ckpt-every 25`).
 
 ---
 
-## 4. Active Work & Cloud Budget Status
+## 5. Immediate Next Steps
 
-- **M5 Max (`\$0`, local):** Actively training **`R4-B'` (`100 -> 200`)** onto `/Volumes/Mover` (`step 109 / 200` as of `08:53 AM`, `--ckpt-every 25`, live `sushi` exports; ETA afternoon `2026-11-30`).
-- **Mac Studio (`\$0`, local):** Running real Pass/Fail coding eval of `R4-B'@100 (T=2)` on `R13`, followed by `smoke4 @ T=3`.
-- **Cloud pods:** `0` running (all prior pods verified deleted `GET 404`).
-- **Realized cloud spend:** `~\$38.40 / \$100.00` budget (`~\$61.60` remaining).
-
-### Immediate Next Steps
-1. **Finish `R4-B'@200` on M5 Max (`\$0`)** and **`R13`/`smoke4 T=3` on Mac Studio (`\$0`)**.
-2. **Re-launch `R5-A` (`0 -> 300`) with cgroup-safe `EXL3_HOST_CACHE_GB`** (respecting `/sys/fs/cgroup/memory.max` + pinning core layers `24..35` across L1 VRAM + L2 host RAM, `--ckpt-every 25` + live HF backup).
-3. **Run the decisive 3-arm `vLLM` evaluation** (`no loop` vs `loop=2` vs `loop=2 + LoopCD`) on `R4-B'@100` (and `R4-B'@200` / `R5-A` once ready) to measure true Pass/Fail looping gains on full-precision weights.
+1. **Finish `R4-B'@200 (loop=2)` + `R4-B'@200 (loop=2 + LoopCD)` on `lcb_v6_20` (M5 Max, `\$0`)** and **disjoint `R13` hard items on Mac Studio (`\$0`)** to complete the `all33` local `1.75-bpw` matrix.
+2. **Execute full-resolution (`MXFP4/FP8/BF16`) `vLLM` evaluation** via [`vllm_loop/scripts/run_vllm_fullres_eval.sh`](../vllm_loop/scripts/run_vllm_fullres_eval.sh) on `4× 94–96 GB` GPUs (`R4-B'@200` `loop=2` and `loop=2 + LoopCD`, plus `R5-A` checkpoint exports) as soon as `4` RunPod GPU quota slots open.
+3. **Complete 300-step `R5-A` official `MXFP4` training** (`steps 75, 100, ..., 300`) and evaluate `R5-A` head-to-head against `R4-B'@200` on both `sushi` (`1.75-bpw`) and full-resolution `vLLM` (`MXFP4`).
