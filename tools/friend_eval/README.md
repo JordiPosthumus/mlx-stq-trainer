@@ -80,3 +80,11 @@ After each arm completes, a live Markdown scoreboard (with built-in Stock `1.75-
 - `results/FRIEND_EVAL_SUMMARY.md`
 - `results/FRIEND_EVAL_SUMMARY.json`
 - `results/*/results.jsonl`
+
+---
+
+## 6. Credits & Upstream Inspiration
+
+- **Trainer Lineage:** The recurrent-depth trainer ([`jasontitus/mlx-stq-trainer`](https://github.com/jasontitus/mlx-stq-trainer)) evolved from **[`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora)**, originally built on **Turboderp's [`ExLlamaV3`](https://github.com/turboderp-org/exllamav3)** trellis quantization codebooks and Hadamard QLoRA math.
+- **Apple Silicon Inference & Packs:** Powered by **[`beamivalice/sushi`](https://github.com/beamivalice/sushi)** ([PR `#280`](https://github.com/beamivalice/sushi/pull/280)), **`beamster`**'s `STQ-1.75bpw` and `STQ-2.7bpw` Hugging Face packs, and **LoopCD** ([`arXiv:2610.02185`](https://arxiv.org/abs/2610.02185)).
+- **CUDA Full-Precision Inference:** Powered by **[`vLLM`](https://github.com/vllm-project/vllm)** via the drop-in `dsv41_loop` plugin.
