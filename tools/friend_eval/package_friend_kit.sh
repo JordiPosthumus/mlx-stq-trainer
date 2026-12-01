@@ -82,7 +82,7 @@ for p in root.rglob("*.json"):
 PY
 }
 
-for step in 000300 000250; do
+for step in 000300 000250 000225; do
   src=$(ls -d $R5/runs/r5mxfp4-*/results/r5a_exports/step-$step 2>/dev/null | tail -1 || true)
   if [ -n "$src" ] && [ -f "$src/loop.json" ]; then
     rsync -a --exclude 'optimizer*' "$src/" "$STAGE/adapters/r5a-$step/"
