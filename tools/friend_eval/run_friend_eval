@@ -43,9 +43,10 @@ SHARD="1/1"
 MAX_TOKENS="32768"
 OUT_ROOT="$KIT_DIR/results"
 VLLM_TP="auto"
+QUANT="1.75bpw"
 MODEL_DIR="${HF_MODEL_DIR:-$HOME/.cache/dsv41_fullres/DeepSeek-V4.1-Flash-1017}"
-STQ_PACK="${STQ_PACK_DIR:-$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw}"
-STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
+STQ_PACK="${STQ_PACK_DIR:-}"
+STQ_REPO=""
 FP_REPO="deepseek-ai/DeepSeek-V4.1-Flash-1017"
 
 usage() {
@@ -57,6 +58,7 @@ Usage: ./run_friend_eval [DEPTH_RANGE] [OPTIONS]
 Options:
   --ckpt <name|path>    Adapter checkpoint: auto (default: r5a-000300 > r5a-000250 > r4bp-000200),
                         r5a-300, r5a-250, r4bp-200, or path to loop export dir
+  --quant <tier>        Mac sushi STQ pack: 1.75bpw (default, 48GB+ Mac) or 2.7bpw (128GB–512GB Mac)
   --suite <name>        Problem suite: all33 (default: smoke4 + lcb_v6_20 + R13 deduplicated),
                         fast4 (4 fast baseline fails), smoke4 (4 hard), lcb20 (20), r13 (13), lcb60 (60)
   --cd <both|off|on>    Run LoopCD OFF + ON (`both`, default), OFF only (`off`), or ON only (`on`)
@@ -65,6 +67,7 @@ Options:
   --workers <N>         Sushi servers on Mac (default: 1 for full uncontended Metal bandwidth)
   --shard <k/N>         Run shard k of N across multiple standalone machines (e.g. --shard 1/2)
   --tp <N>              vLLM tensor-parallel size (auto: Ray cluster GPUs or local nvidia-smi count)
+  --max-tokens <N>      Max completion tokens per item (default: 32768)
   --out <dir>           Output directory (default: ./results)
   -h, --help            Show this help
 EOF
@@ -73,6 +76,7 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --ckpt)       CKPT_ARG="$2"; shift 2 ;;
+    --quant)      QUANT="$2"; shift 2 ;;
     --suite)      SUITE="$2"; shift 2 ;;
     --cd)         CD_MODE="$2"; shift 2 ;;
     --omega)      OMEGA="$2"; shift 2 ;;
@@ -86,6 +90,21 @@ while [ $# -gt 0 ]; do
     *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
   esac
 done
+
+case "$QUANT" in
+  1.75|1.75bpw)
+    STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
+    [ -n "$STQ_PACK" ] || STQ_PACK="$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
+    ;;
+  2.7|2.72|2.7bpw|2.72bpw)
+    STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"
+    [ -n "$STQ_PACK" ] || STQ_PACK="$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"
+    ;;
+  *)
+    echo "FATAL: unknown --quant '$QUANT' (expected 1.75bpw or 2.7bpw)" >&2
+    exit 2
+    ;;
+esac
 
 log() { echo "$(date '+%F %T') [friend-eval] $*"; }
 
@@ -356,13 +375,23 @@ if [ "$BACKEND" = "sushi" ]; then
     WORKERS=1
   fi
   if [ "$RAM_GB" -ge 380 ]; then
-    # 180 GB pins 100% of the ~125 GB STQ pack + experts in RAM while staying well below macOS's 384 GiB wired cap!
-    SSD_BUDGET=$(( 180 / WORKERS ))
+    # Pin 100% of STQ pack + experts in RAM while staying well below macOS's 384 GiB wired cap!
+    if [[ "$STQ_REPO" == *"2.7bpw"* ]]; then
+      SSD_BUDGET=$(( 260 / WORKERS ))
+    else
+      SSD_BUDGET=$(( 180 / WORKERS ))
+    fi
     [ "$SSD_BUDGET" -lt 140 ] && SSD_BUDGET=140
   elif [ "$RAM_GB" -ge 180 ]; then
     SSD_BUDGET=135
+  elif [ "$RAM_GB" -ge 120 ]; then
+    SSD_BUDGET=68
+  elif [ "$RAM_GB" -ge 90 ]; then
+    SSD_BUDGET=50
+  elif [ "$RAM_GB" -ge 60 ]; then
+    SSD_BUDGET=30
   else
-    SSD_BUDGET=80
+    SSD_BUDGET=16
   fi
   log "Apple Silicon detected (${RAM_GB} GB RAM, macOS $MACOS_VER): workers=$WORKERS, --ssd-budget-gb=$SSD_BUDGET"
 

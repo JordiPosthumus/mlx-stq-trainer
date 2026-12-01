@@ -1,12 +1,24 @@
-# DeepSeek-V4.1 Looped Reasoning (`R5-A`) — 1-Command Eval Kit
+# DeepSeek-V4.1 Looped Reasoning (`R5-A`) — 1-Command Installer & Eval Kit
 
-Self-contained evaluation kit for **Apple Silicon M3 Ultra (`512 GB`, macOS 26.2+)** (`1.75-bpw` STQ via `sushi`) and **Merged NVIDIA DGX Sparks (`4×` or `8× 128 GB` GB10)** (Full-Precision `MXFP4/FP8` via `vLLM` + `dsv41_loop`).
-
-Zero API keys or private accounts required — base models download automatically from public Hugging Face repos on first run.
+Drop-in recurrent depth (`33M` params, `132 MB`, `0.006%` of `552B`) for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** across two engines:
+- **Apple Silicon Macs (`48 GB`, `64 GB+`, `128 GB`, `256–512 GB`)** — powered by **[`sushi`](https://github.com/beamivalice/sushi)** (`STQ-1.75bpw` & `STQ-2.7bpw` packs by `beamster`, streaming routed experts from NVMe SSD into unified Metal RAM; see [`beamivalice/sushi#280`](https://github.com/beamivalice/sushi/pull/280)).
+- **NVIDIA CUDA (`4× 96 GB RTX PRO 6000`, `4× H200`, or Merged `DGX Sparks`)** — powered by **[`vLLM`](https://github.com/vllm-project/vllm)** (`MXFP4` MoE + `FP8` MLA KV cache) via our zero-fork `dsv41_loop` plugin.
 
 ---
 
-## 1. Download & Unpack (Mac or DGX Spark)
+## 0. One-Command Apple Silicon Mac Installer (`64 GB+` Recommended, `48 GB` Adventurous)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/install_mac.sh | bash
+```
+
+- **Zero Re-Downloading:** Automatically detects and reuses any existing `~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw` (or `STQ-2.7bpw`, or custom `STQ_PACK_DIR=/path`) with **`0 GB` re-downloaded**.
+- **Auto-Tuned Expert Cache (`--ssd-budget-gb`):** Sets `16 GB` on `48 GB` Macs (close heavy apps first), `30 GB` on `64 GB`, `50 GB` on `96 GB`, `68 GB` on `128 GB`, `135 GB` on `192–256 GB`, and `180–260 GB` (100% RAM-pinned) on `512 GB` `M3 Ultra`.
+- Starts an OpenAI-compatible server on `http://127.0.0.1:11434/v1` (`R5-A@300`, `loop=2 + LoopCD ω=0.3`) ready for **Claude Code**, **Cursor**, **Cline**, or Open WebUI (`NO_SERVE=1` to install without launching; `QUANT=2.7bpw` to select the `2.7-bpw` STQ pack).
+
+---
+
+## 1. Download & Unpack Full Benchmark Kit (Mac or CUDA / DGX Spark)
 
 ```bash
 curl -fL https://github.com/jasontitus/dsv41-loop-eval/releases/latest/download/dsv41-loop-friend-eval-kit.tar.gz | tar xz

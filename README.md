@@ -1,4 +1,15 @@
-# EXL3 QLoRA on Apple silicon / MLX
+# EXL3 / STQ / MXFP4 Recurrent Trainer & `vLLM` Loop Plugin for DeepSeek-V4.1
+
+Recurrent-depth (`Looped DeepSeek-V4.1-Flash-1017`) trainer, `vLLM` serving plugin ([`vllm_loop/`](vllm_loop/)), and Apple Silicon / CUDA streaming MoE QLoRA engine.
+
+### Credits & Upstream Inspiration
+- **Training Engine Lineage:** Evolved from **[`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora)** (commit `068f586c`), originally built on **Turboderp's [`ExLlamaV3`](https://github.com/turboderp-org/exllamav3)** trellis quantization codebooks and Hadamard QLoRA math (`EXL3LoRAHadFunction`), and extended here to Apple Silicon MLX (`exl3_mlx`), `sushi` `STQ` packs, and fused `4-bit` CUDA `mx.gather_qmm` `MXFP4` boundary-20 recurrent depth training ([`docs/CUDA_MXFP4_TRAINING_ACCELERATION.md`](docs/CUDA_MXFP4_TRAINING_ACCELERATION.md)).
+- **Inference Engines:**
+  - **Apple Silicon (`48 GB–512 GB` Macs):** **[`beamivalice/sushi`](https://github.com/beamivalice/sushi)** (`STQ-1.75bpw` & `STQ-2.7bpw` packs by `beamster` on Hugging Face; recurrent loop decoder integration in [`beamivalice/sushi#280`](https://github.com/beamivalice/sushi/pull/280)) + **LoopCD** ([`arXiv:2610.02185`](https://arxiv.org/abs/2610.02185)).
+  - **NVIDIA CUDA (`MXFP4/FP8` Full Precision):** **[`vLLM`](https://github.com/vllm-project/vllm)** via the drop-in [`vllm_loop/`](vllm_loop/) `vllm.general_plugins` package (`dsv41_loop`).
+  - **Turnkey Mac One-Liner & Checkpoints (`R5-A@300`, `R4-B'@200`):** **[`jasontitus/dsv41-loop-eval`](https://github.com/jasontitus/dsv41-loop-eval)**.
+
+---
 
 An experimental port of [UnstableLlama/exl3-qlora](https://github.com/UnstableLlama/exl3-qlora)
 with real EXL3 Metal decoding, activation gradients, streamed experts and a usable
