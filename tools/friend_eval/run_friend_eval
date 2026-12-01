@@ -43,11 +43,30 @@ SHARD="1/1"
 MAX_TOKENS="32768"
 OUT_ROOT="$KIT_DIR/results"
 VLLM_TP="auto"
-QUANT="1.75bpw"
+QUANT="auto"
 MODEL_DIR="${HF_MODEL_DIR:-$HOME/.cache/dsv41_fullres/DeepSeek-V4.1-Flash-1017}"
 STQ_PACK="${STQ_PACK_DIR:-}"
 STQ_REPO=""
 FP_REPO="deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+has_pack_files() {
+  local d="$1"
+  [ -n "$d" ] && [ -d "$d" ] && { [ -f "$d/config.json" ] || [ -f "$d/model.safetensors.index.json" ]; }
+}
+
+find_existing_pack() {
+  local repo_short="$1" cand
+  for cand in \
+    "$HOME/.sushi/models/beamster/$repo_short" \
+    "$HOME/.sushi/models/$repo_short" \
+    "$HOME/.cache/huggingface/hub/models--beamster--${repo_short}/snapshots"/*; do
+    if has_pack_files "$cand"; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
 
 usage() {
   cat <<'EOF'
@@ -91,17 +110,37 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+FOUND_175="$(find_existing_pack "DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw" || true)"
+FOUND_270="$(find_existing_pack "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw" || true)"
+RAM_BYTES_DETECT=$(sysctl -n hw.memsize 2>/dev/null || echo 137438953472)
+RAM_GB_DETECT=$(( (RAM_BYTES_DETECT + 536870912) / 1073741824 ))
+
 case "$QUANT" in
+  auto)
+    if has_pack_files "$STQ_PACK"; then
+      STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
+      [[ "$STQ_PACK" == *"2.7bpw"* ]] && STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"
+    elif [ -n "$FOUND_270" ] && [ "$RAM_GB_DETECT" -ge 128 ]; then
+      STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"
+      STQ_PACK="$FOUND_270"
+    elif [ -n "$FOUND_175" ]; then
+      STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
+      STQ_PACK="$FOUND_175"
+    else
+      STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
+      STQ_PACK="$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
+    fi
+    ;;
   1.75|1.75bpw)
     STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
-    [ -n "$STQ_PACK" ] || STQ_PACK="$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
+    [ -n "$STQ_PACK" ] || STQ_PACK="${FOUND_175:-$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw}"
     ;;
   2.7|2.72|2.7bpw|2.72bpw)
     STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"
-    [ -n "$STQ_PACK" ] || STQ_PACK="$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"
+    [ -n "$STQ_PACK" ] || STQ_PACK="${FOUND_270:-$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw}"
     ;;
   *)
-    echo "FATAL: unknown --quant '$QUANT' (expected 1.75bpw or 2.7bpw)" >&2
+    echo "FATAL: unknown --quant '$QUANT' (expected auto, 1.75bpw, or 2.7bpw)" >&2
     exit 2
     ;;
 esac
@@ -287,14 +326,18 @@ subsets = {
 }
 
 baselines = [
-    ("all33",  "Stock 1.75-bpw STQ (no loop)", "18/33 (54.5%)", "18/33", "21,950"),
-    ("all33",  "Stock Full-Precision (no loop)", "22/33 (66.7%)", "22/33", "18,410"),
+    ("all33",  "Stock 1.75-bpw STQ (no loop)", "19/33 (57.6%)", "19/33", "20,500"),
+    ("all33",  "Stock Full-Precision (no loop)", "25/33 (75.8%)", "25/33", "16,979"),
     ("all33",  "R4-B'@200 (loop=2, 1.75-bpw)", "22/33 (66.7%)", "23/33 (69.7%)", "19,380"),
+    ("all33",  "R5-A@300 (loop=2, Full-Precision)", "28/33 (84.8%)", "28/33", "12,436"),
     ("smoke4", "Stock 1.75-bpw STQ (no loop)", "1/4 (25.0%)", "1/4", "30,939"),
+    ("smoke4", "R5-A@250 (loop=2+CD, 1.75-bpw)", "4/4 (100.0%)", "4/4", "21,486"),
     ("smoke4", "Stock Full-Precision (no loop)", "4/4 (100.0%)", "4/4", "24,334"),
+    ("lcb20",  "Stock 1.75-bpw STQ (no loop)", "15/20 (75.0%)", "15/20", "14,364"),
     ("lcb20",  "Stock Full-Precision (no loop)", "15/20 (75.0%)", "15/20", "12,686"),
     ("r13",    "Stock 1.75-bpw STQ (no loop)", "4/13 (30.8%)", "4/13", "31,431"),
     ("r13",    "Stock Full-Precision (no loop)", "8/13 (61.5%)", "8/13", "24,882"),
+    ("r13",    "R5-A@300 (loop=2, Full-Precision)", "11/13 (84.6%)", "11/13", "18,688"),
 ]
 
 host = f"{socket.gethostname().split('.')[0]} ({platform.machine()})"
@@ -363,19 +406,32 @@ if [ "$BACKEND" = "sushi" ]; then
 
   MACOS_VER=$(sw_vers -productVersion 2>/dev/null || echo "0.0")
   MACOS_MAJOR="${MACOS_VER%%.*}"
-  if [ "${MACOS_MAJOR:-0}" -lt 26 ]; then
-    echo "WARN: Bundled sushi Metal NAX binary was compiled for macOS 26.2+ (detected macOS $MACOS_VER)." >&2
-    echo "      If dyld fails to launch sushi, upgrade macOS to 26.2+ or run via DGX Spark vLLM." >&2
+  MACOS_REST="${MACOS_VER#*.}"
+  MACOS_MINOR="${MACOS_REST%%.*}"
+  [[ "$MACOS_MINOR" =~ ^[0-9]+$ ]] || MACOS_MINOR=0
+  if [ "${MACOS_MAJOR:-0}" -lt 26 ] || { [ "${MACOS_MAJOR:-0}" -eq 26 ] && [ "${MACOS_MINOR:-0}" -lt 2 ]; }; then
+    echo "FATAL: Bundled sushi Metal NAX binary requires macOS 26.2+ (detected macOS $MACOS_VER)." >&2
+    echo "       Upgrade to macOS 26.2+ or run Full-Precision evaluation via NVIDIA CUDA (vLLM)." >&2
+    exit 1
   fi
 
   RAM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 137438953472)
-  RAM_GB=$(( RAM_BYTES / 1073741824 ))
+  RAM_GB=$(( (RAM_BYTES + 536870912) / 1073741824 ))
   if [ "$WORKERS" = "auto" ]; then
     # Default to 1 worker so M3 Ultra's single Metal GPU gets 100% uncontended bandwidth & accurate Tok/s
     WORKERS=1
   fi
-  if [ "$RAM_GB" -ge 380 ]; then
-    # Pin 100% of STQ pack + experts in RAM while staying well below macOS's 384 GiB wired cap!
+  SUSHI_EXTRA_ARGS=(--no-update-check)
+  if [ "$RAM_GB" -lt 96 ]; then
+    SUSHI_EXTRA_ARGS+=(--no-vision)
+  fi
+  if [ -n "${SSD_BUDGET_GB:-}" ]; then
+    SSD_BUDGET="$SSD_BUDGET_GB"
+  elif [ "$WORKERS" -eq 1 ] && [[ " 48 64 96 128 192 256 " == *" $RAM_GB "* ]]; then
+    # Let sushi's built-in LoadPlanner dynamically pick the largest GiB budget that fits GPU limits + live free RAM!
+    SSD_BUDGET="auto"
+  elif [ "$RAM_GB" -ge 380 ]; then
+    # Pin 100% of STQ pack + experts in RAM on 512 GB M3 Ultra while staying below macOS's 384 GiB wired cap!
     if [[ "$STQ_REPO" == *"2.7bpw"* ]]; then
       SSD_BUDGET=$(( 260 / WORKERS ))
     else
@@ -383,21 +439,27 @@ if [ "$BACKEND" = "sushi" ]; then
     fi
     [ "$SSD_BUDGET" -lt 140 ] && SSD_BUDGET=140
   elif [ "$RAM_GB" -ge 180 ]; then
-    SSD_BUDGET=135
-  elif [ "$RAM_GB" -ge 120 ]; then
-    SSD_BUDGET=68
-  elif [ "$RAM_GB" -ge 90 ]; then
-    SSD_BUDGET=50
-  elif [ "$RAM_GB" -ge 60 ]; then
-    SSD_BUDGET=30
+    SSD_BUDGET=$(( 135 / WORKERS ))
   else
-    SSD_BUDGET=16
+    SSD_BUDGET=$(( (RAM_GB / 2) / WORKERS ))
+    [ "$SSD_BUDGET" -lt 20 ] && SSD_BUDGET=20
   fi
-  log "Apple Silicon detected (${RAM_GB} GB RAM, macOS $MACOS_VER): workers=$WORKERS, --ssd-budget-gb=$SSD_BUDGET"
+  log "Apple Silicon detected (${RAM_GB} GB RAM, macOS $MACOS_VER): workers=$WORKERS, ssd_budget=$SSD_BUDGET"
 
-  # Auto-download public 1.75-bpw STQ model pack if needed
-  if [ ! -d "$STQ_PACK" ] || [ -z "$(ls -A "$STQ_PACK" 2>/dev/null)" ]; then
-    log "Downloading public 1.75-bpw STQ pack ($STQ_REPO -> $STQ_PACK)..."
+  # Auto-download public STQ model pack if needed (with pre-flight disk check!)
+  if ! has_pack_files "$STQ_PACK"; then
+    NEED_GIB=330
+    [[ "$STQ_REPO" == *"2.7bpw"* ]] && NEED_GIB=450
+    CHECK_DIR="$STQ_PACK"
+    while [ ! -d "$CHECK_DIR" ] && [ "$CHECK_DIR" != "/" ]; do CHECK_DIR="$(dirname "$CHECK_DIR")"; done
+    FREE_KB=$(df -Pk "$CHECK_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+    FREE_GIB=$(( ${FREE_KB:-0} / 1048576 ))
+    if [ "$FREE_GIB" -lt "$NEED_GIB" ] && [ "${SKIP_DISK_CHECK:-0}" != "1" ]; then
+      echo "FATAL: $CHECK_DIR has ${FREE_GIB} GiB free, but $STQ_REPO requires ~${NEED_GIB} GiB on SSD" >&2
+      echo "       (~120 GiB weights + 189 GiB NVMe-streamed Engram tables). Set STQ_PACK_DIR=/Volumes/<SSD>/dsv41-stq" >&2
+      exit 3
+    fi
+    log "Downloading public STQ pack ($STQ_REPO -> $STQ_PACK)..."
     mkdir -p "$STQ_PACK"
     "$PY" - "$STQ_REPO" "$STQ_PACK" <<'PY' || exit 3
 import sys
@@ -430,12 +492,15 @@ PY
     local arm_name="${CKPT_NAME}_${tag}${SHARD_TAG}"
     local out_dir="$OUT_ROOT/$arm_name"
     mkdir -p "$out_dir"
-    local cd_args=()
-    if [ "$om" != "0.0" ] && [ "$om" != "0" ]; then
-      cd_args=(--loopcd-omega "$om" --loopcd-ref prev)
+    local cd_args=("${SUSHI_EXTRA_ARGS[@]}")
+    if [ "$SSD_BUDGET" != "auto" ] && [ -n "$SSD_BUDGET" ]; then
+      cd_args+=(--ssd-budget-gb "$SSD_BUDGET")
     fi
-    log "[port $port] Starting $arm_name (depth=$d, omega=$om, ssd_budget=${SSD_BUDGET}GB)..."
-    "$sbin" --serve --model "$STQ_PACK" --port "$port" --ssd-budget-gb "$SSD_BUDGET" \
+    if [ "$om" != "0.0" ] && [ "$om" != "0" ]; then
+      cd_args+=(--loopcd-omega "$om" --loopcd-ref prev)
+    fi
+    log "[port $port] Starting $arm_name (depth=$d, omega=$om, ssd_budget=$SSD_BUDGET)..."
+    "$sbin" --serve --model "$STQ_PACK" --port "$port" \
       --ctx-size 36864 --loop "$CKPT_DIR" --loop-depth "$d" "${cd_args[@]}" \
       --log-file "$out_dir/serve.log" &
     local spid=$!
@@ -533,7 +598,25 @@ else
     LM_ONLY_ARG=(--language-model-only)
   fi
 
-  if [ ! -d "$MODEL_DIR" ] || [ -z "$(ls -A "$MODEL_DIR" 2>/dev/null)" ]; then
+  if ! has_pack_files "$MODEL_DIR"; then
+    for snap in "${HF_HOME:-$HOME/.cache/huggingface}/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots"/*; do
+      if has_pack_files "$snap"; then
+        MODEL_DIR="$snap"
+        log "Reusing existing Hugging Face snapshot at $MODEL_DIR (0 GB re-downloaded!)"
+        break
+      fi
+    done
+  fi
+  if ! has_pack_files "$MODEL_DIR"; then
+    CHECK_DIR="$MODEL_DIR"
+    while [ ! -d "$CHECK_DIR" ] && [ "$CHECK_DIR" != "/" ]; do CHECK_DIR="$(dirname "$CHECK_DIR")"; done
+    FREE_KB=$(df -Pk "$CHECK_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+    FREE_GIB=$(( ${FREE_KB:-0} / 1048576 ))
+    if [ "$FREE_GIB" -lt 500 ] && [ "${SKIP_DISK_CHECK:-0}" != "1" ]; then
+      echo "FATAL: $CHECK_DIR has ${FREE_GIB} GiB free, but $FP_REPO requires ~500 GiB on disk." >&2
+      echo "       Set HF_MODEL_DIR=/path/on/larger/nvme/DeepSeek-V4.1-Flash-1017 and re-run." >&2
+      exit 4
+    fi
     log "Downloading Full-Precision $FP_REPO -> $MODEL_DIR..."
     mkdir -p "$MODEL_DIR"
     "$PY" - "$FP_REPO" "$MODEL_DIR" <<'PY' || exit 4

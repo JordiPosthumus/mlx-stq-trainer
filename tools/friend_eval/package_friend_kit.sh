@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Packages a self-contained ~360 MB tarball (`dsv41-loop-friend-eval-kit.tar.gz`)
+# Packages a self-contained ~615 MiB tarball (`dsv41-loop-friend-eval-kit.tar.gz`)
+# and a lightweight ~240 MiB CUDA/adapter tarball (`dsv41-loop-adapter-r5a-000300.tar.gz`)
 # ready to upload to GitHub Releases (`jasontitus/dsv41-loop-eval/releases/latest`).
-# Re-run after R5-A step-000300 exports (~5:40 AM) to include `r5a-000300` automatically!
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,14 +9,18 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 R5="/Volumes/Mover/model-work/loop/r5"
 STAGE="$R5/friend_eval_kit/dsv41-loop-friend-eval-kit"
 OUT_TAR="$R5/dsv41-loop-friend-eval-kit.tar.gz"
+OUT_ADAPTER_TAR="$R5/dsv41-loop-adapter-r5a-000300.tar.gz"
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bench_data" "$STAGE/adapters" "$STAGE/bin/darwin-arm64"
 
 cp "$SCRIPT_DIR/run_friend_eval" "$STAGE/run_friend_eval"
+cp "$SCRIPT_DIR/install_mac.sh" "$STAGE/install_mac.sh"
+[ -f "$SCRIPT_DIR/install_cuda.sh" ] && cp "$SCRIPT_DIR/install_cuda.sh" "$STAGE/install_cuda.sh"
 cp "$SCRIPT_DIR/run_sparks_vllm_cluster.sh" "$STAGE/run_sparks_vllm_cluster.sh"
 cp "$SCRIPT_DIR/README.md" "$STAGE/README.md"
-chmod +x "$STAGE/run_friend_eval" "$STAGE/run_sparks_vllm_cluster.sh"
+chmod +x "$STAGE/run_friend_eval" "$STAGE/install_mac.sh" "$STAGE/run_sparks_vllm_cluster.sh"
+[ -f "$STAGE/install_cuda.sh" ] && chmod +x "$STAGE/install_cuda.sh"
 
 # Copy vllm_loop plugin (excluding caches) and scrub any local workstation path in optional test skip
 rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '.pytest_cache' \
@@ -63,7 +67,7 @@ for dylib in "$STAGE/bin/darwin-arm64/sushi/lib/libwebp.dylib" "$STAGE/bin/darwi
   fi
 done
 
-# Copy R5-A@300 (if ready), R5-A@250, and R4-B'@200 adapters (~32 MB each) & scrub local paths
+# Copy R5-A@300, R5-A@250, and R4-B'@200 adapters (~135 MiB FP32 each) & scrub local paths
 scrub_adapter_dir() {
   python3 - "$1" "$2" "$3" <<'PY'
 import json, pathlib, re, sys
@@ -106,5 +110,6 @@ fi
 
 # Create clean POSIX tarball without macOS AppleDouble / provenance xattr headers (clean unpack on Linux DGX Sparks!)
 COPYFILE_DISABLE=1 tar --no-xattrs -C "$(dirname "$STAGE")" -czf "$OUT_TAR" "$(basename "$STAGE")"
-ls -lh "$OUT_TAR"
-echo "[package-kit] Ready: $OUT_TAR (adapters included: $(ls "$STAGE/adapters"))"
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$STAGE" -czf "$OUT_ADAPTER_TAR" adapters/r5a-000300 adapters/r4bp-000200 vllm_loop
+ls -lh "$OUT_TAR" "$OUT_ADAPTER_TAR"
+echo "[package-kit] Ready: $OUT_TAR & $OUT_ADAPTER_TAR (adapters included: $(ls "$STAGE/adapters"))"
