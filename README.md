@@ -9,6 +9,7 @@ Recurrent-depth (`Looped DeepSeek-V4.1-Flash-1017`) trainer, `vLLM` serving plug
   - **NVIDIA CUDA (`MXFP4/FP8` Full Precision):** **[`vLLM`](https://github.com/vllm-project/vllm)** via the drop-in [`vllm_loop/`](vllm_loop/) `vllm.general_plugins` package (`dsv41_loop`).
   - **Hugging Face Adapter Weights (`R5-A@300`, `R5-A@250`, `R4-B'@200`):** **[`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)**.
   - **Turnkey Mac & CUDA One-Liners + Eval Kit:** **[`jasontitus/dsv41-loop-eval`](https://github.com/jasontitus/dsv41-loop-eval)**.
+  - **Trace Generation, Verification & Decontamination Pipeline (`R5-A`):** **[`docs/TRACE_GENERATION_AND_VERIFICATION.md`](docs/TRACE_GENERATION_AND_VERIFICATION.md)**.
 
 ---
 
