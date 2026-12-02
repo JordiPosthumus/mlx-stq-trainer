@@ -545,10 +545,11 @@ class LoopModel(T.Model):
         self._zero = {q: entry_is_zero(e) for q, e in loop["entry"].items()}
         return self
 
-    def new_loop(self, lora=None, sites=block.SITES):
+    def new_loop(self, lora=None, sites=block.SITES, coda_layers=None):
         """init_loop for this model (stem mode sizes its LoRA from the weights)."""
+        coda = self.coda if coda_layers is None else tuple(coda_layers)
         return init_loop(self.spec, lora or {}, self.cfg["hidden_size"], self.cfg["hc_mult"], weights=self.weights,
-                         coda=self.coda, sites=sites)
+                         coda=coda, sites=sites)
 
     def _q(self, p):
         return min(int(p), int(self.spec.passes) - 1)

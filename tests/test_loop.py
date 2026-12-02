@@ -346,3 +346,29 @@ def test_spec_checks():
         LP.LoopSpec(28, 36, passes=1).check(range(21, 40))
     pre, core, coda = LP.LoopSpec(28, 36).check(range(21, 40)).split(range(21, 40))
     assert pre == tuple(range(21, 28)) and core == tuple(range(28, 36)) and coda == (36, 37, 38, 39)
+
+
+@pytest.mark.parametrize("n_coda", [0, 1])
+def test_stem_partial_coda_layers_freeze(tmp_path, n_coda):
+    """Stem mode with coda_layers=coda[:n_coda]: final readout layers stay frozen (no coda_lora keys) while backward
+    still flows through them into core_lora and entry gates, and save/load round-trips cleanly."""
+    m = _model(core=(21, 23), passes=2, mode="stem", fixed_routes=True)
+    assert m.coda == (23, 24)
+    loop = m.new_loop(coda_layers=m.coda[:n_coda])
+    assert sorted(loop["coda_lora"]) == list(m.coda[:n_coda])
+    m.set_loop(loop)
+    rows = _rows(n=1, s=(32,))
+    none = {L: {} for L in m.layers}
+    fns = [_sft(len(rows[0]["input_ids"]) - rows[0]["loss_start"])]
+    (_, info), = m.rows_grads(rows, none, 2.0, fns)
+    lg = info["loop_grads"]
+    assert not any(k.startswith("loop.coda.blocks.24.") for k in lg)
+    if n_coda == 0:
+        assert not any(k.startswith("loop.coda.") for k in lg)
+    else:
+        assert any(k.startswith("loop.coda.blocks.23.") for k in lg)
+    assert float(np.linalg.norm(lg["loop.entry.p1.gs"])) > 0.0
+    assert any(float(np.linalg.norm(v)) > 0.0 for k, v in lg.items() if k.startswith("loop.core."))
+    LP.save_loop(tmp_path / f"loop_{n_coda}", m.spec, loop, training={"step": 0})
+    spec, back = LP.load_loop(tmp_path / f"loop_{n_coda}")
+    assert spec == m.spec and sorted(back["coda_lora"]) == list(m.coda[:n_coda])

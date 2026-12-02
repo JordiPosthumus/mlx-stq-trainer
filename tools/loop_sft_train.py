@@ -60,6 +60,8 @@ def parse_args(argv=None):
     ap.add_argument("--stop-id", type=int, default=THINK_END_ID)
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--entry-rank", type=int, default=64)
+    ap.add_argument("--coda-lora-layers", type=int, default=-1,
+                    help="-1 = adapt all coda layers; N >= 0 = adapt only first N coda layers, freezing final readout layers beneath lm_head")
     ap.add_argument("--scale", type=float, default=2.0, help="LoRA alpha / rank")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--control", action="store_true",
@@ -148,7 +150,8 @@ def main(argv=None):
                       gate_lr_mult=a.gate_lr_mult,
                       lora_lr=a.lora_lr, wd=a.wd, lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all,
                       kl_window=a.kl_window, kl_topk=a.kl_topk, lam_stop=a.lam_stop,
-                      stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed, control=a.control)
+                      stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed, control=a.control,
+                      coda_lora_layers=a.coda_lora_layers)
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if a.resume:
         tr.load(a.resume)
@@ -159,6 +162,7 @@ def main(argv=None):
             "rows_sha256": [T.file_sha256(p) for p in a.rows], "decontam_unclean": unclean,
             "prelude": list(model.prelude),
             "core": list(model.core), "coda": list(model.coda),
+            "coda_lora_layers": sorted(int(L) for L in model.loop.get("coda_lora", {})),
             "trainable": int(sum(v.size for v in LP.loop_to_tensors(model.loop).values())),
             "t_load_s": time.perf_counter() - t0}
     try:
@@ -241,7 +245,8 @@ def S_model(a, spec):
     m.keep_ffn_side = not a.low_mem
     m.keep_attn_side = (not a.low_mem) and (os.environ.get("EXL3_KEEP_ATTN_SIDE", "0") == "1")
     m.stop_id = a.stop_id
-    m.set_loop(m.new_loop())
+    coda_layers = None if a.coda_lora_layers < 0 else m.coda[:a.coda_lora_layers]
+    m.set_loop(m.new_loop(coda_layers=coda_layers))
     return m
 
 

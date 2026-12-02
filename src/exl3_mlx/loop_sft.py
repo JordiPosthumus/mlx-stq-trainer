@@ -71,6 +71,7 @@ class SFTConfig:
     scale: float = 2.0
     seed: int = 0
     control: bool = False  # the matched no-loop control: same core + coda LoRA, same data, trained at T = 1
+    coda_lora_layers: int = -1  # -1 = all coda layers; N >= 0 = first N coda layers (freeze final readout layers under lm_head)
 
 
 def pass_groups(picks, rows_per_pass, pass_tokens=0):
