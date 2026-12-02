@@ -71,6 +71,8 @@ class SFTConfig:
     scale: float = 2.0
     seed: int = 0
     control: bool = False  # the matched no-loop control: same core + coda LoRA, same data, trained at T = 1
+    targets: str = ""  # empty = all block.SITES; else canonical comma-separated site subset
+    indep_cursors: bool = False  # True = independent sup/ret cursors so ret draws never skip sup rows
 
 
 def pass_groups(picks, rows_per_pass, pass_tokens=0):
@@ -205,16 +207,41 @@ class LoopSFT:
     def _perm(self, n, epoch, salt):
         return np.random.default_rng([self.cfg.seed, salt, epoch]).permutation(n)
 
+    def _indep_counts_before(self, step):
+        """Exact (sup_seen, ret_seen) strictly before optimizer step `step` (deterministic in seed)."""
+        n_sup = n_ret = 0
+        for s in range(step):
+            rng = random.Random(self.cfg.seed * 1_000_003 + s)
+            for _ in range(self.cfg.rows_per_step):
+                if bool(self.ret) and rng.random() < self.cfg.ret_frac:
+                    n_ret += 1
+                else:
+                    n_sup += 1
+        return n_sup, n_ret
+
     def plan(self, step):
         """[(row, depth)] for optimizer step `step`: replayable from the seed alone."""
         rng = random.Random(self.cfg.seed * 1_000_003 + step)
         picks = []
-        for j in range(self.cfg.rows_per_step):
-            use_ret = bool(self.ret) and rng.random() < self.cfg.ret_frac
-            pool, salt = (self.ret, 2) if use_ret else (self.sup, 1)
-            k = step * self.cfg.rows_per_step + j
-            perm = self._perm(len(pool), k // len(pool), salt)
-            picks.append(pool[int(perm[k % len(pool)])])
+        if self.cfg.indep_cursors:
+            k_sup, k_ret = self._indep_counts_before(step)
+            for _ in range(self.cfg.rows_per_step):
+                use_ret = bool(self.ret) and rng.random() < self.cfg.ret_frac
+                if use_ret:
+                    pool, salt, k = self.ret, 2, k_ret
+                    k_ret += 1
+                else:
+                    pool, salt, k = self.sup, 1, k_sup
+                    k_sup += 1
+                perm = self._perm(len(pool), k // len(pool), salt)
+                picks.append(pool[int(perm[k % len(pool)])])
+        else:
+            for j in range(self.cfg.rows_per_step):
+                use_ret = bool(self.ret) and rng.random() < self.cfg.ret_frac
+                pool, salt = (self.ret, 2) if use_ret else (self.sup, 1)
+                k = step * self.cfg.rows_per_step + j
+                perm = self._perm(len(pool), k // len(pool), salt)
+                picks.append(pool[int(perm[k % len(pool)])])
         groups = pass_groups(picks, self.cfg.rows_per_pass, self.cfg.pass_tokens)
         return [(g, 1 if self.cfg.control else sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob))
                 for g in groups]

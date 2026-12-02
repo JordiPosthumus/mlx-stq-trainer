@@ -21,11 +21,27 @@ TREE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TREE / "src"))
 sys.path.insert(0, str(TREE / "bench"))
 sys.path.insert(0, str(TREE / "tools"))
+from exl3_mlx import block  # noqa: E402
 from exl3_mlx import loop as LP  # noqa: E402
 from exl3_mlx import loop_sft as S  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 
 THINK_END_ID = 128822  # '</think>' in the DeepSeek-V4.1 tokenizer (loop_data_build checks it)
+
+_TARGET_ALIASES = {"shexp_w1": "w1", "shexp_w3": "w3", "shexp_w2": "w2"}
+
+
+def parse_targets(spec: str | None) -> tuple[str, ...]:
+    """Parse --targets ('all' or comma-separated site names) in canonical block.SITES order."""
+    if not spec or spec.strip().lower() in ("all", "*"):
+        return tuple(block.SITES)
+    raw = [_TARGET_ALIASES.get(x.strip(), x.strip()) for x in spec.split(",") if x.strip()]
+    bad = sorted(set(raw) - set(block.SITES))
+    if bad:
+        raise ValueError(f"unknown --targets {bad}; valid sites: {block.SITES} (plus shexp_w1/w3/w2)")
+    if not {"wq_a", "wo_b"} <= set(raw):
+        raise ValueError(f"--targets must include wq_a and wo_b (sushi wide1 contract), got {raw}")
+    return tuple(s for s in block.SITES if s in raw)
 
 
 def parse_args(argv=None):
@@ -60,6 +76,10 @@ def parse_args(argv=None):
     ap.add_argument("--stop-id", type=int, default=THINK_END_ID)
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--entry-rank", type=int, default=64)
+    ap.add_argument("--targets", default="all",
+                    help="'all' (8 sites) or comma-separated subset (e.g. wq_a,wkv,wq_b,wo_b,w2)")
+    ap.add_argument("--indep-cursors", action="store_true",
+                    help="use independent sup/ret cursors so retention draws never skip supervised rows")
     ap.add_argument("--scale", type=float, default=2.0, help="LoRA alpha / rank")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--control", action="store_true",
@@ -141,14 +161,17 @@ def main(argv=None):
     sup = [r for r in rows if r.get("kind", "sup") == "sup"]
     ret = [r for r in rows if r.get("kind") == "ret"]
     val, sup = sup[:a.val_rows], sup[a.val_rows:]
-    model = S_model(a, spec)
+    sites = parse_targets(a.targets)
+    targets_cfg = "" if sites == tuple(block.SITES) else ",".join(sites)
+    model = S_model(a, spec, sites=sites)
     cfg = S.SFTConfig(steps=a.steps, rows_per_step=a.rows_per_step, rows_per_pass=a.rows_per_pass,
                       pass_tokens=a.pass_tokens,
                       max_train_passes=a.max_train_passes, t2_prob=a.t2_prob, ret_frac=a.ret_frac, lr=a.lr,
                       gate_lr_mult=a.gate_lr_mult,
                       lora_lr=a.lora_lr, wd=a.wd, lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all,
                       kl_window=a.kl_window, kl_topk=a.kl_topk, lam_stop=a.lam_stop,
-                      stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed, control=a.control)
+                      stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed, control=a.control,
+                      targets=targets_cfg, indep_cursors=a.indep_cursors)
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if a.resume:
         tr.load(a.resume)
@@ -236,12 +259,12 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
     return rec
 
 
-def S_model(a, spec):
+def S_model(a, spec, *, sites=block.SITES):
     m = LP.LoopModel(a.pack, spec, layers=range(21, 40), boundary=20, frozen_spec_layers=(20,))
     m.keep_ffn_side = not a.low_mem
     m.keep_attn_side = (not a.low_mem) and (os.environ.get("EXL3_KEEP_ATTN_SIDE", "0") == "1")
     m.stop_id = a.stop_id
-    m.set_loop(m.new_loop())
+    m.set_loop(m.new_loop(sites=sites))
     return m
 
 
