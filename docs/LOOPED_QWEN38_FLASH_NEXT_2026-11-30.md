@@ -43,9 +43,27 @@ Evaluated on `2x NVIDIA H100 80GB HBM3` (`0p3yo610l5puyy` @ `\$8.78/h`, `B=52` s
 
 ---
 
-## 4. Dual-Format Open-Source Release, Pod Cleanup & Budget Ledger (`2026-12-01 13:58 PST`)
+## 4. Option 2 Frozen-Scaffold Continual Merge (`Merged v3.1`, `ckpt_merged_v3.safetensors`) & 4-Way `336`-Item Scorecard
 
-* **Public Repository (`https://github.com/jasontitus/loopedqwen-next`, MIT):** Supports **both** `looped-qwen4-exp-v1` (`SFT-v2` / `SFT-v2.1`) and [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (`version: 3`) bit-for-bit (`13/13` `pytest`) across PyTorch, 2-GPU cached decode, `vLLM`, and `scripts/export_mlx_serve_loop.py`.
-* **Zero Active Pods (`GET 404` / `GONE` Confirmed):** `0p3yo610l5puyy` (`2× H100 80GB`) and `85zw89ydy60rgy` (`2× RTX PRO 6000 Blackwell 192 GB`) both confirmed deleted via `HTTP 204` + `GET 404`; `0` `qwen4next` pods active.
-* **Choice 2 (`SFT-v2.1`) Incremental Spend:** **`\$13.27`** (`148m @ \$5.38/h`, **`\$4.73` under the `\$18.00` ceiling**; cumulative project total `\$131.09`).
-* **Exported `mlx-serve` Sidecar Bundles:** `sft_v21_ckpt_0024_t3` (recommended), `sft_v2_ckpt_0020_t3`, `sft_v2_ckpt_0020_t3_cd15_first`, and `sft_v1_ckpt_0025_t3` under `/Volumes/Mover/model-work/loopedqwen-next/runs/mlx_serve_export/`.
+Starting from [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (`version: 3`, `1,200` SFT + `200` GSPO RLVR steps), `scripts/run_option2_continual_merge.py` froze the entire RLVR recurrence scaffold (`workspace_entry.*`, all `16` `cross_pass_mixers.*`, `lora_pass_delta_raw`, `max_diff == 0.0`, preserving `9` `dflash_bridges.*` tensors) and ran a **24-step readout-protected continual merge** (`lora_lr = 1.2e-5`, `L40..47` frozen) on `91` verified `Direct` code supervision rows (`sqrt` doc-CE) interleaved 50/50 with `112` `<think>` traces anchored via online teacher KL (`lam_kl = 1.0`, final `think_kl = 0.001425` nats/tok at `T=2`, `stop_vs_alesha == 0.000000`).
+
+| Benchmark Suite (`temperature=0.0` Greedy) | `Stock T=1` | `SFT-v2.1` (`T=3`) | `@superalesha v3` (`T=2`) | **`Merged v3.1` (Option 2)** | `Merged v3.1` Wins/Losses & Tokens |
+|---|---:|---:|---:|---:|---|
+| **`AIME 2025` (`n=30`, `xhigh @ 24,576`)** | `19 / 30` (`63.33%`) | — | `24 / 30` (`80.00%`) | **`26 / 30` (`86.67%`, `T=2`)** | **`+7/-0` vs `T=1` (`p=0.016`), `+3/-1` vs `v3`; `-31.5%` tok (`9,438`)** |
+| **`GPQA-Diamond` (`n=50`, `xhigh @ 24,576`)** | `40 / 50` (`80.00%`) | `26 / 30`* (`86.67%`) | `45 / 50` (`90.00%`) | **`46 / 50` (`92.00%`, `T=2`)** | **`+6/-0` vs `T=1` (`p=0.031`), `+1/-0` vs `v3`; `-36.0%` tok (`5,798`)** |
+| **`LCB v6 Gate-2` (`n=40`, `xhigh @ 24,576`)** | `23 / 40` (`57.50%`) | — | `32`–`33 / 40` (`80.0`–`82.5%`) | **`32 / 40` (`80.00%`, `T=2`)** | **`+10/-1` vs `T=1` (`p=0.012`), `p=1.0` vs `v3`; `-38.3%` tok (`9,212`)** |
+| **`HumanEval+ Direct` (`n=164`, `direct @ 2,048`)** | `156 / 164` (`95.12%`) | — | `150 / 164` (`91.46%`) | **`154 / 164` (`93.90%`, `T=2,3`)** | **`+4/-0` vs `v3` (`+2.44 pp`), `p=0.688` vs `T=1`; `223.7` tok** |
+| **`LCB v6 Medium Direct52` (`n=52`, `direct @ 4,096`)** | `29 / 52` (`55.77%`) | **`32 / 52` (`61.54%`)** | `27 / 52` (`51.92%`) | **`29 / 52` (`55.77%`, `T=3`)** / `28 / 52` (`T=2`) | **`+3.85 pp` vs `v3` (`100%` regression erased); `-67.4%` tok (`531`)** |
+| **Aggregate `<think>` Gate-2 (`120` items)** | `82 / 120` (`68.33%`) | — | `101`–`102 / 120` (`84.2`–`85.0%`) | **`104 / 120` (`86.67%`, `T=2`)** | **`+23/-1` vs `T=1` (`+18.33 pp`), `+2`–`3` items over `v3` (`556.6 tok/s` H200)** |
+| **Aggregate All `336` Items** | `267 / 336` (`79.46%`) | — | `278`–`279 / 336` (`82.7`–`83.0%`) | **`286 / 336` (`85.12%`) / `287 / 336` (`85.42%`)** | **`+5.65` to `+5.95 pp` over `Stock T=1`, `+2.08` to `+2.38 pp` over `v3`** |
+
+---
+
+## 5. Dual-Format Open-Source Release, Pod Cleanup & Budget Ledger (`2026-12-01 20:02 PST`)
+
+* **Public Repository (`https://github.com/jasontitus/loopedqwen-next`, MIT):** Supports **both** loading and inverse roundtrip exporting of `looped-qwen4-exp-v1` (`SFT-v2` / `SFT-v2.1` / `ckpt_merged_v1`) and [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (`version: 3` / `ckpt_merged_v3`) bit-for-bit (`14/14` `pytest`) across PyTorch, 2-GPU cached decode, `vLLM 0.34.0` (`556.6 tok/s` H200), `Strata`, and `scripts/export_mlx_serve_loop.py`.
+* **Zero Active Pods (`GET 404` / `GONE` Confirmed):** `0p3yo610l5puyy`, `85zw89ydy60rgy`, `kntkg85j6phbuu`, preflight pods, and `zo2505aa4gd6ih` (`1× H200`) all confirmed deleted via `HTTP 204` + `GET 404`; `0` `qwen4next` pods active.
+* **Phase 4 (Option 2 Continual Merge `v3.1` + `Direct` + `24k` Gate-2) Spend:** **`\$16.99`** (`\$12.19` Blackwell merge+Direct + `\$1.27` preflight + `\$3.53` `40m @ \$5.29/h` H200 Gate-2, **`\$1.51` under the `\$18.50` ceiling**; cumulative project total `\$148.08`).
+* **Exported `mlx-serve` Sidecar Bundles (`/Volumes/Mover/model-work/loopedqwen-next/runs/mlx_serve_export/`):**
+  * **`merged_v31_t2`** (`131.8 MB` BF16, `515` tensors — **recommended all-purpose `<think>` + `Direct` bundle**) and **`merged_v31_t3`** (`157.1 MB` BF16, `829` tensors), exported from `/Volumes/Mover/model-work/loopedqwen-next/runs/option2_merge_v31/merged_checkpoints/ckpt_merged_v3.safetensors`.
+  * **`sft_v21_ckpt_0024_t3`** (**recommended hard `Direct` competitive-coding specialist**, `61.54%` `Direct52`), `sft_v2_ckpt_0020_t3`, `sft_v2_ckpt_0020_t3_cd15_first`, and `sft_v1_ckpt_0025_t3`.
