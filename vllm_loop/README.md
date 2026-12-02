@@ -22,13 +22,12 @@ This downloads the lightweight `R5-A@300` adapter + `vllm_loop` bundle (`~250 MB
 ## Manual Install & `vllm serve` Command
 
 ```bash
-# 1. Download R5-A@300 adapter (~250 MB archive) & register plugin:
-mkdir -p ~/.dsv41-loop
-curl -fL https://github.com/jasontitus/dsv41-loop-eval/releases/latest/download/dsv41-loop-adapter-r5a-000300.tar.gz | tar xz -C ~/.dsv41-loop
+# 1. Download R5-A@300 adapter from Hugging Face & register plugin:
+hf download sliderforthewin/Looped-DeepSeek-V4.1-Flash --local-dir ~/.dsv41-loop/Looped-DeepSeek-V4.1-Flash
 pip install --no-build-isolation --no-deps -e ./vllm_loop
 
 # 2. Serve on 4x >=94 GB GPUs (or set --tensor-parallel-size 8 on 8x 80 GB H100s):
-DSV41_LOOP_DIR=~/.dsv41-loop/adapters/r5a-000300 \
+DSV41_LOOP_DIR=~/.dsv41-loop/Looped-DeepSeek-V4.1-Flash \
 DSV41_LOOP_DEPTH=2 \
 DSV41_LOOP_CD_OMEGA=0.0 \
 vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1017 \

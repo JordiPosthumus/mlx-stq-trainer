@@ -1,6 +1,6 @@
 # DeepSeek-V4.1 Looped Reasoning (`R5-A@300`) — 1-Command Installer & Eval Kit
 
-Drop-in recurrent depth (`35.4M` params, `~135 MiB` FP32 / `~71 MB` BF16, `0.0064%` of `552B`, looping 12 middle layers `L24–35` with coda `L36–39`) for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** across two open-source engines:
+Drop-in recurrent depth (`35.4M` params, `~135 MiB` FP32 / `~71 MB` BF16, `0.0064%` of `552B`, looping 12 middle layers `L24–35` with coda `L36–39` — weights on Hugging Face at **[`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)**) for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** across two open-source engines:
 - **Apple Silicon Macs (`64 GB+` recommended, or an adventurous `48 GB` Mac — `macOS 26.2+`)** — powered by **[`sushi`](https://github.com/beamivalice/sushi)** (`STQ-1.75bpw` & `STQ-2.7bpw` packs by `beamster`, streaming routed experts + Engram tables from NVMe SSD; see [`beamivalice/sushi#280`](https://github.com/beamivalice/sushi/pull/280)).
 - **NVIDIA CUDA (`4× >=94 GB` GPUs like `RTX PRO 6000 96GB` / `H100 NVL` / `H200`, `8× 80 GB H100`, or Merged `DGX Sparks`)** — powered by **[`vLLM`](https://github.com/vllm-project/vllm)** (`>= 0.34.1rc1` nightly, `MXFP4` MoE + `FP8` MLA KV cache) via our zero-fork `dsv41_loop` plugin.
 
