@@ -11,6 +11,7 @@ Evaluated across two `4× NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB ×
 | Arm | Host & Hardware | `all33` (`33`) | `smoke4` (`4`) | `lcb_v6_20` (`20`) | `R13` Hard (`13`) | Mean Tok *(Passed Tok)* | `1-Seq` / Batch `tok/s` | Batch Wall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **Stock `1.75-bpw` STQ (`T=1`)** | `MacStudio-2` *(M1 Ultra 128GB, `sushi`)* | `19/33` (`57.6%`) | `1/4` (`25.0%`) | `15/20` (`75.0%`) | `4/13` (`30.8%`) | `~20,500` | `14–18` / — | — |
+| **`R5-A@250` `1.75-bpw` STQ `loop=2 + LoopCD` (`ω=0.3`)** | `M5 Max` *(128GB MacBook Pro, `sushi`)* | **`25/33` (`75.8%`)** | **`4/4` (`100.0%`)** | **`15/20` (`75.0%`)** | **`7/13` (`53.8%`)** | **`17,324`** | `~22–24` / — | — |
 | **Stock Full-Precision (`T=1`)** | `api.deepinfra.com` *(`MXFP4/BF16`)* | `25/33` (`75.8%`) | `4/4` (`100.0%`) | `15/20` (`75.0%`) | `8/13` (`61.5%`) | `16,979` | `~105` / — | — |
 | **`R5-A@300` FP `loop=2` (`ω=0`)** | `pfz3vkdy4d7zfq` *(`4× RTX PRO 6000`)* | **`28/33` (`84.8%`)** | **`4/4` (`100.0%`)** | **`16/20` (`80.0%`)** | **`11/13` (`84.6%`)** | **`12,436`** *(`10,270`)* | **`10.0`** / **`126.1`** | **`54.2m`** |
 | **`R5-A@300` FP `loop=2 + LoopCD` (`ω=0.3`)** | `pfz3vkdy4d7zfq` *(`4× RTX PRO 6000`)* | **`27/33` (`81.8%`)** | **`4/4` (`100.0%`)** | **`16/20` (`80.0%`)** | **`9/13` (`69.2%`)** | **`11,953`** *(**`8,898`**)* | `9.1` / `~95` | `~96.5m` *(2 waves)* |
@@ -22,8 +23,8 @@ Evaluated across two `4× NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB ×
 2. **`loop=2` (`ω=0`) Pareto-Dominates `loop=1` in Both Accuracy (`+9.1 pp`) and Net Compute per Question (`~5%` Fewer Layer-Passes):**
    - `loop=2` runs `52` layer-passes per token vs. `40` (`L24–35` run twice, `+30%` layers) while generating `0.732×` as many tokens (`12,436` vs. `16,979`), yielding `0.732 × 1.30 = 0.95×` total layer-passes per question (finishing all 33 concurrent problems in `54.2 min` at `126.1` batch `tok/s`).
    - On Hard `R13`, `loop=2` jumped **`+23.1 pp` (`8/13 → 11/13`) with zero losses** against Stock FP (`+3770`, `+arc194_b`, `+abc389_g`).
-3. **Zero-Shot Cross-Precision Rescue on `1.75-bpw` STQ (`sushi`, Apple Silicon):**
-   - While `R4-B'@200` (trained on `1.75-bpw` STQ) lifted `all33` to `22/33` (`66.7%` strict / `69.7%` lenient), `R5-A` (trained purely on cloud `MXFP4`) transferred zero-shot to `1.75-bpw` STQ and — with **`LoopCD (ω=0.3)`** — cured both `arc196_b` (`14,063`t) and `arc193_b` (`28,594`t) cap-spins to sweep **`smoke4` `4/4` (`100%`, `21,486` mean tokens)** on an M5 Max laptop (`~24 tok/s`, `\$0`).
+3. **Zero-Shot Cross-Precision Rescue on `1.75-bpw` STQ (`sushi`, Apple Silicon) — Exact `all33` Parity With Stock Cloud Full Precision (`75.8%`):**
+   - While `R4-B'@200` (trained on `1.75-bpw` STQ) lifted `all33` to `22/33` (`66.7%` strict / `69.7%` lenient), `R5-A@250` (trained purely on cloud `MXFP4`) transferred zero-shot to `1.75-bpw` STQ and — with **`LoopCD (ω=0.3)`** — jumped **`+18.2 pp` across `all33` (`19/33 → 25/33`, `57.6% → 75.8%`, `17,324` mean tokens)**, matching **Stock Cloud Full Precision (`25/33 = 75.8%`)** across the full 33-problem benchmark (`smoke4`: **`4/4` `100%`**, `lcb_v6_20`: **`15/20` `75.0%`**, `R13`: **`7/13` `53.8%` vs `4/13` `30.8%`**) on an M5 Max laptop (`~24 tok/s`, `\$0`).
 
 ---
 
