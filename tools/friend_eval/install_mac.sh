@@ -47,6 +47,7 @@ INSTALL_DIR="${INSTALL_DIR:-$HOME/.dsv41-loop}"
 BIN_LINK_DIR="${BIN_LINK_DIR:-$HOME/.local/bin}"
 KIT_URL="https://github.com/jasontitus/dsv41-loop-eval/releases/latest/download/dsv41-loop-friend-eval-kit.tar.gz"
 RAW_EVAL_URL="https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/run_friend_eval"
+RAW_GRADER_URL="https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/bench_data/lcb_eval.py"
 
 has_pack_files() {
   local d="$1"
@@ -143,12 +144,17 @@ if [ ! -f "$KIT_ROOT/adapters/r5a-000300/loop.json" ]; then
 fi
 xattr -dr com.apple.quarantine "$KIT_ROOT/bin/darwin-arm64" 2>/dev/null || true
 
-# Keep bundled run_friend_eval synced with latest main script improvements
+# Keep bundled run_friend_eval and lcb_eval.py synced with latest main script improvements
 if curl -fsSL "$RAW_EVAL_URL" -o "$KIT_ROOT/run_friend_eval.tmp" 2>/dev/null && [ -s "$KIT_ROOT/run_friend_eval.tmp" ]; then
   mv "$KIT_ROOT/run_friend_eval.tmp" "$KIT_ROOT/run_friend_eval"
   chmod +x "$KIT_ROOT/run_friend_eval"
 else
   rm -f "$KIT_ROOT/run_friend_eval.tmp"
+fi
+if [ -d "$KIT_ROOT/bench_data" ] && curl -fsSL "$RAW_GRADER_URL" -o "$KIT_ROOT/bench_data/lcb_eval.py.tmp" 2>/dev/null && [ -s "$KIT_ROOT/bench_data/lcb_eval.py.tmp" ]; then
+  mv "$KIT_ROOT/bench_data/lcb_eval.py.tmp" "$KIT_ROOT/bench_data/lcb_eval.py"
+else
+  rm -f "$KIT_ROOT/bench_data/lcb_eval.py.tmp"
 fi
 
 SBIN_CHECK="${SUSHI_BIN:-$KIT_ROOT/bin/darwin-arm64/sushi/sushi}"

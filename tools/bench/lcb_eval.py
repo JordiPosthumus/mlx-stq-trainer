@@ -79,8 +79,43 @@ def decode_lcb_tests(item: dict) -> list[dict]:
     return tests
 
 
+_FLOAT_TOKEN_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d*[eE][+-]?\d+)$")
+
+
 def _norm_stdout(s: str) -> list[str]:
     return [line.strip() for line in s.strip().splitlines() if line.strip()]
+
+
+def _stdout_matches(got_s: str, exp_s: str, tol: float = 1e-6) -> bool:
+    """Match normalized stdout lines, allowing standard LiveCodeBench float tolerance (1e-6 rel/abs)
+    ONLY on tokens where the reference output is formatted as a floating-point number (so large integers
+    like 10**18 + 1 never collide with 10**18 under IEEE-754 float64 rounding)."""
+    got_lines = _norm_stdout(got_s)
+    exp_lines = _norm_stdout(exp_s)
+    if got_lines == exp_lines:
+        return True
+    if len(got_lines) != len(exp_lines):
+        return False
+    import math
+    for gl, el in zip(got_lines, exp_lines):
+        if gl == el:
+            continue
+        gtoks = gl.split()
+        etoks = el.split()
+        if len(gtoks) != len(etoks):
+            return False
+        for gt, et in zip(gtoks, etoks):
+            if gt == et:
+                continue
+            if not _FLOAT_TOKEN_RE.match(et):
+                return False
+            try:
+                gv, ev = float(gt), float(et)
+            except ValueError:
+                return False
+            if not (math.isfinite(gv) and math.isfinite(ev) and math.isclose(gv, ev, rel_tol=tol, abs_tol=tol)):
+                return False
+    return True
 
 
 def lenient_code(reasoning: str) -> Optional[str]:
@@ -117,15 +152,21 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
         fn_name = meta.get("func_name")
         if not fn_name:
             return False
-        runner = (LCB_IMPORTS + code + "\n\n" + "import json as _json, sys as _sys\n"
+        runner = (LCB_IMPORTS + code + "\n\n" + "import json as _json, math as _math, sys as _sys\n"
+                  + "def _eq(g, e):\n"
+                  + "    if isinstance(g, tuple): g = list(g)\n"
+                  + "    if isinstance(e, float) and isinstance(g, (int, float)) and not isinstance(g, bool):\n"
+                  + "        return _math.isfinite(g) and _math.isclose(float(g), e, rel_tol=1e-5, abs_tol=1e-5)\n"
+                  + "    if isinstance(e, list) and isinstance(g, list) and len(e) == len(g):\n"
+                  + "        return all(_eq(x, y) for x, y in zip(g, e))\n"
+                  + "    return type(g) is type(e) and g == e if isinstance(e, bool) else g == e\n"
                   + "_cases = _json.loads(_sys.stdin.read())\n"
                   + "_sol = Solution() if 'Solution' in globals() else None\n"
                   + f"_fn = getattr(_sol, {fn_name!r}, globals().get({fn_name!r}))\n"
                   + "assert _fn is not None\n" + "for _tc in _cases:\n"
                   + "    _args = [_json.loads(_l) for _l in _tc['input'].splitlines() if _l.strip()]\n"
                   + "    _exp = _json.loads(_tc['output'])\n" + "    _got = _fn(*_args)\n"
-                  + "    if isinstance(_got, tuple): _got = list(_got)\n"
-                  + "    assert _got == _exp, f'{_got!r} != {_exp!r}'\n")
+                  + "    assert _eq(_got, _exp), f'{_got!r} != {_exp!r}'\n")
         try:
             proc = _run([sys.executable, "-c", runner], input=json.dumps(tests), capture_output=True, text=True,
                         timeout=timeout_s)
@@ -144,7 +185,7 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
                 return False
             proc = _run([sys.executable, script_path], input=tc["input"], capture_output=True, text=True,
                         timeout=min(per_case_to, rem))
-            if proc.returncode != 0 or _norm_stdout(proc.stdout) != _norm_stdout(tc["output"]):
+            if proc.returncode != 0 or not _stdout_matches(proc.stdout, tc["output"]):
                 return False
         return True
     except Exception:
