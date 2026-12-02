@@ -582,7 +582,15 @@ class MXFP4LayerWeights:
 class MXFP4PrefixWeights:
     """Official `deepseek-ai/DeepSeek-V4.1-Flash-1017` prefix/spec layer weights (e.g. frozen spec layer 20)."""
 
-    def __init__(self, index: _SafetensorIndex, layer: int, config: dict, *, pin_gpu: bool = False):
+    def __init__(
+        self,
+        index: _SafetensorIndex,
+        layer: int,
+        config: dict,
+        *,
+        pin_gpu: bool = False,
+        engram_modules: dict[str, mx.array] | None = None,
+    ):
         self.base = MXFP4LayerWeights(index, layer, config, pin_gpu=pin_gpu)
         self.layer = int(layer)
         self.config = config
@@ -600,9 +608,14 @@ class MXFP4PrefixWeights:
                 self.idx_k_norm = index.read_f32(f"{p}.attn.indexer.k_norm.weight")
         self.engram = layer in config.get("engram_layer_ids", ())
         if self.engram:
-            self.eng_wkv = index.read_linear(f"{p}.engram.wkv")
-            self.eng_q = index.read_f32(f"{p}.engram.q_weight")
-            self.eng_k = index.read_f32(f"{p}.engram.k_weight")
+            if engram_modules is not None and f"{p}.engram.wkv.weight" in engram_modules:
+                self.eng_wkv = DenseLinear(engram_modules[f"{p}.engram.wkv.weight"])
+                self.eng_q = engram_modules[f"{p}.engram.q_weight"].astype(mx.float32)
+                self.eng_k = engram_modules[f"{p}.engram.k_weight"].astype(mx.float32)
+            else:
+                self.eng_wkv = index.read_linear(f"{p}.engram.wkv")
+                self.eng_q = index.read_f32(f"{p}.engram.q_weight")
+                self.eng_k = index.read_f32(f"{p}.engram.k_weight")
 
 
 def is_mxfp4_checkpoint(pack_dir: str | Path) -> bool:
