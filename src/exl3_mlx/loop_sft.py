@@ -197,7 +197,8 @@ class LoopSFT:
         self.none = {L: {} for L in model.layers}
         model.control = bool(cfg.control)
         if model.loop is None:
-            model.set_loop(model.new_loop())
+            sites = tuple(s.strip() for s in cfg.targets.split(",") if s.strip()) if cfg.targets else LP.block.SITES
+            model.set_loop(model.new_loop(sites=sites))
         self.opt = T.new_opt(LP.loop_to_tensors(model.loop))
         self.step = 0
         self.stop_id = getattr(model, "stop_id", None)

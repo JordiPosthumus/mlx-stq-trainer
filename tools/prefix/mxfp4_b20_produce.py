@@ -121,6 +121,11 @@ def main() -> None:
     ap.add_argument("--stop-floor-gb", type=float, default=25.0)
     ap.add_argument("--run-id", default="mxfp4-b20")
     ap.add_argument("--mlx-cache-limit-gb", type=float, default=16.0)
+    ap.add_argument(
+        "--stream-layers",
+        action="store_true",
+        help="Stream 1 prefix layer at a time (~8 GB) instead of pinning all 20 layers (~145 GB; auto on <220 GB Macs)",
+    )
     a = ap.parse_args()
 
     mx.set_cache_limit(int(a.mlx_cache_limit_gb) << 30)
@@ -163,11 +168,11 @@ def main() -> None:
                      for f in sorted(z.files)]
 
     # Skip already-valid cached entries
+    from exl3_mlx.prefix.writer import entry_name
+
     todo = []
     skipped = 0
     for k, toks in row_items:
-        target = writer.dir / writer._entry_name(toks) if hasattr(writer, "_entry_name") else None
-        from exl3_mlx.prefix.writer import entry_name
         if writer._valid(writer.dir / entry_name(toks), toks):
             skipped += 1
         else:
@@ -196,16 +201,21 @@ def main() -> None:
     if cur:
         groups.append(cur)
 
-    # Preload ALL 20 prefix layers? 20 x 7.2 GB = 144 GB — fits effortlessly in 512 GB M3 Ultra RAM!
-    # Pin all 20 layers once so every group runs at pure GPU speed without re-reading disk!
-    t_load = time.perf_counter()
-    print(f"[b20] loading layers 0..{a.boundary - 1} into unified RAM (~145 GB)...", flush=True)
-    prefix_weights = [
-        qmm_moe.MXFP4PrefixWeights(st_idx, L, cfg, pin_gpu=True, engram_modules=engram_mods)
-        for L in range(a.boundary)
-    ]
-    st_idx.close_all()
-    print(f"[b20] all {a.boundary} prefix layers resident in {time.perf_counter() - t_load:.1f}s!", flush=True)
+    # Auto-detect whether unified RAM holds all 20 prefix layers (~145 GB) or should stream 1 layer at a time
+    ram_gb = mx.metal.device_info().get("memory_size", 512 << 30) / (1 << 30) if mx.metal.is_available() else 512.0
+    stream_layers = bool(a.stream_layers or ram_gb < 220.0)
+    prefix_weights = None
+    if not stream_layers:
+        t_load = time.perf_counter()
+        print(f"[b20] loading layers 0..{a.boundary - 1} into unified RAM (~145 GB on {ram_gb:.0f} GB host)...", flush=True)
+        prefix_weights = [
+            qmm_moe.MXFP4PrefixWeights(st_idx, L, cfg, pin_gpu=True, engram_modules=engram_mods)
+            for L in range(a.boundary)
+        ]
+        st_idx.close_all()
+        print(f"[b20] all {a.boundary} prefix layers resident in {time.perf_counter() - t_load:.1f}s!", flush=True)
+    else:
+        print(f"[b20] streaming mode active ({ram_gb:.0f} GB RAM): loading 1 prefix layer (~8 GB) at a time.", flush=True)
 
     t_start = time.perf_counter()
     done_rows = 0
@@ -244,7 +254,11 @@ def main() -> None:
             sts.append(st)
 
         for L in range(a.boundary):
-            W = prefix_weights[L]
+            W = (
+                prefix_weights[L]
+                if prefix_weights is not None
+                else qmm_moe.MXFP4PrefixWeights(st_idx, L, cfg, pin_gpu=True, engram_modules=engram_mods)
+            )
             eng = (
                 [engram_rows_for(sidecars[r], L, hashes[r], cfg) for r in range(len(grp))]
                 if W.engram
@@ -252,6 +266,10 @@ def main() -> None:
             )
             hs, pres, _ = prefix_layer_group(W, hs, pres, sts, eng)
             mx.eval(*hs, *pres)
+            if prefix_weights is None:
+                del W
+                qmm_moe.clear_qmm_cache()
+                mx.clear_cache()
 
         for r, (k, t) in enumerate(grp):
             state = MlxPrefixProducer.entry_state(hs[r], pres[r], sts[r])
