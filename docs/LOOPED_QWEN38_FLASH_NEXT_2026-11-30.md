@@ -1,6 +1,6 @@
 # Looped `Qwen3.8-Flash-Next` (`qwen4_exp`) Architecture, Forensic Post-Mortem, Option A + Option B SFT-v2 Breakthrough & Engineering Report (2026-12-01)
 
-This document records the architecture, on-policy training trace provenance, **222-item Stock `T=1` Hard Benchmark Baselines**, **Phase 1 post-mortem**, and **Phase 2 Option A + Option B (`SFT-v2`) baseline-matched (`max_tokens=4,096`) breakthrough** (surpassing `Stock T=1` at **`59.62%` vs `55.77%`** while cutting completion tokens by **`-53.5%`**, eliminating 100% of subword glitches, and increasing true recurrent state carry **`10.3×`**) for **Looped `Qwen/Qwen3.8-Flash-Next-FP8`** (`180B` total / `~6B` active + `51.2B` 3-gram PLE, `model_type: qwen4_exp`), companion to [`docs/LOOP_PROGRESS_2026-11-30.md`](LOOP_PROGRESS_2026-11-30.md) and [`docs/CUDA_MXFP4_TRAINING_ACCELERATION.md`](CUDA_MXFP4_TRAINING_ACCELERATION.md). Full implementation and `results/final_paired_scorecards_2026-12-01.json` live in `jasontitus/loopedqwen-next` (`/Volumes/Mover/model-work/loopedqwen-next`).
+This document records the architecture, on-policy training trace provenance, **222-item Stock `T=1` Hard Benchmark Baselines**, **Phase 1 post-mortem**, and **Phase 2 Option A + Option B (`SFT-v2`) baseline-matched (`max_tokens=4,096`) breakthrough** (surpassing `Stock T=1` at **`59.62%` vs `55.77%`** while cutting completion tokens by **`-53.5%`**, eliminating 100% of subword glitches, and increasing true recurrent state carry **`10.3×`**) for **Looped `Qwen/Qwen3.8-Flash-Next-FP8`** (`180B` total / `~6B` active + `51.2B` 3-gram PLE, `model_type: qwen4_exp`), companion to [`docs/LOOP_PROGRESS_2026-11-30.md`](LOOP_PROGRESS_2026-11-30.md) and [`docs/CUDA_MXFP4_TRAINING_ACCELERATION.md`](CUDA_MXFP4_TRAINING_ACCELERATION.md). Full implementation and `results/final_paired_scorecards_2026-12-01.json` live in [`jasontitus/loopedqwen-next`](https://github.com/jasontitus/loopedqwen-next).
 
 ---
 
@@ -29,7 +29,7 @@ This document records the architecture, on-policy training trace provenance, **2
 
 ## 3. Baseline-Matched `LCB v6 Medium Direct52` Scorecards (`max_tokens = 4,096`, `n = 52`)
 
-Evaluated on `2x NVIDIA H100 80GB HBM3` (`0p3yo610l5puyy` @ `\$8.78/h`, `B=52` single-batch chunked prefill + zero-sync decode) at **exact `max_tokens = 4,096, temperature = 0.0` parity** with DeepInfra `Stock T=1` (`29/52 = 55.77%`, reused directly at `\$0` extra baseline cost):
+Evaluated on `2x NVIDIA H100 80GB HBM3` (`\$8.78/h`, `B=52` single-batch chunked prefill + zero-sync decode) at **exact `max_tokens = 4,096, temperature = 0.0` parity** with DeepInfra `Stock T=1` (`29/52 = 55.77%`, reused directly at `\$0` extra baseline cost):
 
 | Phase / Checkpoint | Arm (`max_tok=4,096`) | Depth & LoopCD | Pass / Total | Acc | $\Delta$ vs `Stock T=1` | Wins / Losses | Mean / Median Tok | Cap Hits | Glitch / Prose Hits | Wall Time (`tok/s`) | Arm Cost |
 |---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|
@@ -62,8 +62,8 @@ Starting from [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/al
 ## 5. Dual-Format Open-Source Release, Pod Cleanup & Budget Ledger (`2026-12-01 20:02 PST`)
 
 * **Public Repository (`https://github.com/jasontitus/loopedqwen-next`, MIT):** Supports **both** loading and inverse roundtrip exporting of `looped-qwen4-exp-v1` (`SFT-v2` / `SFT-v2.1` / `ckpt_merged_v1`) and [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (`version: 3` / `ckpt_merged_v3`) bit-for-bit (`14/14` `pytest`) across PyTorch, 2-GPU cached decode, `vLLM 0.34.0` (`556.6 tok/s` H200), `Strata`, and `scripts/export_mlx_serve_loop.py`.
-* **Zero Active Pods (`GET 404` / `GONE` Confirmed):** `0p3yo610l5puyy`, `85zw89ydy60rgy`, `kntkg85j6phbuu`, preflight pods, and `zo2505aa4gd6ih` (`1× H200`) all confirmed deleted via `HTTP 204` + `GET 404`; `0` `qwen4next` pods active.
+* **Zero Active Pods (`GET 404` / `GONE` Confirmed):** All training and evaluation cloud pods confirmed deleted via `HTTP 204` + `GET 404`; `0` `qwen4next` pods active.
 * **Phase 4 (Option 2 Continual Merge `v3.1` + `Direct` + `24k` Gate-2) Spend:** **`\$16.99`** (`\$12.19` Blackwell merge+Direct + `\$1.27` preflight + `\$3.53` `40m @ \$5.29/h` H200 Gate-2, **`\$1.51` under the `\$18.50` ceiling**; cumulative project total `\$148.08`).
-* **Exported `mlx-serve` Sidecar Bundles (`/Volumes/Mover/model-work/loopedqwen-next/runs/mlx_serve_export/`):**
-  * **`merged_v31_t2`** (`131.8 MB` BF16, `515` tensors — **recommended all-purpose `<think>` + `Direct` bundle**) and **`merged_v31_t3`** (`157.1 MB` BF16, `829` tensors), exported from `/Volumes/Mover/model-work/loopedqwen-next/runs/option2_merge_v31/merged_checkpoints/ckpt_merged_v3.safetensors`.
+* **Exported `mlx-serve` Sidecar Bundles (`runs/mlx_serve_export/`, published on [`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next)):**
+  * **`merged_v31_t2`** (`131.8 MB` BF16, `515` tensors — **recommended all-purpose `<think>` + `Direct` bundle**) and **`merged_v31_t3`** (`157.1 MB` BF16, `829` tensors), exported from `ckpt_merged_v3.safetensors`.
   * **`sft_v21_ckpt_0024_t3`** (**recommended hard `Direct` competitive-coding specialist**, `61.54%` `Direct52`), `sft_v2_ckpt_0020_t3`, `sft_v2_ckpt_0020_t3_cd15_first`, and `sft_v1_ckpt_0025_t3`.
