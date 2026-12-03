@@ -60,7 +60,7 @@ TARGET_SITE = {v: k for k, v in T.TARGET_OF.items()}
 
 
 # ---------------------------------------------------------------------------------------------------------------- arms
-LOOP_KINDS = ("loop", "loop0", "loopanc", "loopcd")
+LOOP_KINDS = ("loop", "loop0", "loopanc", "loopcd", "loopctl")
 
 
 def parse_arm(text):
@@ -71,7 +71,7 @@ def parse_arm(text):
     if kind == "base":
         return {"name": name, "kind": "base"}
     usage = (f"--arm {text!r}: base | adapter:<dir> | loop:<ckpt dir>[@T] | loop0:<ckpt dir>[@T] | "
-             "loopanc:<ckpt dir>[@T] | loopcd:<ckpt dir>@T:<omega>[:first|prev]")
+             "loopanc:<ckpt dir>[@T] | loopctl:<ckpt dir> | loopcd:<ckpt dir>@T:<omega>[:first|prev]")
     if kind not in ("adapter",) + LOOP_KINDS or not rest:
         raise SystemExit(usage)
     path, _, depth = rest.partition("@")
@@ -261,7 +261,9 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
             model.spec = spec
             model.set_loop(loop)
             lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
-            model.control = bool(lcfg.get("training", {}).get("cfg", {}).get("control", False))
+            model.control = bool(lcfg.get("training", {}).get("cfg", {}).get("control", False)) or (
+                arm["kind"] == "loopctl"
+            )
             if arm["kind"] in ("loop0", "loopanc"):
                 if model.control:
                     raise SystemExit(f"arm {arm['name']}: {arm['kind']} of a --control checkpoint is meaningless "

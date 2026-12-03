@@ -17,6 +17,11 @@ Environment variables:
     DSV41_LOOP_CD_REF       LoopCD reference pass: "prev" (default) or "first".
     DSV41_LOOP_ANCHOR_ONLY  "1" to run `anchor_only_loop` (zero `gs` and `a[:D]`,
                             matching `exl3_mlx.loop.anchor_only_loop` op-for-op).
+    DSV41_LOOP_CONTROL_T1   "1" to force `depth=1` and `control=True` (1-pass 40-layer
+                            same-LoRA ablation: `core_lora` + `coda_lora` ON, `entry`
+                            bypassed, without editing `loop.json`).
+    DSV41_LOOP_DISABLE_LORA "1" to keep `core_lora` and `coda_lora` inactive (e.g.
+                            pure stock `depth=1` or entry-only ablation at `depth>1`).
 """
 
 from __future__ import annotations
@@ -56,13 +61,29 @@ class LoopRuntimeConfig:
     cd_omega: float
     cd_ref: str
     anchor_only: bool
+    control_t1: bool = False
+    disable_lora: bool = False
 
     @classmethod
     def from_env(cls) -> LoopRuntimeConfig | None:
         loop_dir = os.environ.get("DSV41_LOOP_DIR", "").strip()
         if not loop_dir:
             return None
-        depth = int(os.environ.get("DSV41_LOOP_DEPTH", "1"))
+        control_t1 = os.environ.get("DSV41_LOOP_CONTROL_T1", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        disable_lora = os.environ.get("DSV41_LOOP_DISABLE_LORA", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if control_t1 and disable_lora:
+            raise ValueError(
+                "DSV41_LOOP_CONTROL_T1=1 and DSV41_LOOP_DISABLE_LORA=1 are mutually exclusive"
+            )
+        depth = 1 if control_t1 else int(os.environ.get("DSV41_LOOP_DEPTH", "1"))
         if depth < 1:
             raise ValueError(f"DSV41_LOOP_DEPTH must be >= 1, got {depth}")
         zero = os.environ.get("DSV41_LOOP_ZERO", "0").strip().lower() in ("1", "true", "yes")
@@ -82,6 +103,8 @@ class LoopRuntimeConfig:
             cd_omega=cd_omega,
             cd_ref=cd_ref,
             anchor_only=anchor_only,
+            control_t1=control_t1,
+            disable_lora=disable_lora,
         )
 
 
@@ -523,13 +546,15 @@ def run_looped_layers(
                         ew.a,
                         ew.b,
                         zero_short_circuit=False,
+                        delta_rms_match=bundle.delta_rms_match,
                     )
 
-            # P1-3 fix: honor bundle.control at depth=1 (p=0) too!
-            lora_on = (p >= 1) or bundle.control
+            # P1-3 fix: honor bundle.control and cfg.control_t1 at depth=1 (p=0) too!
+            effective_control = (bundle.control or cfg.control_t1) and not cfg.disable_lora
+            lora_on = (not cfg.disable_lora) and ((p >= 1) or effective_control)
             for lid in range(core_start, core_end):
                 _set_layer_swa_pass(model.layers[lid], p)
-                _set_layer_lora_active(model.layers[lid], lora_on)
+                _set_layer_lora_active(model.layers[lid], lora_on and (lid in bundle.core_lora))
 
             p_x, p_res, p_post, p_rmix, p_pre = model._run_layers(
                 range(core_start, core_end),
@@ -572,11 +597,12 @@ def run_looped_layers(
         assert ref is not None
         coda_in = loop_cd(s_curr, ref, cfg.cd_omega)
 
-    # 4. Coda: layers [core_end, end_layer), LoRA active iff T > 1 or control.
-    coda_lora_on = cfg.depth > 1 or bundle.control
+    # 4. Coda: layers [core_end, end_layer), LoRA active iff (T > 1 or control) and not disable_lora.
+    effective_control = (bundle.control or cfg.control_t1) and not cfg.disable_lora
+    coda_lora_on = (not cfg.disable_lora) and (cfg.depth > 1 or effective_control)
     try:
         for lid in range(core_end, end_layer):
-            _set_layer_lora_active(model.layers[lid], coda_lora_on)
+            _set_layer_lora_active(model.layers[lid], coda_lora_on and (lid in bundle.coda_lora))
         return model._run_layers(
             range(core_end, end_layer),
             coda_in,
@@ -613,24 +639,27 @@ def register() -> None:
 
     _REGISTERED = True
     bundle = load_loop_bundle(cfg.loop_dir, zero=cfg.zero)
+    effective_control = (bundle.control or cfg.control_t1) and not cfg.disable_lora
     logger.info(
         "dsv41_loop enabled: dir=%s depth=%d zero=%s cd_omega=%.3f cd_ref=%s "
-        "anchor_only=%s core=[%d,%d) trained_passes=%d scale=%.3f control=%s",
+        "anchor_only=%s control_t1=%s disable_lora=%s core=[%d,%d) trained_passes=%d scale=%.3f control=%s",
         cfg.loop_dir,
         cfg.depth,
         cfg.zero,
         cfg.cd_omega,
         cfg.cd_ref,
         cfg.anchor_only,
+        cfg.control_t1,
+        cfg.disable_lora,
         bundle.core_start,
         bundle.core_end,
         bundle.passes,
         bundle.lora_scale,
-        bundle.control,
+        effective_control,
     )
 
-    # If depth == 1 and not control, model runs bitwise stock; no hooks needed.
-    if cfg.depth == 1 and not bundle.control:
+    # If depth == 1 and not effective_control, model runs bitwise stock; no hooks needed.
+    if cfg.depth == 1 and not effective_control:
         logger.info("dsv41_loop depth=1 (stock mode): skipping model patching for bitwise identity.")
         return
 

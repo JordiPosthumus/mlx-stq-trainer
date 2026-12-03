@@ -127,12 +127,15 @@ def export(src, out, *, base_identity=None, zero=False):
         "lora_scale": scale,
         "lora_round": _lora_round(loop_dir, cfg),
         "control": control,
+        "delta_rms_match": bool(spec.delta_rms_match),
         "zero_gates": {f"p{q}": LP.entry_is_zero(e) for q, e in sorted(loop["entry"].items())},
         "entry_sha256": entry_sha,
         "adapters": parts,
         "entry": cfg.get("entry"),
         "source": training,
     }
+    if spec.coda_lora_layers is not None:
+        meta["coda_lora_layers"] = int(spec.coda_lora_layers)
     (out / "loop.json").write_text(json.dumps(meta, indent=2) + "\n")
     check(out)
     return meta

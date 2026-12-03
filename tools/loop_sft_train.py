@@ -27,6 +27,7 @@ from exl3_mlx import loop_sft as S  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 
 THINK_END_ID = 128822  # '</think>' in the DeepSeek-V4.1 tokenizer (loop_data_build checks it)
+EOS_ID = 1  # '<｜end▁of▁sentence｜>' in the DeepSeek-V4.1 tokenizer
 
 _TARGET_ALIASES = {"shexp_w1": "w1", "shexp_w3": "w3", "shexp_w2": "w2"}
 
@@ -54,7 +55,9 @@ def parse_args(argv=None):
     ap.add_argument("--max-train-passes", type=int, default=3)
     ap.add_argument("--t2-prob", type=float, default=0.65)
     ap.add_argument("--ret-frac", type=float, default=0.25)
-    ap.add_argument("--steps", type=int, default=600)
+    ap.add_argument("--steps", type=int, default=600, help="total cosine-schedule horizon steps")
+    ap.add_argument("--until-step", type=int, default=0,
+                    help="> 0: stop cleanly after reaching this optimizer step (keeps --steps schedule intact for --resume)")
     ap.add_argument("--rows-per-step", type=int, default=2)
     ap.add_argument("--rows-per-pass", type=int, default=2)
     ap.add_argument("--pass-tokens", type=int, default=0,
@@ -74,8 +77,33 @@ def parse_args(argv=None):
     ap.add_argument("--stop-ce-mask-below", type=int, default=0,
                     help="no CE on </think> of a thinking row with fewer reasoning tokens than this")
     ap.add_argument("--stop-id", type=int, default=THINK_END_ID)
+    ap.add_argument("--eos-id", type=int, default=EOS_ID)
+    ap.add_argument("--guard-eos", action="store_true",
+                    help="B': guard EOS as well as </think> inside thinking spans (needs --lam-stop > 0)")
+    ap.add_argument("--kl-stride", type=int, default=0,
+                    help="B': > 0 adds every N-th supervised position to the KL anchor")
+    ap.add_argument("--long-row-tokens", type=int, default=0,
+                    help="B': > 0 caps depth of micro-batches exceeding this token count at --long-row-max-passes")
+    ap.add_argument("--long-row-max-passes", type=int, default=2)
+    ap.add_argument("--long-val-rows", action="append", default=[],
+                    help="B': held-out long rows files (never trained) scored by absolute position bucket")
+    ap.add_argument("--long-val-edges", default="8192,16384,24576")
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--entry-rank", type=int, default=64)
+    ap.add_argument("--coda-lora-layers", type=int, default=None,
+                    help="v4: adapt only the first N coda layers (e.g. 2 -> L36..37, leaving L38..39 frozen base)")
+    ap.add_argument("--sushi-compat", action="store_true",
+                    help="v4 default: stream-matched entry.b init (8.0 / sqrt(entry_rank)) keeping sushi C++ formula")
+    ap.add_argument("--b-init-scale", type=float, default=0.0,
+                    help="explicit entry.b init numerator (std = b_init_scale / sqrt(entry_rank)); --sushi-compat=8.0")
+    ap.add_argument("--delta-rms-match", action="store_true",
+                    help="v4 optional: rms_match(delta, stop_grad(af)) gated by tanh(gm)")
+    ap.add_argument("--freeze-lora-steps", type=int, default=0,
+                    help="v4 Phase A: freeze core_lora & coda_lora for steps 1..N while opening entry channel")
+    ap.add_argument("--anchor-dropout", type=float, default=0.0,
+                    help="v4 Phase B: probability per supervised T>=2 micro-batch of forcing gs_eff=1.0 (force_carry)")
+    ap.add_argument("--warmstart-loop", default="",
+                    help="v4 surgical tune: load core_lora + active coda_lora from existing ckpt/export, fresh entry")
     ap.add_argument("--targets", default="all",
                     help="'all' (8 sites) or comma-separated subset (e.g. wq_a,wkv,wq_b,wo_b,w2)")
     ap.add_argument("--indep-cursors", action="store_true",
@@ -145,19 +173,25 @@ def main(argv=None):
         if why:
             raise SystemExit(f"power preflight refuses: {why}")
     mx.set_cache_limit(int(a.mlx_cache_limit_gb) << 30)
+    _tcg = float(os.environ.get("EXL3_TRAIN_CACHE_GB", "0"))
+    if _tcg > 0:
+        block.set_fast(prefetch=4, lazy_decode=True, expert_f32=False, expert_cache_gb=_tcg, compile=True)
     lo, hi = (int(x) for x in a.core.split("-"))
+    b_init_scale = float(a.b_init_scale) if float(a.b_init_scale) > 0 else (8.0 if a.sushi_compat else 0.0)
     spec = LP.LoopSpec(lo, hi + 1, passes=a.max_train_passes, lora_mode="stem", entry_rank=a.entry_rank,
-                       seed=a.seed + 4242, lora_rank=a.lora_rank)
+                       seed=a.seed + 4242, lora_rank=a.lora_rank, coda_lora_layers=a.coda_lora_layers,
+                       b_init_scale=b_init_scale, delta_rms_match=bool(a.delta_rms_match))
     t0 = time.perf_counter()
     import loop_decontam
-    unclean = [why for why in (loop_decontam.check_receipt(p) for p in a.rows) if why]
+    unclean = [why for why in (loop_decontam.check_receipt(p) for p in a.rows + a.long_val_rows) if why]
     if unclean and not a.allow_undecontaminated:
         raise SystemExit("refusing to train on rows without a passing decontamination receipt (the benchmarks are "
                          "how this run is evaluated):\n  " + "\n  ".join(unclean))
     idx = T.index_entries(*[Path(r) for r in a.entries.split(",")])
     rows, missing = load_rows(a.rows, idx)
-    if missing:
-        raise SystemExit(f"{missing} rows have no cached boundary-20 entry: run the producer on rows.npz first")
+    long_val, lmiss = load_rows(a.long_val_rows, idx) if a.long_val_rows else ([], 0)
+    if missing or lmiss:
+        raise SystemExit(f"{missing + lmiss} rows have no cached boundary-20 entry: run the producer on rows.npz first")
     sup = [r for r in rows if r.get("kind", "sup") == "sup"]
     ret = [r for r in rows if r.get("kind") == "ret"]
     val, sup = sup[:a.val_rows], sup[a.val_rows:]
@@ -170,18 +204,27 @@ def main(argv=None):
                       gate_lr_mult=a.gate_lr_mult,
                       lora_lr=a.lora_lr, wd=a.wd, lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all,
                       kl_window=a.kl_window, kl_topk=a.kl_topk, lam_stop=a.lam_stop,
-                      stop_ce_mask_below=a.stop_ce_mask_below, scale=a.scale, seed=a.seed, control=a.control,
-                      targets=targets_cfg, indep_cursors=a.indep_cursors)
+                      stop_ce_mask_below=a.stop_ce_mask_below, guard_eos=a.guard_eos, kl_stride=a.kl_stride,
+                      long_row_tokens=a.long_row_tokens, long_row_max_passes=a.long_row_max_passes,
+                      scale=a.scale, seed=a.seed, control=a.control,
+                      targets=targets_cfg, indep_cursors=a.indep_cursors,
+                      freeze_lora_steps=a.freeze_lora_steps, anchor_dropout=a.anchor_dropout,
+                      warmstart_loop=a.warmstart_loop)
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
+    if tr.warmstart_info:
+        log({"event": "warmstart", **tr.warmstart_info})
     if a.resume:
         tr.load(a.resume)
         log({"event": "resume", "step": tr.step, "from": a.resume,
              "note": "step lines after this marker supersede earlier lines with the same step"})
     meta = {"args": vars(a), "spec": spec.to_json(), "cfg": S.asdict(cfg), "rows": {"sup": len(sup), "ret": len(ret),
-            "val": len(val), "think": sum(r.get("mode") == "think" for r in sup)},
+            "val": len(val), "long_val": len(long_val), "think": sum(r.get("mode") == "think" for r in sup)},
             "rows_sha256": [T.file_sha256(p) for p in a.rows], "decontam_unclean": unclean,
+            "long_val_rows_sha256": [T.file_sha256(p) for p in a.long_val_rows],
             "prelude": list(model.prelude),
             "core": list(model.core), "coda": list(model.coda),
+            "coda_adapted": sorted(model.loop["coda_lora"]),
+            "warmstart": tr.warmstart_info,
             "trainable": int(sum(v.size for v in LP.loop_to_tensors(model.loop).values())),
             "t_load_s": time.perf_counter() - t0}
     try:
@@ -191,7 +234,8 @@ def main(argv=None):
         meta["env"] = {"error": str(e)}
     (out / ("run.json" if not a.resume else f"run.resume-{tr.step:06d}.json")).write_text(
         json.dumps(meta, indent=1, default=str))
-    log({"event": "start", "step": tr.step, **meta["rows"], "trainable": meta["trainable"]})
+    log({"event": "start", "step": tr.step, **meta["rows"], "trainable": meta["trainable"],
+         "coda_adapted": meta["coda_adapted"]})
     depths = list(range(1, a.max_train_passes + 1))
     if a.time_steps:
         times = []
@@ -205,9 +249,12 @@ def main(argv=None):
         log({"event": "timing", **est})
         return
     probe = probe_rows(val, a.probe_val_rows) if a.probe_val_every > 0 else []
+    long_edges = [int(x) for x in a.long_val_edges.split(",") if x.strip()]
 
     def val_rec(step, rows=None, event="val"):
-        return val_record(model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event)
+        return val_record(model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event,
+                          warmstarted=bool(a.warmstart_loop),
+                          long_rows=long_val if event == "val" else None, long_edges=long_edges)
 
     if val and tr.step == 0:
         log(val_rec(0))
@@ -227,34 +274,47 @@ def main(argv=None):
         elif probe and tr.step % a.probe_val_every == 0:
             log(val_rec(tr.step, probe, "probe_val"))
 
-    tr.run(a.steps, ckpt_every=a.ckpt_every, on_step=on_step)
-    log({"event": "end", "step": tr.step})
+    until = int(a.until_step) if int(a.until_step) > 0 else int(a.steps)
+    if until > int(a.steps):
+        raise SystemExit(f"--until-step {until} > --steps {a.steps}")
+    tr.run(until, ckpt_every=a.ckpt_every, on_step=on_step)
+    log({"event": "end", "step": tr.step, "until": until, "total_steps": a.steps})
 
 
-def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val"):
-    """One val / probe-val log record.
-    - Step 0 (the model at init): T = 1 only. Every depth is the stock model bit for bit at init (zero gates, B = 0
-      LoRA; tests/test_loop.py), so the deeper columns cost ~40 min of a full val and say nothing; T = 1 is the identity
-      check (equal to the pilot's step-0 T = 1 on the same val).
-    - nll_by_T_gates0 (the pre-registered ablation, every gate at 0) is computed at T = 2 only and reported for every
-      T >= 2: with the entries returning the anchor, every pass after the first recomputes the same core output, so it
-      is the same number at every depth (pilot: identical to the last digit).
-    - nll_by_T_anchor / loop_state_gain_by_T (review 2026-11-28): the looped state cut out but the entry's anchor
-      adapter kept (LP.anchor_only_loop), at T = 2. gates0 also removes that adapter, so loop_gain_by_T credits the loop
-      with adapter capacity; loop_state_gain_by_T is what the looped state itself is worth."""
+def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val", *, warmstarted=False,
+               long_rows=None, long_edges=()):
+    """One val / probe-val log record, including v4 Open-Channel diagnostics:
+    nll_t1_control (1-pass same-LoRA), nll_by_T_anchor, state_gain_t2 = NLL(anchor_only) - NLL(T=2),
+    loop_vs_t1_control_t2 = NLL(T=1 control) - NLL(T=2), and entry gate tanh stats (mean|tanh(gs)|, p95, max)."""
     t0 = time.perf_counter()
-    init = step == 0 and event == "val"
+    init = step == 0 and event == "val" and not warmstarted
     run = [1] if init else depths
+    estats = LP.entry_stats(model.loop)
     rec = {"event": event, "step": step, "rows": len(rows),
-           "nll_by_T": S.val_nll(model, rows, run, scale, batch_tokens=pass_tokens)}
+           "nll_by_T": S.val_nll(model, rows, run, scale, batch_tokens=pass_tokens),
+           "entry": estats}
     loop_ts = [t for t in run if t >= 2]
     if not control and loop_ts:
-        g0 = S.val_nll(model, rows, [2], scale, zero_gates=True, batch_tokens=pass_tokens)[2]
-        rec["nll_by_T_gates0"] = {t: g0 for t in loop_ts}
-        rec["loop_gain_by_T"] = {t: g0 - rec["nll_by_T"][t] for t in loop_ts}
+        t1_ctl = S.val_nll(model, rows, [1], scale, batch_tokens=pass_tokens, control_t1=True)[1]
+        rec["nll_t1_control"] = t1_ctl
+        rec["nll_by_T_gates0"] = {t: t1_ctl for t in loop_ts}
+        rec["loop_gain_by_T"] = {t: t1_ctl - rec["nll_by_T"][t] for t in loop_ts}
         anc = S.val_nll(model, rows, [2], scale, batch_tokens=pass_tokens, ablate=LP.anchor_only_loop)
         rec["nll_by_T_anchor"] = anc
         rec["loop_state_gain_by_T"] = {2: anc[2] - rec["nll_by_T"][2]}
+        rec["state_gain_t2"] = anc[2] - rec["nll_by_T"][2]
+        rec["loop_vs_t1_control_t2"] = t1_ctl - rec["nll_by_T"][2]
+        if "p1" in estats:
+            rec["gs1_tanh_mean_abs"] = estats["p1"]["gs_tanh_mean_abs"]
+            rec["gs1_tanh_p95"] = estats["p1"]["gs_tanh_p95"]
+        if "p2" in estats:
+            rec["gs2_tanh_mean_abs"] = estats["p2"]["gs_tanh_mean_abs"]
+    if long_rows:
+        lt = [1] if init else [2]
+        by = {}
+        rec["long_nll_by_T"] = S.val_nll(model, long_rows, lt, scale, batch_tokens=pass_tokens, pos_edges=long_edges,
+                                         by_pos=by)
+        rec["long_nll_by_pos"] = by
     rec["t_val_s"] = time.perf_counter() - t0
     return rec
 
@@ -264,6 +324,7 @@ def S_model(a, spec, *, sites=block.SITES):
     m.keep_ffn_side = not a.low_mem
     m.keep_attn_side = (not a.low_mem) and (os.environ.get("EXL3_KEEP_ATTN_SIDE", "0") == "1")
     m.stop_id = a.stop_id
+    m.eos_id = a.eos_id
     m.set_loop(m.new_loop(sites=sites))
     return m
 

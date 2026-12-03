@@ -62,6 +62,9 @@ class LoopSpec:
     entry_rank: int = 64
     seed: int = 4242
     lora_rank: int = 16  # stem mode: rank of the core / coda LoRA
+    coda_lora_layers: int | None = None  # None = all coda layers; >= 0 = first N coda layers (rest stay frozen base)
+    b_init_scale: float = 0.0  # 0 = legacy 1e-3; > 0 (e.g. 8.0 for --sushi-compat) -> b std = b_init_scale / sqrt(r)
+    delta_rms_match: bool = False  # True = rms_match(delta, stop_gradient(af)) gated by tanh(gm)
 
     @property
     def core(self):
@@ -77,6 +80,11 @@ class LoopSpec:
             raise ValueError("entry_rank and lora_rank >= 1")
         if not self.core or any(L not in layers for L in self.core):
             raise ValueError(f"core {self.core_start}..{self.core_end - 1} must lie inside the trained layers {layers}")
+        coda = tuple(L for L in layers if L >= self.core_end)
+        if self.coda_lora_layers is not None and not (0 <= int(self.coda_lora_layers) <= len(coda)):
+            raise ValueError(f"coda_lora_layers {self.coda_lora_layers} outside 0..{len(coda)}")
+        if float(self.b_init_scale) < 0.0:
+            raise ValueError(f"b_init_scale {self.b_init_scale} must be >= 0")
         return self
 
     def split(self, layers):
@@ -84,12 +92,24 @@ class LoopSpec:
         return (tuple(L for L in layers if L < self.core_start), self.core,
                 tuple(L for L in layers if L >= self.core_end))
 
+    def coda_adapted(self, coda):
+        coda = tuple(int(L) for L in coda)
+        return coda if self.coda_lora_layers is None else coda[:int(self.coda_lora_layers)]
+
     def to_json(self):
-        return asdict(self)
+        d = asdict(self)
+        if d.get("coda_lora_layers") is None:
+            d.pop("coda_lora_layers", None)
+        if not d.get("b_init_scale"):
+            d.pop("b_init_scale", None)
+        if not d.get("delta_rms_match"):
+            d.pop("delta_rms_match", None)
+        return d
 
     @classmethod
     def from_json(cls, d):
-        keys = ("core_start", "core_end", "passes", "lora_mode", "entry_rank", "seed", "lora_rank")
+        keys = ("core_start", "core_end", "passes", "lora_mode", "entry_rank", "seed", "lora_rank",
+                "coda_lora_layers", "b_init_scale", "delta_rms_match")
         return cls(**{k: d[k] for k in keys if k in d})
 
 
@@ -98,19 +118,24 @@ def _rms(x):
     return mx.sqrt(mx.mean(x * x, axis=-1, keepdims=True) + ENTRY_EPS)
 
 
-def entry_apply(anchor, s, gs, gm, a, b):
-    """Workspace entry per stream: anchor, s [S, hc, D] (bf16) -> [S, hc, D] in anchor's dtype (fp32 inside)."""
-    af, sf = anchor.astype(mx.float32), s.astype(mx.float32)
-    ns, na = sf / _rms(sf), af / _rms(af)
-    s_hat = ns * (_rms(af) / _rms(ns))
-    delta = (mx.concatenate([ns, na], axis=-1) @ a) @ b
-    out = af + mx.tanh(gs) * (s_hat - af) + gm * delta
-    return out.astype(anchor.dtype)
-
-
 def rms_match(src, ref):
     """src with its RMS over the last axis matched to ref's per row (fp32 in, as the caller casts)."""
     return src * (_rms(ref) / _rms(src))
+
+
+def entry_apply(anchor, s, gs, gm, a, b, *, force_carry=False, delta_rms_match=False):
+    """Workspace entry per stream: anchor, s [S, hc, D] (bf16) -> [S, hc, D] in anchor's dtype (fp32 inside).
+    force_carry=True (Anchor-Carry Dropout): overrides gs_eff = 1.0 (x = s_hat + gm_term) while keeping na in [ns, na].
+    delta_rms_match=True: scales delta to ref_af = stop_gradient(af) RMS and bounds gm via tanh(gm)."""
+    af, sf = anchor.astype(mx.float32), s.astype(mx.float32)
+    ref_af = mx.stop_gradient(af) if delta_rms_match else af
+    ns, na = sf / _rms(sf), af / _rms(af)
+    s_hat = ns * (_rms(ref_af) / _rms(ns))
+    delta = (mx.concatenate([ns, na], axis=-1) @ a) @ b
+    gs_eff = 1.0 if force_carry else mx.tanh(gs)
+    gm_term = mx.tanh(gm) * rms_match(delta, ref_af) if delta_rms_match else gm * delta
+    out = af + gs_eff * (s_hat - af) + gm_term
+    return out.astype(anchor.dtype)
 
 
 def loop_cd(final, ref, omega):
@@ -135,24 +160,27 @@ def entry_is_zero(e):
     return not (bool(mx.any(e["gs"] != 0).item()) or bool(mx.any(e["gm"] != 0).item()))
 
 
-def entry_forward(anchor, s, e, *, zero=None, chunk=ENTRY_TOKEN_CHUNK):
-    """Token-chunked entry (every op is per token). zero=True returns the anchor itself (exact identity)."""
-    if zero if zero is not None else entry_is_zero(e):
+def entry_forward(anchor, s, e, *, zero=None, chunk=ENTRY_TOKEN_CHUNK, force_carry=False, delta_rms_match=False):
+    """Token-chunked entry (every op is per token). zero=True returns the anchor itself unless force_carry=True."""
+    if not force_carry and (zero if zero is not None else entry_is_zero(e)):
         return anchor
-    parts = [entry_apply(anchor[c0:c0 + chunk], s[c0:c0 + chunk], e["gs"], e["gm"], e["a"], e["b"])
+    parts = [entry_apply(anchor[c0:c0 + chunk], s[c0:c0 + chunk], e["gs"], e["gm"], e["a"], e["b"],
+                         force_carry=force_carry, delta_rms_match=delta_rms_match)
              for c0 in range(0, anchor.shape[0], chunk)]
     out = mx.concatenate(parts, axis=0)
     mx.eval(out)
     return out
 
 
-def entry_vjp(anchor, s, e, d_out, *, chunk=ENTRY_TOKEN_CHUNK):
+def entry_vjp(anchor, s, e, d_out, *, chunk=ENTRY_TOKEN_CHUNK, force_carry=False, delta_rms_match=False):
     """(d anchor, d s, {name: d param fp32}) of entry_apply given d_out (anchor's dtype), token-chunked; the parameter
     grads are summed over chunks in fp32."""
     da_parts, ds_parts, acc = [], [], None
     for c0 in range(0, anchor.shape[0], chunk):
         prim = [anchor[c0:c0 + chunk], s[c0:c0 + chunk], e["gs"], e["gm"], e["a"], e["b"]]
-        _, g = mx.vjp(lambda a_, s_, gs, gm, A, B: entry_apply(a_, s_, gs, gm, A, B), prim, [d_out[c0:c0 + chunk]])
+        _, g = mx.vjp(lambda a_, s_, gs, gm, A, B: entry_apply(a_, s_, gs, gm, A, B, force_carry=force_carry,
+                                                               delta_rms_match=delta_rms_match),
+                      prim, [d_out[c0:c0 + chunk]])
         mx.eval(*g)
         da_parts.append(g[0])
         ds_parts.append(g[1])
@@ -186,17 +214,28 @@ def init_lora_any(weights, layers, sites, rank, seed):
     return out
 
 
+def _entry_b_std(spec):
+    r = int(spec.entry_rank)
+    scale = float(spec.b_init_scale)
+    if spec.delta_rms_match:
+        return (scale if scale > 0.0 else 1.0) / math.sqrt(r)
+    if scale > 0.0:
+        return scale / math.sqrt(r)
+    return 1e-3
+
+
 def init_loop(spec, lora, hidden, hc_mult=4, *, weights=None, coda=(), sites=block.SITES):
     """Fresh loop parameters from numpy PCG64(spec.seed) (B20's own init draw is untouched): per extra pass q, gs = gm =
-    0 [hc, D], A ~ N(0, 1/(2D)) [2D, r], B ~ N(0, 1e-6) [r, D] (the looped-Qwen v2 entry init).
+    0 [hc, D], A ~ N(0, 1/(2D)) [2D, r], B ~ N(0, _entry_b_std(spec)^2) [r, D].
     separate: each pass q starts as an exact copy of the core layers' LoRA (pass q repeats pass 0 until the gates open).
-    stem: a core LoRA (shared by passes >= 1) and a coda LoRA, spec.lora_rank, B = 0 (needs weights and coda)."""
+    stem: a core LoRA (shared by passes >= 1) and a coda LoRA over spec.coda_adapted(coda), B = 0."""
     g = np.random.default_rng(int(spec.seed))
     r = int(spec.entry_rank)
+    b_std = _entry_b_std(spec)
     entry = {}
     for q in range(1, int(spec.passes)):
         a = (g.standard_normal((2 * hidden, r)) / math.sqrt(2 * hidden)).astype(np.float32)
-        b = (g.standard_normal((r, hidden)) * 1e-3).astype(np.float32)
+        b = (g.standard_normal((r, hidden)) * b_std).astype(np.float32)
         entry[q] = {"gs": mx.zeros((hc_mult, hidden), dtype=mx.float32),
                     "gm": mx.zeros((hc_mult, hidden), dtype=mx.float32), "a": mx.array(a), "b": mx.array(b)}
     loop = {"entry": entry}
@@ -207,7 +246,8 @@ def init_loop(spec, lora, hidden, hc_mult=4, *, weights=None, coda=(), sites=blo
         if weights is None:
             raise ValueError("stem mode needs the layer weights to size its LoRA")
         loop["core_lora"] = init_lora_any(weights, spec.core, sites, int(spec.lora_rank), int(spec.seed) + 1)
-        loop["coda_lora"] = init_lora_any(weights, tuple(coda), sites, int(spec.lora_rank), int(spec.seed) + 2)
+        loop["coda_lora"] = init_lora_any(weights, spec.coda_adapted(coda), sites, int(spec.lora_rank),
+                                          int(spec.seed) + 2)
     return loop
 
 
@@ -286,9 +326,19 @@ def entry_stats(loop):
     out = {}
     for q, e in loop["entry"].items():
         gs, gm = np.array(e["gs"], np.float32), np.array(e["gm"], np.float32)
-        out[f"p{q}"] = {"gs_absmax": float(np.abs(gs).max()), "gs_mean_abs": float(np.abs(gs).mean()),
-                        "gm_absmax": float(np.abs(gm).max()), "gm_mean_abs": float(np.abs(gm).mean()),
-                        "b_norm": float(np.linalg.norm(np.array(e["b"], np.float32)))}
+        th = np.tanh(gs)
+        ath = np.abs(th)
+        out[f"p{q}"] = {
+            "gs_absmax": float(np.abs(gs).max()),
+            "gs_mean_abs": float(np.abs(gs).mean()),
+            "gs_tanh_mean_abs": float(ath.mean()),
+            "gs_tanh_p95": float(np.percentile(ath, 95)),
+            "gs_tanh_max": float(ath.max()),
+            "gs_tanh_signed_mean": float(th.mean()),
+            "gm_absmax": float(np.abs(gm).max()),
+            "gm_mean_abs": float(np.abs(gm).mean()),
+            "b_norm": float(np.linalg.norm(np.array(e["b"], np.float32))),
+        }
     return out
 
 
@@ -300,10 +350,15 @@ def save_loop(directory, spec, loop, *, training=None):
         if not np.isfinite(t).all():
             raise ValueError(f"{k}: loop tensors must be finite")
     sha = T.save_tensors(tensors, d / "loop.safetensors")
+    entry_desc = (
+        "per hc stream: x = a + tanh(gs) * (rms_match(rms_norm(s), a) - a) + tanh(gm) * rms_match(concat[rms_norm(s), "
+        "rms_norm(a)] @ A @ B, stop_grad(a)); pre_lag of every pass = the anchor's"
+        if spec.delta_rms_match else
+        "per hc stream: x = a + tanh(gs) * (rms_match(rms_norm(s), a) - a) + gm * (concat[rms_norm(s), "
+        "rms_norm(a)] @ A @ B); pre_lag of every pass = the anchor's"
+    )
     cfg = {"format": LOOP_FORMAT, "loop_sha256": sha, "spec": spec.to_json(), "training": training or {},
-           "entry": "per hc stream: x = a + tanh(gs) * (rms_match(rms_norm(s), a) - a) + gm * (concat[rms_norm(s), "
-                    "rms_norm(a)] @ A @ B); pre_lag of every pass = the anchor's",
-           "pass_lora": spec.lora_mode}
+           "entry": entry_desc, "pass_lora": spec.lora_mode}
     (d / "loop_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     return cfg
 
@@ -354,33 +409,39 @@ def cosine_lr(step, steps, warmup_frac=0.05, min_ratio=0.1):
     return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * t))
 
 
-def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None, wd_of=None, clip=1.0, b1=0.9,
-                         b2=0.999, eps=1e-8):
+def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None, wd_of=None, frozen_of=None,
+                         step_of=None, clip=1.0, b1=0.9, b2=0.999, eps=1e-8):
     """T.clip_and_adam with a per-key learning rate (lr_of(key)), optional per-group clipping (group_of(key) ->
-    hashable; None = one global norm) and optional decoupled weight decay (wd_of(key), AdamW). Identical arithmetic per
-    group, so one group, a constant lr_of and no decay reproduce T.clip_and_adam bit for bit, and with group_of =
-    is_loop_key the LoRA keys get exactly B20's clipped update (the loop's own gradient never rescales them)."""
+    hashable; None = one global norm), optional decoupled weight decay (wd_of(key), AdamW), and optional frozen_of(key)
+    (keys returning True are skipped completely: excluded from norm clipping, m/v untouched, params bit-identical)."""
     keys = sorted(params)
+    is_froz = (lambda _k: False) if frozen_of is None else frozen_of
+    active_keys = [k for k in keys if not is_froz(k)]
     g = {k: (grads_sum[k] / np.float32(n_div)).astype(np.float32) for k in keys}
-    if not all(np.isfinite(g[k]).all() for k in keys):
+    if not all(np.isfinite(g[k]).all() for k in active_keys):
         raise FloatingPointError("non-finite gradient; optimizer not updated")
     raw = dict(g)
-    total = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in keys))
+    total = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in active_keys))
     grp = (lambda k: None) if group_of is None else group_of
-    scales = {}
+    scales, group_norms = {}, {}
     for gk in sorted({grp(k) for k in keys}, key=str):
-        ks = [k for k in keys if grp(k) == gk]
-        norm = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in ks))
-        scales[gk] = min(clip / (norm + 1e-6), 1.0)
+        ks = [k for k in active_keys if grp(k) == gk]
+        norm = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in ks)) if ks else 0.0
+        group_norms[str(gk)] = norm
+        scales[gk] = min(clip / (norm + 1e-6), 1.0) if ks else 1.0
         if scales[gk] < 1.0:
             for k in ks:
                 g[k] = (g[k] * np.float32(scales[gk])).astype(np.float32)
     scale = scales.get(False, scales.get(None, 1.0))
     t = opt["t"] + 1
-    c2 = np.float32(1) / np.sqrt(np.float32(1) - np.float32(b2) ** np.float32(t))
     new = {}
     for k in keys:
-        c1 = np.float32(lr_of(k)) / (np.float32(1) - np.float32(b1) ** np.float32(t))
+        if is_froz(k):
+            new[k] = params[k].copy()
+            continue
+        tk = int(step_of(k, t)) if step_of is not None else t
+        c2 = np.float32(1) / np.sqrt(np.float32(1) - np.float32(b2) ** np.float32(tk))
+        c1 = np.float32(lr_of(k)) / (np.float32(1) - np.float32(b1) ** np.float32(tk))
         m = opt["m"][k] * np.float32(b1) + np.float32(1 - b1) * g[k]
         v = opt["v"][k] * np.float32(b2) + np.float32(1 - b2) * (g[k] * g[k])
         opt["m"][k], opt["v"][k] = m.astype(np.float32), v.astype(np.float32)
@@ -391,10 +452,13 @@ def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None,
         if not np.isfinite(new[k]).all():
             raise FloatingPointError(f"non-finite updated parameter {k}")
     opt["t"] = t
-    sq = {is_l: math.sqrt(sum(float(np.sum(raw[k] * raw[k], dtype=np.float32)) for k in keys if is_loop_key(k) == is_l))
+    sq = {is_l: math.sqrt(sum(float(np.sum(raw[k] * raw[k], dtype=np.float32)) for k in active_keys
+                              if is_loop_key(k) == is_l))
           for is_l in (False, True)}
     return new, opt, {"grad_norm": total, "clip_scale": scale, "clip_scale_loop": scales.get(True),
-                      "grad_norm_lora": sq[False], "grad_norm_loop": sq[True]}
+                      "grad_norm_lora": sq[False], "grad_norm_loop": sq[True],
+                      "group_grad_norms": group_norms,
+                      "group_clip_scales": {str(k): v for k, v in scales.items()}}
 
 
 # ---------------------------------------------------------------------------------------------------------------- head
@@ -465,7 +529,11 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
                 q_tail = mx.maximum(1.0 - mx.minimum(mx.sum(mx.exp(s_top), axis=-1), 1.0 - 1e-7), 1e-7)
                 klv = mx.sum(kl_top + mx.maximum(p_tail * (mx.log(p_tail) - mx.log(q_tail)), 0.0))
             stv = mx.array(0.0)
-            if sm is not None:
+            if sm is not None and "ids" in stop:
+                lp_s = lg[:, mx.array([int(t) for t in stop["ids"]])] - lse[:, None]
+                gap = mx.maximum(lp_s - stop["ref"][c0:c1], 0.0)
+                stv = mx.sum(gap * gap * sm[:, None])
+            elif sm is not None:
                 lp_s = lg[:, stop["id"]] - lse
                 gap = mx.maximum(lp_s - stop["ref"][c0:c1], 0.0)
                 stv = mx.sum(gap * gap * sm)
@@ -581,12 +649,14 @@ class LoopModel(T.Model):
             raise ValueError("passes > 1 needs set_loop(params)")
 
     # ---- chain
-    def _forward_rows(self, hs, pres, state, lora, scale, keep):
+    def _forward_rows(self, hs, pres, state, lora, scale, keep, *, force_carry=False):
         """Layer-major looped chain over a sub-batch. Returns (h_last, pre_last, ctx); ctx holds the stores of the
         trainable visits (keep=True), the anchor, every pass's input s_{p-1}, and s_0 with its selection state (the T = 1
         teacher's start)."""
         self._need_loop()
         visits, m_prev = [], {}
+        fc = bool(force_carry and keep and not self.control)
+        drm = bool(self.spec.delta_rms_match)
 
         def run(L, p, role, hs, pres):
             train = keep and self._trainable(role, p)
@@ -610,7 +680,8 @@ class LoopModel(T.Model):
                 if keep:
                     m_prev[p] = hs
                 e = self.loop["entry"][q]
-                hs = [entry_forward(anchor[0][r], hs[r], e, zero=self._zero[q]) for r in range(len(hs))]
+                hs = [entry_forward(anchor[0][r], hs[r], e, zero=self._zero[q], force_carry=fc, delta_rms_match=drm)
+                      for r in range(len(hs))]
                 pres = anchor[1]
                 state["selected"] = list(sel0)
             for L in self.core:
@@ -624,7 +695,7 @@ class LoopModel(T.Model):
         for L in self.coda:
             hs, pres = run(L, 0, "coda", hs, pres)
         return hs, pres, {"visits": visits, "anchor": anchor, "m_prev": m_prev, "s0": s0, "sel_p0": sel_p0,
-                          "sel0": sel0, "passes": self.passes}
+                          "sel0": sel0, "passes": self.passes, "force_carry": fc}
 
     def teacher_states(self, ctx, lora, scale, state):
         """(h, pre) per row of the ONE-pass chain continued from s_0 through the coda: in stem mode the coda carries no
@@ -695,9 +766,12 @@ class LoopModel(T.Model):
                 break
             q = self._q(p)
             e = self.loop["entry"][q]
+            fc = bool(ctx.get("force_carry", False))
+            drm = bool(self.spec.delta_rms_match)
             d_prev = []
             for r in range(n):
-                dah, dsr, gp = entry_vjp(anchor_h[r], ctx["m_prev"][p][r], e, d_out[r])
+                dah, dsr, gp = entry_vjp(anchor_h[r], ctx["m_prev"][p][r], e, d_out[r],
+                                         force_carry=fc, delta_rms_match=drm)
                 if not stem:
                     da_h[r] = dah if da_h[r] is None else da_h[r] + dah
                 lg[r]["entry"][q] = _add(lg[r]["entry"].get(q), gp)
@@ -749,14 +823,14 @@ class LoopModel(T.Model):
             out.append(-nll)
         return out
 
-    def rows_grads_fn(self, rows, lora, scale, head_fn, *, teacher=False):
+    def rows_grads_fn(self, rows, lora, scale, head_fn, *, teacher=False, force_carry=False):
         """Generic looped rows_grads: head_fn(i, h, pre, teacher_state_or_None) -> (d h, d pre, info) per row.
         Returns [(LoRA grads, info)] in row order with info['loop_grads'] = {flat key: fp32}."""
         comp = self._comp_for(lora, scale)
         hs, pres, state = self._load_rows(rows, comp)
         if comp is not None:
             state["d_shared_kv"] = [mx.zeros(kv.shape, dtype=mx.float32) for kv in state["shared_kv"]]
-        hs, pres, ctx = self._forward_rows(hs, pres, state, lora, scale, keep=True)
+        hs, pres, ctx = self._forward_rows(hs, pres, state, lora, scale, keep=True, force_carry=force_carry)
         if not ctx["visits"]:
             raise ValueError("nothing to train at this depth (stem mode at T = 1)")
         routes = {}

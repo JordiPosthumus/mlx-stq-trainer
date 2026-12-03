@@ -68,11 +68,18 @@ class SFTConfig:
     kl_topk: int = 128
     lam_stop: float = 0.0
     stop_ce_mask_below: int = 0
+    guard_eos: bool = False  # B': guard EOS as well as </think> inside thinking spans
+    kl_stride: int = 0  # B': > 0 adds every kl_stride-th supervised position to the KL anchor
+    long_row_tokens: int = 0  # B': > 0 caps depth of micro-batches exceeding this token count
+    long_row_max_passes: int = 2
     scale: float = 2.0
     seed: int = 0
     control: bool = False  # the matched no-loop control: same core + coda LoRA, same data, trained at T = 1
     targets: str = ""  # empty = all block.SITES; else canonical comma-separated site subset
     indep_cursors: bool = False  # True = independent sup/ret cursors so ret draws never skip sup rows
+    freeze_lora_steps: int = 0  # v4 Phase A: keep core/coda LoRAs frozen for steps 1..freeze_lora_steps
+    anchor_dropout: float = 0.0  # v4 Phase B: probability of force_carry=True on supervised T >= 2 micro-batches
+    warmstart_loop: str = ""  # optional existing checkpoint/export to warm-start core + active coda LoRAs from
 
 
 def pass_groups(picks, rows_per_pass, pass_tokens=0):
@@ -105,13 +112,83 @@ def sample_depth(rng, max_train_passes, t2_prob):
     return 2 if r < p2 else (3 if r < p3 else rng.randint(4, max_train_passes))
 
 
-def lr_groups(cfg, mult):
+def param_group_of(k: str) -> str:
+    """Three independent clip/LR groups: 'gate_scalar' (gs, gm), 'entry_proj' (a, b), 'lora' (core_lora, coda_lora)."""
+    if LP.is_gate_key(k):
+        return "gate_scalar"
+    if k.startswith("loop.entry."):
+        return "entry_proj"
+    return "lora"
+
+
+def lr_groups(cfg, entry_mult, lora_mult=None):
+    if lora_mult is None:
+        lora_mult = entry_mult
+
     def lr_of(k):
-        if LP.is_gate_key(k):
-            return cfg.lr * cfg.gate_lr_mult * mult
-        return (cfg.lr if k.startswith("loop.entry.") else cfg.lora_lr) * mult
+        grp = param_group_of(k)
+        if grp == "gate_scalar":
+            return cfg.lr * cfg.gate_lr_mult * entry_mult
+        if grp == "entry_proj":
+            return cfg.lr * entry_mult
+        return cfg.lora_lr * lora_mult
+
     wd_of = lambda k: 0.0 if LP.is_gate_key(k) else cfg.wd  # noqa: E731
     return lr_of, wd_of
+
+
+def load_warmstart_loop(model, path):
+    """Load core_lora and active coda_lora layers from an existing trainer ckpt (`ckpt/step-N[/loop]`) or sushi export
+    (`loop.json` + `core/` + `coda/`), intentionally skipping frozen trailing coda layers (e.g. L38..39 when
+    coda_lora_layers=2) and keeping `model.loop['entry']` freshly initialized for v4 channel opening."""
+    p = Path(path)
+    if (p / "loop_config.json").is_file() or (p / "loop" / "loop_config.json").is_file():
+        ldir = p if (p / "loop_config.json").is_file() else p / "loop"
+        _, src_loop = LP.load_loop(ldir)
+        src_core, src_coda = src_loop.get("core_lora") or {}, src_loop.get("coda_lora") or {}
+    elif (p / "loop.json").is_file():
+        src_core, src_coda = {}, {}
+        for part, dst in (("core", src_core), ("coda", src_coda)):
+            ad = p / part
+            if (ad / "adapter_config.json").is_file():
+                acfg = json.loads((ad / "adapter_config.json").read_text())
+                if T.file_sha256(ad / "adapter.safetensors") != acfg["adapter_sha256"]:
+                    raise ValueError(f"{ad}: adapter.safetensors sha256 mismatch")
+                flat = T.load_tensors(ad / "adapter.safetensors")
+                dst.update(LP.lora_from_flat(flat, [int(x) for x in acfg["adapter_layers"]]))
+    else:
+        raise FileNotFoundError(f"{p}: expected loop_config.json, loop/loop_config.json, or loop.json")
+
+    def copy_lora(dst_layers, src_layers, label):
+        out = {}
+        for L, target_sites in dst_layers.items():
+            if L not in src_layers:
+                raise ValueError(f"warmstart {p}: missing {label} layer {L} (available {sorted(src_layers)})")
+            sd = src_layers[L]
+            d = {}
+            for s, (ta, tb) in target_sites.items():
+                if s not in sd:
+                    raise ValueError(f"warmstart {p}: layer {L} missing site {s!r}")
+                sa, sb = sd[s]
+                if tuple(sa.shape) != tuple(ta.shape) or tuple(sb.shape) != tuple(tb.shape):
+                    raise ValueError(f"warmstart {p}: layer {L} site {s!r} shape {sa.shape}/{sb.shape} != {ta.shape}/{tb.shape}")
+                d[s] = (mx.array(np.array(sa, np.float32)), mx.array(np.array(sb, np.float32)))
+            out[L] = d
+        return out
+
+    new_loop = {
+        "entry": model.loop["entry"],
+        "core_lora": copy_lora(model.loop["core_lora"], src_core, "core"),
+        "coda_lora": copy_lora(model.loop["coda_lora"], src_coda, "coda"),
+    }
+    model.set_loop(new_loop)
+    return {
+        "warmstart_from": str(p),
+        "loaded_core_layers": sorted(new_loop["core_lora"]),
+        "loaded_coda_layers": sorted(new_loop["coda_lora"]),
+        "skipped_coda_layers": sorted(set(src_coda) - set(new_loop["coda_lora"])),
+        "entry_reinitialized": True,
+    }
 
 
 def gate_budget(cfg, steps_done):
@@ -162,6 +239,8 @@ def row_objective(r, cfg):
         te = r.get("think_end")
         spans = [] if te is None else [(ls, int(te), int(r.get("think_tokens", 0)))]
         rel = np.arange(max(0, n - cfg.kl_window), n)
+        if cfg.kl_stride > 0:
+            rel = np.union1d(np.arange(0, n, cfg.kl_stride), rel)
         n_sup = n
     else:
         m = np.asarray(mask[ls:], np.float64)
@@ -170,6 +249,8 @@ def row_objective(r, cfg):
         spans = [(int(a), int(b), int(b) - int(a)) for a, b in r.get("think_spans") or []]
         cand = np.flatnonzero(m)
         rel = cand[max(0, len(cand) - cfg.kl_window):]
+        if cfg.kl_stride > 0:
+            rel = np.union1d(cand[::cfg.kl_stride], rel)
     if sup and cfg.stop_ce_mask_below:
         for _, e, k in spans:
             if k < cfg.stop_ce_mask_below:
@@ -199,25 +280,42 @@ class LoopSFT:
         if model.loop is None:
             sites = tuple(s.strip() for s in cfg.targets.split(",") if s.strip()) if cfg.targets else LP.block.SITES
             model.set_loop(model.new_loop(sites=sites))
+        self.warmstart_info = None
+        if cfg.warmstart_loop:
+            self.warmstart_info = load_warmstart_loop(model, cfg.warmstart_loop)
         self.opt = T.new_opt(LP.loop_to_tensors(model.loop))
         self.step = 0
         self.stop_id = getattr(model, "stop_id", None)
+        self.eos_id = getattr(model, "eos_id", None)
+        if cfg.long_row_tokens > 0 and not cfg.control and cfg.long_row_max_passes < 2:
+            raise ValueError("long_row_max_passes must be >= 2 (T = 1 trains nothing in stem mode)")
+        if cfg.guard_eos and (self.eos_id is None or self.stop_id is None or cfg.lam_stop <= 0):
+            raise ValueError("guard_eos needs lam_stop > 0 and the model's stop_id and eos_id")
+        if not (0.0 <= float(cfg.anchor_dropout) <= 1.0):
+            raise ValueError(f"anchor_dropout {cfg.anchor_dropout} must be in [0, 1]")
+        if int(cfg.freeze_lora_steps) < 0:
+            raise ValueError(f"freeze_lora_steps {cfg.freeze_lora_steps} must be >= 0")
         self.rows_digest = rows_digest(self.sup, self.ret)
+        self._cursors = {0: (0, 0)}
 
     # ---- data order (deterministic in (seed, step))
     def _perm(self, n, epoch, salt):
         return np.random.default_rng([self.cfg.seed, salt, epoch]).permutation(n)
 
     def _indep_counts_before(self, step):
-        """Exact (sup_seen, ret_seen) strictly before optimizer step `step` (deterministic in seed)."""
-        n_sup = n_ret = 0
-        for s in range(step):
+        """Exact (sup_seen, ret_seen) strictly before optimizer step `step` (deterministic in seed, memoized)."""
+        if step in self._cursors:
+            return self._cursors[step]
+        s0 = max((s for s in self._cursors if s < step), default=0)
+        n_sup, n_ret = self._cursors[s0]
+        for s in range(s0, step):
             rng = random.Random(self.cfg.seed * 1_000_003 + s)
             for _ in range(self.cfg.rows_per_step):
                 if bool(self.ret) and rng.random() < self.cfg.ret_frac:
                     n_ret += 1
                 else:
                     n_sup += 1
+            self._cursors[s + 1] = (n_sup, n_ret)
         return n_sup, n_ret
 
     def plan(self, step):
@@ -244,8 +342,14 @@ class LoopSFT:
                 perm = self._perm(len(pool), k // len(pool), salt)
                 picks.append(pool[int(perm[k % len(pool)])])
         groups = pass_groups(picks, self.cfg.rows_per_pass, self.cfg.pass_tokens)
-        return [(g, 1 if self.cfg.control else sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob))
-                for g in groups]
+        out = []
+        for g in groups:
+            d = 1 if self.cfg.control else sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob)
+            if (self.cfg.long_row_tokens > 0 and not self.cfg.control
+                    and sum(len(r["input_ids"]) - 1 for r in g) > self.cfg.long_row_tokens):
+                d = min(d, self.cfg.long_row_max_passes)
+            out.append((g, d))
+        return out
 
     # ---- objective
     def _head(self, rows, metrics):
@@ -262,13 +366,16 @@ class LoopSFT:
             if want_kl or (cfg.lam_stop > 0 and thinks):
                 rel = o["rel"]
                 guard = cfg.lam_stop > 0 and thinks and self.stop_id is not None
+                gids = (self.stop_id, self.eos_id) if cfg.guard_eos else (self.stop_id,)
                 pos = np.arange(n) if guard else rel
                 idx, lp, ex = LP.teacher_topk(m, teacher[0], teacher[1], pos + ls - 1, k=cfg.kl_topk,
-                                              extra_ids=(self.stop_id,) if guard else ())
+                                              extra_ids=gids if guard else ())
                 if want_kl:
                     sel = mx.array(np.searchsorted(pos, rel).astype(np.int32))
                     kl = {"rel": rel, "idx": idx[sel], "lp": lp[sel], "w": w_kl}
-                if guard:
+                if guard and cfg.guard_eos:
+                    stop = {"ids": list(gids), "mask": o["stop_mask"], "ref": ex, "w": cfg.lam_stop}
+                elif guard:
                     stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0], "w": cfg.lam_stop}
             dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=o["ce_w"], kl=kl, stop=stop)
             metrics.append({"kind": r.get("kind", "sup"), "ce": info["ce_sum"], "kl": info["kl_mean"],
@@ -283,35 +390,62 @@ class LoopSFT:
     def train_step(self):
         cfg, m = self.cfg, self.m
         t0 = time.perf_counter()
-        acc, metrics, depths = None, [], []
+        lora_frozen = bool(cfg.freeze_lora_steps > 0 and self.step < cfg.freeze_lora_steps and not cfg.control)
+        drop_rng = random.Random(cfg.seed * 2_000_033 + self.step)
+        acc, metrics, depths, carries = None, [], [], []
         for rows, depth in self.plan(self.step):
             m.passes = depth
             depths.append(depth)
-            res = m.rows_grads_fn(rows, self.none, cfg.scale, self._head(rows, metrics), teacher=self.need_teacher())
+            has_sup = any(r.get("kind", "sup") == "sup" for r in rows)
+            fc = bool((not lora_frozen) and (not cfg.control) and depth >= 2 and has_sup
+                      and cfg.anchor_dropout > 0.0 and drop_rng.random() < cfg.anchor_dropout)
+            carries.append(fc)
+            res = m.rows_grads_fn(rows, self.none, cfg.scale, self._head(rows, metrics), teacher=self.need_teacher(),
+                                  force_carry=fc)
             for _, info in res:
                 if info["route_flips_recompute"]:
                     raise RuntimeError("router replay mismatch on recompute")
                 g = info["loop_grads"]
                 acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in acc}
-        mult = LP.cosine_lr(self.step, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio)
-        lr_of, wd_of = lr_groups(cfg, mult)
+        entry_mult = LP.cosine_lr(self.step, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio)
+        if lora_frozen:
+            lora_mult = 0.0
+        elif cfg.freeze_lora_steps > 0 and not cfg.control:
+            lora_mult = LP.cosine_lr(self.step - cfg.freeze_lora_steps, max(1, cfg.steps - cfg.freeze_lora_steps),
+                                     cfg.warmup_frac, cfg.min_lr_ratio)
+        else:
+            lora_mult = entry_mult
+        lr_of, wd_of = lr_groups(cfg, entry_mult, lora_mult)
         params = LP.loop_to_tensors(m.loop)
-        sq = {"entry": 0.0, "lora": 0.0}
+        frozen_of = (lambda k: param_group_of(k) == "lora") if lora_frozen else None
+        step_of = (lambda k, t: max(1, t - cfg.freeze_lora_steps)
+                   if (cfg.freeze_lora_steps > 0 and not cfg.control and param_group_of(k) == "lora") else t)
+        sq = {"gate_scalar": 0.0, "entry_proj": 0.0, "lora": 0.0}
         for k, v in acc.items():
-            sq["entry" if k.startswith("loop.entry.") else "lora"] += float(np.sum((v / cfg.rows_per_step) ** 2))
-        new, self.opt, st = LP.clip_and_adam_groups(params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of,
-                                                    group_of=lambda k: "gate" if k.startswith("loop.entry.") else "lora",
-                                                    wd_of=wd_of, clip=cfg.clip)
+            grp = param_group_of(k)
+            if lora_frozen and grp == "lora":
+                continue
+            sq[grp] += float(np.sum((v / cfg.rows_per_step) ** 2))
+        new, self.opt, st = LP.clip_and_adam_groups(
+            params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of, group_of=param_group_of, wd_of=wd_of,
+            frozen_of=frozen_of, step_of=step_of, clip=cfg.clip,
+        )
         m.set_loop(LP.tensors_to_loop(new, m.spec))
         m.passes = 1 if cfg.control else m.spec.passes
         self.step += 1
         sup = [x for x in metrics if x["kind"] == "sup"]
-        rec = {"event": "step", "step": self.step, "depths": depths, "lr_mult": mult,
+        rec = {"event": "step", "step": self.step, "depths": depths, "force_carry": any(carries),
+               "lora_frozen": lora_frozen, "lr_mult": entry_mult, "lora_lr_mult": lora_mult,
                "ce": float(np.mean([x["ce"] for x in sup])) if sup else None,
                "kl": float(np.mean([x["kl"] for x in metrics])), "stop": float(np.mean([x["stop"] for x in metrics])),
                "rows": len(metrics), "ret_rows": len(metrics) - len(sup), "tokens": sum(x["tokens"] for x in metrics),
-               "grad_norm": st["grad_norm"], "grad_norm_entry": math.sqrt(sq["entry"]),
-               "grad_norm_lora": math.sqrt(sq["lora"]), "t_step_s": time.perf_counter() - t0,
+               "grad_norm": st["grad_norm"],
+               "grad_norm_gate_scalar": math.sqrt(sq["gate_scalar"]),
+               "grad_norm_entry_proj": math.sqrt(sq["entry_proj"]),
+               "grad_norm_entry": math.sqrt(sq["gate_scalar"] + sq["entry_proj"]),
+               "grad_norm_lora": math.sqrt(sq["lora"]),
+               "clip_scales": st.get("group_clip_scales"),
+               "t_step_s": time.perf_counter() - t0,
                "peak_gb": mx.get_peak_memory() / 1e9, "entry": LP.entry_stats(m.loop)}
         budget = gate_budget(cfg, self.step)
         rec["gate_budget"] = budget
@@ -366,33 +500,45 @@ class LoopSFT:
                 on_step(rec)
 
 
-def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0, ablate=None):
+def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0, ablate=None,
+            control_t1=False, pos_edges=None, by_pos=None):
     """Mean supervised NLL (a masked row: over its loss_mask tokens) of held-out rows at each depth (T = 1 is the stock
-    model in stem mode). zero_gates: the same model with every entry gate at 0 (LP.zero_loop) - the within-run
-    ablation: at T >= 2 it is the trained core + coda LoRA without the looped state, so nll(gates 0) - nll(trained) is
-    what the loop itself contributes. batch_tokens > 0 batches the rows by token budget (pass_groups) instead of `batch`
-    rows: each forward pays the per-pass expert decode once, and rows go through a layer one by one either way.
-    ablate: any loop -> loop map applied for this call only (LP.anchor_only_loop: the looped state cut out, the
-    entry's anchor adapter kept); zero_gates is ablate=LP.zero_loop."""
+    model in stem mode unless control_t1=True, which runs the 1-pass same-LoRA control [core+coda LoRAs ON, entry
+    bypassed, depth=1])."""
     out, none = {}, {L: {} for L in model.layers}
-    keep, keep_loop = model.passes, model.loop
+    edges = [0, *sorted(int(e) for e in (pos_edges or ())), 1 << 30]
+    keep, keep_loop, keep_ctl = model.passes, model.loop, model.control
     if zero_gates:
         ablate = LP.zero_loop
     if ablate is not None:
         model.set_loop(ablate(keep_loop))
+    if control_t1:
+        model.control = True
+        depths = [1]
     try:
         for t in depths:
             model.passes = t
-            vals = []
+            vals, bsum, bcnt = [], np.zeros(len(edges) - 1), np.zeros(len(edges) - 1)
             for grp in pass_groups(rows, batch, batch_tokens):
                 for r, lp in zip(grp, model.logprobs_batched(grp, none, scale)):
                     lp = np.asarray(lp, np.float64)
+                    ls = int(r["loss_start"])
+                    pos = np.arange(ls, ls + len(lp))
                     if r.get("loss_mask") is not None:  # multi-turn: the supervised (assistant) tokens only
-                        lp = lp[np.asarray(r["loss_mask"][int(r["loss_start"]):], bool)]
+                        sel = np.asarray(r["loss_mask"][ls:], bool)
+                        lp, pos = lp[sel], pos[sel]
                     vals.append(float(-np.mean(lp)))
+                    if by_pos is not None:
+                        b = np.searchsorted(edges, pos, side="right") - 1
+                        np.add.at(bsum, b, -lp)
+                        np.add.at(bcnt, b, 1)
             out[int(t)] = float(np.mean(vals)) if vals else None
+            if by_pos is not None:
+                by_pos[int(t)] = {f"{edges[i]}-{edges[i + 1] - 1 if i + 2 < len(edges) else 'end'}":
+                                  (float(bsum[i] / bcnt[i]) if bcnt[i] else None) for i in range(len(edges) - 1)}
     finally:
         model.passes = keep
+        model.control = keep_ctl
         if ablate is not None:
             model.set_loop(keep_loop)
     return out

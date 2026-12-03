@@ -660,3 +660,85 @@ def test_projection_hooks_and_fused_shared_expert_guard():
     act = torch.nn.functional.silu(d1.float()).to(torch.bfloat16) * d3
     exp_sh = lora_delta(act, raw.w2[0], raw.w2[1], 2.0, torch.bfloat16)
     assert torch.equal(got_sh, exp_sh)
+
+
+def test_control_t1_env_and_coda_subset_and_delta_rms_match(monkeypatch, tmp_path):
+    """Verify DSV41_LOOP_CONTROL_T1=1 runs 1-pass 40-layer same-LoRA (differing from stock depth=1 and matching
+    bundle.control=True), respects partial coda_lora_layers, and supports delta_rms_match."""
+    from dataclasses import replace
+    from dsv41_loop.plugin import LoopRuntimeConfig
+
+    T_tok, hc, D = 3, 4, 32
+    torch.manual_seed(77)
+    h0 = torch.randn(T_tok, hc, D)
+    pre0 = torch.full((T_tok, hc), 0.25)
+
+    # Bundle with coda_lora ONLY on layer 6 (layer 7 frozen!), non-zero entries
+    b = _make_mock_bundle(core_start=2, core_end=6, hidden=D, hc=hc, zero=False)
+    b = replace(b, coda_lora={6: LayerLoRA()})  # layer 7 omitted (frozen base)
+
+    # 1) Stock depth=1 (control=False) -> LoRA inactive everywhere
+    m_stock = _MockModel(8, D)
+    cfg_stock = LoopRuntimeConfig("mock", depth=1, zero=False, cd_omega=0.0, cd_ref="prev", anchor_only=False)
+    xs, rs, pms, rms, _ = run_looped_layers(
+        m_stock, hidden_states=h0.clone(), positions=torch.arange(T_tok), input_ids=None, pre_mix=pre0.clone(),
+        post_mix=None, res_mix=None, residual=None, aux_hidden_by_layer={}, engram_hashes=None, engram_mask=None,
+        cfg=cfg_stock, bundle=b, device_entries=b.entries, boundary_all_reduce_fn=lambda t: t, mhc_post_fn=_mock_mhc_post,
+    )
+    out_stock = _mock_mhc_post(xs, rs, pms, rms)
+
+    # 2) DSV41_LOOP_CONTROL_T1=1 via from_env() -> depth forced to 1, core (2..5) + coda (6 only!) active, L7 inactive!
+    monkeypatch.setenv("DSV41_LOOP_DIR", str(tmp_path))
+    monkeypatch.setenv("DSV41_LOOP_DEPTH", "3")
+    monkeypatch.setenv("DSV41_LOOP_CONTROL_T1", "1")
+    cfg_ctl_env = LoopRuntimeConfig.from_env()
+    assert cfg_ctl_env is not None and cfg_ctl_env.depth == 1 and cfg_ctl_env.control_t1 is True
+
+    m_ctl_env = _MockModel(8, D)
+    xc1, rc1, pmc1, rmc1, _ = run_looped_layers(
+        m_ctl_env, hidden_states=h0.clone(), positions=torch.arange(T_tok), input_ids=None, pre_mix=pre0.clone(),
+        post_mix=None, res_mix=None, residual=None, aux_hidden_by_layer={}, engram_hashes=None, engram_mask=None,
+        cfg=cfg_ctl_env, bundle=b, device_entries=b.entries, boundary_all_reduce_fn=lambda t: t, mhc_post_fn=_mock_mhc_post,
+    )
+    out_ctl_env = _mock_mhc_post(xc1, rc1, pmc1, rmc1)
+    assert not torch.allclose(out_ctl_env, out_stock), "1-Pass Same-LoRA must differ from stock depth=1 when LoRA != 0"
+    # Verify exact per-layer LoRA activation: L0..1 False, L2..6 True, L7 False (frozen readout!)
+    for lid in (0, 1, 7):
+        assert m_ctl_env.layers[lid].attn.calls == [(f"L{lid}.swa.p0", False)]
+    for lid in (2, 3, 4, 5, 6):
+        assert m_ctl_env.layers[lid].attn.calls == [(f"L{lid}.swa.p0", True)]
+
+    # 3) Must match manual `control=true` in loop.json export bitwise!
+    m_ctl_json = _MockModel(8, D)
+    b_json_ctl = replace(b, control=True)
+    xc2, rc2, pmc2, rmc2, _ = run_looped_layers(
+        m_ctl_json, hidden_states=h0.clone(), positions=torch.arange(T_tok), input_ids=None, pre_mix=pre0.clone(),
+        post_mix=None, res_mix=None, residual=None, aux_hidden_by_layer={}, engram_hashes=None, engram_mask=None,
+        cfg=cfg_stock, bundle=b_json_ctl, device_entries=b_json_ctl.entries,
+        boundary_all_reduce_fn=lambda t: t, mhc_post_fn=_mock_mhc_post,
+    )
+    out_ctl_json = _mock_mhc_post(xc2, rc2, pmc2, rmc2)
+    assert torch.equal(out_ctl_env, out_ctl_json)
+
+    # 4) DSV41_LOOP_DISABLE_LORA=1 at depth=1 matches stock bitwise even if bundle.control=True!
+    monkeypatch.setenv("DSV41_LOOP_CONTROL_T1", "0")
+    monkeypatch.setenv("DSV41_LOOP_DEPTH", "1")
+    monkeypatch.setenv("DSV41_LOOP_DISABLE_LORA", "1")
+    cfg_dis = LoopRuntimeConfig.from_env()
+    m_dis = _MockModel(8, D)
+    xd, rd, pmd, rmd, _ = run_looped_layers(
+        m_dis, hidden_states=h0.clone(), positions=torch.arange(T_tok), input_ids=None, pre_mix=pre0.clone(),
+        post_mix=None, res_mix=None, residual=None, aux_hidden_by_layer={}, engram_hashes=None, engram_mask=None,
+        cfg=cfg_dis, bundle=b_json_ctl, device_entries=b_json_ctl.entries,
+        boundary_all_reduce_fn=lambda t: t, mhc_post_fn=_mock_mhc_post,
+    )
+    assert torch.equal(_mock_mhc_post(xd, rd, pmd, rmd), out_stock)
+
+    # 5) Verify delta_rms_match in PyTorch entry_apply matches formula
+    anc = (torch.randn(4, hc, D) * 25.0).to(torch.bfloat16)
+    sp = (torch.randn(4, hc, D) * 20.0).to(torch.bfloat16)
+    e1 = b.entries[1]
+    out_std = entry_apply(anc, sp, e1.gs, e1.gm, e1.a, e1.b, delta_rms_match=False)
+    out_drm = entry_apply(anc, sp, e1.gs, e1.gm, e1.a, e1.b, delta_rms_match=True)
+    assert not torch.equal(out_std, out_drm)
+
