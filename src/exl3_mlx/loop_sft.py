@@ -113,9 +113,11 @@ def sample_depth(rng, max_train_passes, t2_prob):
 
 
 def param_group_of(k: str) -> str:
-    """Three independent clip/LR groups: 'gate_scalar' (gs, gm), 'entry_proj' (a, b), 'lora' (core_lora, coda_lora)."""
-    if LP.is_gate_key(k):
-        return "gate_scalar"
+    """Independent clip/LR groups: 'gate_gs' (.gs), 'gate_gm' (.gm), 'entry_proj' (a, b), 'lora' (core/coda)."""
+    if k.startswith("loop.entry.") and k.endswith(".gs"):
+        return "gate_gs"
+    if k.startswith("loop.entry.") and k.endswith(".gm"):
+        return "gate_gm"
     if k.startswith("loop.entry."):
         return "entry_proj"
     return "lora"
@@ -127,9 +129,9 @@ def lr_groups(cfg, entry_mult, lora_mult=None):
 
     def lr_of(k):
         grp = param_group_of(k)
-        if grp == "gate_scalar":
+        if grp == "gate_gs":
             return cfg.lr * cfg.gate_lr_mult * entry_mult
-        if grp == "entry_proj":
+        if grp in ("gate_gm", "entry_proj"):
             return cfg.lr * entry_mult
         return cfg.lora_lr * lora_mult
 
@@ -420,7 +422,7 @@ class LoopSFT:
         frozen_of = (lambda k: param_group_of(k) == "lora") if lora_frozen else None
         step_of = (lambda k, t: max(1, t - cfg.freeze_lora_steps)
                    if (cfg.freeze_lora_steps > 0 and not cfg.control and param_group_of(k) == "lora") else t)
-        sq = {"gate_scalar": 0.0, "entry_proj": 0.0, "lora": 0.0}
+        sq = {"gate_gs": 0.0, "gate_gm": 0.0, "entry_proj": 0.0, "lora": 0.0}
         for k, v in acc.items():
             grp = param_group_of(k)
             if lora_frozen and grp == "lora":
@@ -440,9 +442,11 @@ class LoopSFT:
                "kl": float(np.mean([x["kl"] for x in metrics])), "stop": float(np.mean([x["stop"] for x in metrics])),
                "rows": len(metrics), "ret_rows": len(metrics) - len(sup), "tokens": sum(x["tokens"] for x in metrics),
                "grad_norm": st["grad_norm"],
-               "grad_norm_gate_scalar": math.sqrt(sq["gate_scalar"]),
+               "grad_norm_gate_gs": math.sqrt(sq["gate_gs"]),
+               "grad_norm_gate_gm": math.sqrt(sq["gate_gm"]),
+               "grad_norm_gate_scalar": math.sqrt(sq["gate_gs"] + sq["gate_gm"]),
                "grad_norm_entry_proj": math.sqrt(sq["entry_proj"]),
-               "grad_norm_entry": math.sqrt(sq["gate_scalar"] + sq["entry_proj"]),
+               "grad_norm_entry": math.sqrt(sq["gate_gs"] + sq["gate_gm"] + sq["entry_proj"]),
                "grad_norm_lora": math.sqrt(sq["lora"]),
                "clip_scales": st.get("group_clip_scales"),
                "t_step_s": time.perf_counter() - t0,

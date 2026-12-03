@@ -200,8 +200,12 @@ def test_three_group_clip_isolation():
         params["loop.core.blocks.22.attn.linears.wq_a.lora_b"], 5000.0
     )
 
-    cfg = S.SFTConfig(lr=1e-4, gate_lr_mult=50.0, lora_lr=3e-5, wd=0.01, clip=1.0)
+    cfg = S.SFTConfig(lr=1.5e-4, gate_lr_mult=15.0, lora_lr=3e-5, wd=0.01, clip=1.0)
     lr_of, wd_of = S.lr_groups(cfg, 1.0, 1.0)
+    assert math.isclose(lr_of("loop.entry.p1.gs"), 1.5e-4 * 15.0)
+    assert math.isclose(lr_of("loop.entry.p1.gm"), 1.5e-4)
+    assert wd_of("loop.entry.p1.gs") == 0.0 and wd_of("loop.entry.p1.gm") == 0.0
+    assert wd_of("loop.entry.p1.a") == 0.01
     new1, _, _ = LP.clip_and_adam_groups(
         params, grads_mild, 1, T.new_opt(params), lr_of=lr_of, group_of=S.param_group_of, wd_of=wd_of, clip=1.0
     )
@@ -210,6 +214,9 @@ def test_three_group_clip_isolation():
     )
     assert np.array_equal(new1["loop.entry.p1.gs"], new2["loop.entry.p1.gs"])
     assert np.array_equal(new1["loop.entry.p1.gm"], new2["loop.entry.p1.gm"])
+    # Verify gs moved ~15x farther than gm on identical mild gradients!
+    ratio = float(np.abs(new1["loop.entry.p1.gs"]).mean() / np.abs(new1["loop.entry.p1.gm"]).mean())
+    assert 14.9 < ratio < 15.1
 
 
 def test_freeze_lora_steps_warmstart_anchor_dropout_and_control_t1(tmp_path):

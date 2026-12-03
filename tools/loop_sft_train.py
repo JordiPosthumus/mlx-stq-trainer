@@ -63,11 +63,12 @@ def parse_args(argv=None):
     ap.add_argument("--pass-tokens", type=int, default=0,
                     help="> 0: micro-batch rows by this token budget instead of --rows-per-pass (one pass has a large "
                          "fixed cost; activation memory grows ~3 MB/token at T = 3)")
-    ap.add_argument("--lr", type=float, default=1e-4, help="entry mixers A/B (the gates use lr * --gate-lr-mult)")
-    ap.add_argument("--gate-lr-mult", type=float, default=20.0,
-                    help="entry gates gs/gm train at lr * this; Adam caps a zero-init gate at sum(lr_t), so at 1x the "
-                         "gate cannot pass ~0.017 in 300 steps (docs/LOOP_SFT.md)")
+    ap.add_argument("--lr", type=float, default=1e-4, help="entry mixers A/B and gm (gs uses lr * --gate-lr-mult)")
+    ap.add_argument("--gate-lr-mult", type=float, default=15.0,
+                    help="entry gs gate trains at lr * this (gm stays at lr so gm opens in sync with A/B)")
     ap.add_argument("--lora-lr", type=float, default=3e-5, help="core / coda LoRA")
+    ap.add_argument("--warmup-frac", type=float, default=0.05)
+    ap.add_argument("--min-lr-ratio", type=float, default=0.1)
     ap.add_argument("--wd", type=float, default=0.01)
     ap.add_argument("--lam-kl", type=float, default=0.2)
     ap.add_argument("--no-kl-on-all", action="store_true", help="KL only on retention rows (looped-Qwen v2 default)")
@@ -202,7 +203,8 @@ def main(argv=None):
                       pass_tokens=a.pass_tokens,
                       max_train_passes=a.max_train_passes, t2_prob=a.t2_prob, ret_frac=a.ret_frac, lr=a.lr,
                       gate_lr_mult=a.gate_lr_mult,
-                      lora_lr=a.lora_lr, wd=a.wd, lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all,
+                      lora_lr=a.lora_lr, wd=a.wd, warmup_frac=a.warmup_frac, min_lr_ratio=a.min_lr_ratio,
+                      lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all,
                       kl_window=a.kl_window, kl_topk=a.kl_topk, lam_stop=a.lam_stop,
                       stop_ce_mask_below=a.stop_ce_mask_below, guard_eos=a.guard_eos, kl_stride=a.kl_stride,
                       long_row_tokens=a.long_row_tokens, long_row_max_passes=a.long_row_max_passes,
@@ -211,7 +213,7 @@ def main(argv=None):
                       freeze_lora_steps=a.freeze_lora_steps, anchor_dropout=a.anchor_dropout,
                       warmstart_loop=a.warmstart_loop)
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
-    if tr.warmstart_info:
+    if tr.warmstart_info and not a.resume:
         log({"event": "warmstart", **tr.warmstart_info})
     if a.resume:
         tr.load(a.resume)
