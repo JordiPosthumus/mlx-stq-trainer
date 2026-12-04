@@ -37,8 +37,10 @@ Upstream `DeepseekV4DecoderLayer.forward` delays each layer's FFN `mhc_post` int
   - `ns = sf / rms(sf)`, `na = af / rms(af)`
   - `s_hat = ns * (rms(af) / rms(ns))`
   - `delta = (cat([ns, na], -1) @ A) @ B`
-  - `out = af + tanh(gs) * (s_hat - af) + gm * delta`
-  - Short-circuit: if `gs == 0` and `gm == 0` everywhere, return `anchor` bitwise.
+  - `gm_term = tanh(gm) * (delta * (rms(af) / rms(delta)))` when `delta_rms_match=True` (`v4.1` Open-Channel mHC), else `gm * delta`
+  - `out = af + tanh(gs) * (s_hat - af) + gm_term`
+  - Short-circuit: precomputed `ew.is_zero` at load time (`0` GPU->CPU syncs in `forward`); if `gs == 0` and `gm == 0` everywhere, return `anchor` bitwise.
+  - `anchor_only` (`DSV41_LOOP_ANCHOR_ONLY=1`): zeros `gs` and state-reading `A[:D]` (and zeros `gm` when `delta_rms_match=True` so scale-invariant RMS matching cannot re-inflate anchor-half noise).
   - Pass clamp: `slot = min(p, trained_passes - 1)`.
 - **`LoopCD-Hidden`** (`fp32` inside, rounded once to `final.dtype`):
   - Applied iff `T >= 2` and `omega != 0.0`, after `s_{T-1}` before layer `36`.
@@ -46,14 +48,17 @@ Upstream `DeepseekV4DecoderLayer.forward` delays each layer's FFN `mhc_post` int
   - `pushed = mf + omega * (mf - rf)`; `out = pushed * (rms(mf) / rms(pushed))`.
 - **Stem LoRA (8 sites per adapted layer `24..39`, `scale = alpha / rank = 2.0`):**
   - Core (`24..35`): active ONLY on passes `p >= 1`.
-  - Coda (`36..39`): active ONLY when `T > 1` (or `control=True`).
-  - All LoRA deltas computed in `fp32`: `delta = (scale * ((x.float() @ A) @ B)).to(out.dtype)`.
+  - Coda (`36..39`): active ONLY when `T > 1` (or `DSV41_LOOP_CONTROL_T1=1`).
+  - **Fused BF16 Tensor-Core `addmm` Hooks (`ShardedLayerLoRA`, `52 -> 13` kernels/layer):**
+    - By default (`lora_dtype = torch.bfloat16`; set `DSV41_LOOP_FP32_LORA=1` for `FP32` debug mode), `scale` is folded into `B` in `FP32` once at bind time before casting `(A, B_scaled)` to `BF16` (`98.9%` bitwise `BF16` parity on `v41-000060` weights).
+    - Non-TP-reduced projections accumulate directly via 2-kernel cuBLASLt Tensor-Core `lora_addmm` (`torch.addmm(base, x @ A, B_scaled)` with internal `FP32` accumulation, `0` `.clone()` copies, `0` `FP32` casts, `0` `* scale` kernels).
+    - Dual projections `(wq_a, wkv)` (`[5120, 2r] @ [2r, 1792]`) and `(w1, w3)` (`[5120, 2r] @ [2r, 2 * inter_local]`) are pre-concatenated (`A_cat = [A_1 | A_2]`) and block-diagonalized (`B_blk = diag(scale*B_1, scale*B_2)`) at bind time, eliminating `qr_kv.clone()` and `gate_up.clone()`.
   - TP Sharding:
-    - `wq_a` (`[5120, r] -> [r, 1280]`) & `wkv` (`[5120, r] -> [r, 512]`): replicated (`fused_wqa_wkv`).
-    - `wq_b` (`[1280, r] -> [r, 32768]`): `ColumnParallelLinear` -> slice `B` along output dim `[tp_rank*P : (tp_rank+1)*P]`; disable `_can_fuse_query_quant` on adapted layers so `qr` stays BF16.
-    - `wo_a.g0..g7` (`[8, 4096, r] -> [8, r, 1024]`): `ColumnParallelLinear` sharded by `n_local_groups = 8 // tp_size`; set `wo_a.requires_unquantized_input = True` (disables fused SM100 `wo_a` and RopeQuant); compute BF16 `x_groups = wo_a.grouped_input(...)` and add per-local-group LoRA delta onto `z` before `wo_b`.
-    - `wo_b` (`[8192, r] -> [r, 5120]`): `RowParallelLinear` -> slice `A` along input dim `[tp_rank*P : (tp_rank+1)*P]`; all-reduce delta iff `wo_b.reduce_results` is True (otherwise add directly to rank-local partial sum).
-    - `shared_experts.{w1, w3, w2}`: disable `has_fused_shared_experts` on adapted layers; zero-pad `w1.B`, `w3.B`, and `w2.A` along intermediate axis (`2304 -> tp_size * inter_local`, e.g. `2560` at `TP=4` for block-FP8 128-alignment) before TP slicing; all-reduce `w2` delta iff `down_proj.reduce_results` is True.
+    - `wq_a` (`[5120, r] -> [r, 1280]`) & `wkv` (`[5120, r] -> [r, 512]`): replicated (`fused_wqa_wkv` via single `lora_addmm`).
+    - `wq_b` (`[1280, r] -> [r, 32768]`): `ColumnParallelLinear` -> slice `B` along output dim `[tp_rank*P : (tp_rank+1)*P]` (`lora_addmm`); disable `_can_fuse_query_quant` on adapted layers so `qr` stays BF16.
+    - `wo_a.g0..g7` (`[8, 4096, r] -> [8, r, 1024]`): `ColumnParallelLinear` sharded by `n_local_groups = 8 // tp_size`; set `wo_a.requires_unquantized_input = True` (disables fused SM100 `wo_a` and RopeQuant); compute BF16 `x_groups = wo_a.grouped_input(...)` and accumulate per-local-group LoRA delta via `grouped_wo_a_lora_add` onto `z` before `wo_b`.
+    - `wo_b` (`[8192, r] -> [r, 5120]`): `RowParallelLinear` -> slice `A` along input dim `[tp_rank*P : (tp_rank+1)*P]`; compute `lora_mm_pair` and all-reduce delta iff `wo_b.reduce_results` is True (otherwise `lora_addmm` directly onto rank-local partial sum).
+    - `shared_experts.{w1, w3, w2}`: disable `has_fused_shared_experts` on adapted layers; zero-pad `w1.B`, `w3.B`, and `w2.A` along intermediate axis (`2304 -> tp_size * inter_local`, e.g. `2560` at `TP=4` for block-FP8 128-alignment) before TP slicing; apply `fused_w13` via single `lora_addmm` onto `gate_up`, and all-reduce `w2` `lora_mm_pair` delta iff `down_proj.reduce_results` is True.
 
 ### 2.5 Explicitly Guarded / Disabled Bypass Paths
 When `dsv41_loop` is enabled (`DSV41_LOOP_DEPTH > 1` or `DSV41_LOOP_DIR` set):

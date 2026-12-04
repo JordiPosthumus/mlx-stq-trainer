@@ -161,6 +161,50 @@ You do **not** need TorchDynamo (`mode=3`) to get full CUDA-Graph decode speed i
    - `"mode": 0` (`CompilationMode.NONE`) skips TorchDynamo bytecode tracing and `PIECEWISE` graph-break callbacks (which otherwise break on mid-forward Python pass-index swaps), while `GPUModelRunner` still wraps the model in `CUDAGraphWrapper(runtime_mode=CUDAGraphMode.FULL)` — baking each pass's distinct KV/GDN buffer pointers and LoRA GEMMs sequentially into one native decode CUDA graph!
    - Add an explicit init guard (see `vllm_loop/dsv41_loop/plugin.py:730-748`) asserting either `enforce_eager=True` or `(compilation_config.mode == 0 and cudagraph_mode in {"NONE", "FULL_DECODE_ONLY", "FULL"})` so omitting `--compilation-config` fails fast in `<1s` instead of crashing inside TorchDynamo after weight loading.
 
+### 2.4 Fused BF16 Tensor-Core `addmm` LoRA Hooks (`4×` Fewer Kernels, `2.6×–2.9×` Faster Hook Execution)
+
+#### Why Naive Unmerged LoRA Hooks Still Slow Down Captured CUDA Graphs
+Even inside a captured `FULL_DECODE_ONLY` CUDA Graph, evaluating 8 unmerged LoRA adapters per layer (`wq_a`, `wkv`, `wq_b`, `wo_a`, `wo_b`, `w1`, `w3`, `w2`) via `.clone()` + `.to(float32)` + FP32 SIMT `matmul` + `* scale` + `.to(bfloat16)` + slice assignment launches **`52` extra GPU kernels per adapted layer** (`1,456` extra kernels/token across all `28` adapted layer-passes at `T=3`). On `4× H200` (`FULL_DECODE_ONLY`), this unmerged FP32 hook overhead measurably cost **`-7.9%` end-to-end decode throughput even at `T=1`** (`997.4 -> 918.7 tok/s` batch, `132.4 -> 121.6 tok/s` at `batch=1`) with zero extra layer passes.
+
+#### Three Bind-Time + Tensor-Core Optimizations (`vllm_loop/dsv41_loop/{math_ops,plugin}.py`)
+1. **Pre-Folded `scale` in `FP32` + Native `BF16` Tensor Cores (`DSV41_LOOP_FP32_LORA=1` Debug Fallback):**
+   - Multiply `B * (alpha / r)` in `FP32` once at weight-bind time before casting `(A, B_scaled)` to `torch.bfloat16`.
+   - `cuBLASLt` `BF16` Tensor-Core `mm` / `addmm` accumulates dot products internally in `FP32`, achieving **`98.9%` bitwise `BF16` parity** (max deviation `1` `BF16` ULP) against full `FP32` LoRA math on real `v41-000060` weights while eliminating `16` `.to(float32)` / `.to(bfloat16)` cast kernels and `8` `* scale` kernels per layer.
+2. **Dual-Projection Rank Concatenation (`fused_wqa_wkv` & `fused_w13`):**
+   - Whenever two LoRA adapters share the same input activation and write to adjacent slices of a fused base projection (`(wq_a, wkv)` on `_fused_wqa_wkv_gemm` and `(w1, w3)` on `shared_experts.gate_up_proj`), concatenate `A_cat = [A_1 | A_2]` (`[D, r_1 + r_2]`) and construct block-diagonal `B_blk = diag(scale * B_1, scale * B_2)` (`[r_1 + r_2, out_1 + out_2]`) once at bind time (`[5120, 32] @ [32, 1792]` for `(wq_a, wkv)` and `[5120, 32] @ [32, 2 * inter_local]` for `(w1, w3)`).
+   - Eliminates both full-buffer `.clone()` copies (`qr_kv.clone()`, `gate_up.clone()`), all 4 slice views/writes, and halves the GEMM count on both sites.
+3. **Out-of-Place `torch.addmm(base, x @ A, B_scaled)` (`beta=1.0`):**
+   - Fuses `base + mid @ B_scaled` into the second Tensor-Core GEMM epilogue (`0` `.clone()` copies, `0` residual `+` kernels on non-TP-reduced projections), cutting kernel launches **`4.0×` (`52 -> 13` kernels per adapted layer; `1,456 -> 364` kernels/token at `T=3`)**.
+   - Across `26` adapted layer-passes on GPU (`MPS` microbenchmark), LoRA hook execution time dropped **`2.86×` at `B=1` (`38.62 -> 13.51 ms/step`)** and **`2.60×` at `B=36` (`53.50 -> 20.61 ms/step`)**.
+
+```python
+def fuse_lora_pair_at_bind(
+    a1: torch.Tensor, b1: torch.Tensor,
+    a2: torch.Tensor, b2: torch.Tensor,
+    scale: float, device: torch.device, dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pre-concatenate A=[A1|A2] and block-diagonalize B=diag(s*B1, s*B2) in FP32 once at load."""
+    r1, out1 = b1.shape
+    r2, out2 = b2.shape
+    a_cat = torch.cat((a1.float(), a2.float()), dim=1)
+    b_blk = torch.zeros((r1 + r2, out1 + out2), dtype=torch.float32)
+    b_blk[:r1, :out1] = b1.float() * scale
+    b_blk[r1:, out1:] = b2.float() * scale
+    return a_cat.to(device=device, dtype=dtype).contiguous(), b_blk.to(device=device, dtype=dtype).contiguous()
+
+def lora_addmm(base: torch.Tensor, x: torch.Tensor, a: torch.Tensor, b_scaled: torch.Tensor) -> torch.Tensor:
+    """2-kernel BF16 Tensor-Core `base + (x @ a) @ b_scaled` (zero .clone(), casts, or scale mul)."""
+    if base.numel() == 0:
+        return base
+    x_in = x if x.dtype == a.dtype else x.to(a.dtype)
+    mid = torch.mm(x_in.reshape(-1, a.shape[0]), a)
+    out_dim = b_scaled.shape[1]
+    if base.dtype == a.dtype and base.is_contiguous():
+        return torch.addmm(base.view(-1, out_dim), mid, b_scaled).view(base.shape)
+    delta = torch.mm(mid, b_scaled).view(base.shape)
+    return base + (delta if delta.dtype == base.dtype else delta.to(base.dtype))
+```
+
 ---
 
 ## 3. Hardware Unified Memory (`cudaMallocManaged`) Paging for Large Frozen MoEs Near VRAM Cap
@@ -168,9 +212,3 @@ You do **not** need TorchDynamo (`mode=3`) to get full CUDA-Graph decode speed i
 When looping large MoE models on `80–96 GB` GPUs where frozen base expert weights + `T=3` activations approach HBM capacity:
 - **In `MLX-CUDA` (`mlx-stq-trainer/src/exl3_mlx/qmm_moe.py`):** Setting `EXL3_QMM_PIN_LAYERS="all"` (`pin_gpu=True`) stores frozen quantized `mx.array` expert banks in MLX's **`cudaMallocManaged` Unified Memory** pool rather than pageable CPU `numpy` arrays (`pin_gpu=False`), accelerating `T=3` steps by **`3×–9×`** (`28s–80s/step` vs `236s–289s/step`) while letting Blackwell hardware page cold expert blocks cleanly whenever `cudaMallocAsync` needs scratch space (verified past `24k`-token `T=3` steps once transient head/reference tensors are freed before backward).
 - **In `PyTorch`:** Standard `.to("cuda")` uses `CUDACachingAllocator` (`cudaMalloc` / `cudaMallocAsync`), which **cannot** oversubscribe HBM via Unified Memory paging. To get hardware UVM paging for frozen MoE expert banks in PyTorch without ZeRO-Offload CPU stalls, allocate only the frozen expert tensors inside a `torch.cuda.MemPool` backed by `torch.cuda.memory.CUDAPluggableAllocator` (`cudaMallocManaged` + `cudaMemAdvise(..., cudaMemAdviseSetReadMostly, device)`), and ensure container `cgroup` host RAM (`/sys/fs/cgroup/memory.max`) has headroom for evicted pages.
-
-### 2.4 Fused BF16 Tensor-Core `addmm` LoRA Hooks (`4×` Fewer Kernels, Zero `.clone()` / FP32 Casts)
-
-Even inside a captured `FULL_DECODE_ONLY` CUDA Graph, evaluating 8 unmerged LoRA adapters per layer (`wq_a`, `wkv`, `wq_b`, `wo_a`, `wo_b`, `w1`, `w3`, `w2`) via `.clone()` + `.to(float32)` + FP32 SIMT `matmul` + `* scale` + `.to(bfloat16)` launches `52` extra CUDA kernels per adapted layer (`1,352` kernels per token at `T=3`, adding `~8%` decode overhead even at `T=1`). `ShardedLayerLoRA` eliminates this overhead at bind time:
-- **Pre-folded scale + native `BF16` Tensor Cores:** `scale` is folded into `B` in `FP32` once at bind time before casting `(A, B_scaled)` to `torch.bfloat16` (`98.9%` bitwise BF16 parity on `v4.1` weights; `DSV41_LOOP_FP32_LORA=1` retains `FP32` debug mode).
-- **Dual-projection fusion + `torch.addmm` (`beta=1.0`):** `(wq_a, wkv)` (`[5120, 32] @ [32, 1792]`) and `(w1, w3)` (`[5120, 32] @ [32, 2 * inter_local]`) are pre-concatenated / block-diagonalized at bind time and accumulated via out-of-place `torch.addmm(base, x @ A, B_scaled)`, eliminating `qr_kv.clone()`, `gate_up.clone()`, all FP32 casts, and `* scale` kernels (`52 -> 13` kernels per adapted layer).
