@@ -120,7 +120,7 @@ def _ref_loss(m, h, pre, ids, ls, ce_w, kl, stop):
     kl_top = mx.sum(p * (kl["lp"] - s_top), axis=-1)
     pt = mx.maximum(1.0 - mx.sum(p, axis=-1), 1e-7)
     qt = mx.maximum(1.0 - mx.minimum(mx.sum(mx.exp(s_top), axis=-1), 1.0 - 1e-7), 1e-7)
-    loss = loss + kl["w"] * mx.mean(kl_top + mx.maximum(pt * (mx.log(pt) - mx.log(qt)), 0.0))
+    loss = loss + kl["w"] * mx.mean(mx.maximum(kl_top + pt * (mx.log(pt) - mx.log(qt)), 0.0))
     gap = mx.maximum(lg[:, stop["id"]] - lse - stop["ref"], 0.0)
     msk = mx.array(np.asarray(stop["mask"], np.float32))
     return loss + stop["w"] * mx.sum(gap * gap * msk) / max(1.0, float(np.sum(stop["mask"])))

@@ -585,3 +585,30 @@ def test_untouched_deeper_pass_entries_frozen_and_clip_telemetry(tmp_path):
     )
     assert st["clip_scale"] < 0.2
     assert st["clip_scale_loop"] is not None and st["clip_scale_loop"] < 0.05
+
+
+def test_lumped_kl_exact_when_student_tail_exceeds_teacher_tail():
+    """Verify (k+1)-bin lumped KL in head_ce_kl matches exact Gibbs KL when q_tail > p_tail."""
+    m = _stem_model(core=(22, 23), passes=2, coda_lora_layers=1, b_init_scale=8.0, fp32=True)
+    row = _rows(1)[0]
+    h, pre, _, _ = m.forward(row, {L: {} for L in m.layers}, 2.0, keep=False)
+    ids, ls = row["input_ids"], int(row["loss_start"])
+    n = len(ids) - ls
+    k = 8
+    rel = np.arange(n, dtype=np.int64)
+    # Sharper teacher (low tail) vs flattened student (higher q_tail > p_tail)
+    idx, rlp, _ = LP.teacher_topk(m, h * 2.5, pre, rel + ls - 1, k=k)
+    kl = {"rel": rel, "idx": idx, "lp": rlp, "w": 1.0}
+    _, _, info = LP.head_ce_kl(m, h * 0.4, pre, ids, ls, ce_w=np.zeros(n, np.float32), kl=kl)
+
+    # Exact (k+1)-bin lumped KL reference
+    hidden = LP.final_collapse(h * 0.4, pre, m.norm, m.cfg["rms_norm_eps"])
+    lg = LP._logits(hidden[ls - 1 : len(ids) - 1], m.head)
+    lse = mx.logsumexp(lg, axis=-1, keepdims=True)
+    s_top = mx.take_along_axis(lg, idx, axis=-1) - lse
+    p_top = mx.exp(rlp)
+    p_tail = mx.maximum(1.0 - mx.sum(p_top, axis=-1), 1e-7)
+    q_tail = mx.maximum(1.0 - mx.minimum(mx.sum(mx.exp(s_top), axis=-1), 1.0 - 1e-7), 1e-7)
+    assert bool(mx.any(q_tail > p_tail).item())
+    exact = float(mx.mean(mx.maximum(mx.sum(p_top * (rlp - s_top), axis=-1) + p_tail * (mx.log(p_tail) - mx.log(q_tail)), 0.0)).item())
+    assert info["kl_mean"] == pytest.approx(exact, rel=1e-5, abs=1e-6)
