@@ -913,6 +913,95 @@ class LoopModel(T.Model):
             out.append(-nll)
         return out
 
+    def final_states_multi(self, rows, lora, scale, depths, *, include_control_t1=False, include_anchor_t2=False):
+        """Bit-exact shared-chain multi-depth forward in stem mode (keep=False, loop_cd_omega=0):
+        runs _load_rows, prelude, and core pass 0..max(depths)-1 ONCE, branching through the coda at each requested
+        depth and reusing (anchor, s_0) directly for T=1 control and T=2 anchor-only ablations (~2x fewer layer ops).
+        Returns {key: (hs, pres)} where keys are ints in `depths`, plus optional 'control_t1' and 'anchor_t2'."""
+        depths = sorted({int(d) for d in depths})
+        if (not self.stem) or self.control or float(self.loop_cd_omega) != 0.0:
+            raise ValueError("final_states_multi requires stem mode with control=False and loop_cd_omega=0")
+        need_loop = any(d > 1 for d in depths) or include_control_t1 or include_anchor_t2
+        if need_loop and self.loop is None:
+            raise ValueError("depths > 1 / ablations need set_loop(params)")
+        drm = bool(self.spec.delta_rms_match)
+        hs, pres, state = self._load_rows(rows, self._comp_for(lora, scale))
+
+        def run_stack(layers, hs_in, pres_in, lora_map):
+            h_cur, p_cur = hs_in, pres_in
+            for L in layers:
+                layer = Layer(self.weights[L], scale, keep_ffn_side=False, keep_attn_side=False)
+                h_cur, p_cur, _ = layer.forward(h_cur, p_cur, lora_map.get(L, {}), state)
+            return h_cur, p_cur
+
+        def run_coda(hs_in, pres_in, sel_in, adapted):
+            state["selected"] = list(sel_in)
+            cmap = self.loop["coda_lora"] if adapted else {}
+            return run_stack(self.coda, hs_in, pres_in, cmap)
+
+        # 1. Shared prelude (layers < core_start)
+        hs, pres = run_stack(self.prelude, hs, pres, {})
+        anchor = (hs, pres)
+        sel0 = list(state["selected"])
+
+        out = {}
+        max_d = max(depths) if depths else 0
+        need_s0 = max_d >= 1 or include_anchor_t2
+        s0 = None
+        if need_s0:
+            # Pass 0 (stock core, shared by T=1, T=2..max_d, and anchor_t2)
+            state["selected"] = list(sel0)
+            hs, pres = run_stack(self.core, anchor[0], anchor[1], {})
+            s0 = (hs, pres)
+            sel_p0 = list(state["selected"])
+            if 1 in depths:
+                out[1] = run_coda(hs, pres, sel_p0, adapted=False)
+            # Passes 1..max_d-1 (shared core_lora chain)
+            for p in range(1, max_d):
+                q = self._q(p)
+                e = self.loop["entry"][q]
+                hs = [entry_forward(anchor[0][r], hs[r], e, zero=self._zero[q], delta_rms_match=drm)
+                      for r in range(len(hs))]
+                pres = anchor[1]
+                state["selected"] = list(sel0)
+                hs, pres = run_stack(self.core, hs, pres, self.loop["core_lora"])
+                sel_p = list(state["selected"])
+                if (p + 1) in depths:
+                    out[p + 1] = run_coda(hs, pres, sel_p, adapted=True)
+
+        if include_control_t1:
+            state["selected"] = list(sel0)
+            ch, cp = run_stack(self.core, anchor[0], anchor[1], self.loop["core_lora"])
+            sel_c = list(state["selected"])
+            out["control_t1"] = run_coda(ch, cp, sel_c, adapted=True)
+
+        if include_anchor_t2:
+            e1 = anchor_only_loop(self.loop, delta_rms_match=drm)["entry"][self._q(1)]
+            z1 = entry_is_zero(e1)
+            ah = [entry_forward(anchor[0][r], s0[0][r], e1, zero=z1, delta_rms_match=drm)
+                  for r in range(len(anchor[0]))]
+            state["selected"] = list(sel0)
+            ah, ap = run_stack(self.core, ah, anchor[1], self.loop["core_lora"])
+            sel_a = list(state["selected"])
+            out["anchor_t2"] = run_coda(ah, ap, sel_a, adapted=True)
+
+        return out
+
+    def logprobs_multi(self, rows, lora, scale, depths, *, include_control_t1=False, include_anchor_t2=False):
+        states = self.final_states_multi(rows, lora, scale, depths,
+                                         include_control_t1=include_control_t1,
+                                         include_anchor_t2=include_anchor_t2)
+        res = {}
+        for k, (hs, pres) in states.items():
+            lps = []
+            for i, r in enumerate(rows):
+                nll, _, _, _, _ = row_head_tokens(hs[i], pres[i], self.norm, self.cfg["rms_norm_eps"],
+                                                  r["input_ids"], r["loss_start"], self.head,
+                                                  lambda x: np.zeros_like(x))
+                lps.append(-nll)
+            res[k] = lps
+        return res
+
     def rows_grads_fn(self, rows, lora, scale, head_fn, *, teacher=False, force_carry=False,
                       carry_masks=None, elide_masks=None, prev_pass=False):
         """Generic looped rows_grads: head_fn(i, h, pre, teacher_state_or_None) -> (d h, d pre, info) per row.

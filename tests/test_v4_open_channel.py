@@ -471,3 +471,44 @@ def test_warmstart_entry_from_sushi_export_and_pass_clamp(tmp_path):
         assert float(np.max(np.abs(gs_q - gs_q[:, :1]))) == 0.0
         assert float(np.max(np.abs(gm_q - gm_q[:, :1]))) == 0.0
 
+
+def test_shared_chain_val_multi_bit_exact():
+    """Shared-chain val_nll_multi + cached Stock T=1 in val_record must match separate-depth val_nll bit-for-bit."""
+    import loop_sft_train as TR
+
+    m = _stem_model(core=(22, 23), passes=4, coda_lora_layers=1, b_init_scale=8.0)
+    rng = np.random.default_rng(77)
+    flat = LP.loop_to_tensors(m.loop)
+    for k in list(flat):
+        if k.endswith((".lora_b", ".gs", ".gm")):
+            flat[k] = (0.08 * rng.standard_normal(flat[k].shape)).astype(np.float32)
+    m.set_loop(LP.tensors_to_loop(flat, m.spec))
+
+    rows = _rows(3)
+    # Mix in a masked row as well to exercise loss_mask selection parity
+    rows[2] = dict(rows[2], loss_mask=[0] * 4 + [1, 0, 1] * ((len(rows[2]["input_ids"]) - 4) // 3) + [1] * ((len(rows[2]["input_ids"]) - 4) % 3))
+
+    # Legacy 6 separate passes
+    ref_t = S.val_nll(m, rows, [1, 2, 3, 4], scale=2.0)
+    ref_ctl = S.val_nll(m, rows, [1], scale=2.0, control_t1=True)[1]
+    ref_anc = S.val_nll(m, rows, [2], scale=2.0, ablate=LP.anchor_only_loop)[2]
+
+    # Single shared-chain multi-depth pass
+    fast = S.val_nll_multi(m, rows, [1, 2, 3, 4], scale=2.0, include_control_t1=True, include_anchor_t2=True)
+    for d in (1, 2, 3, 4):
+        assert fast[d] == ref_t[d], f"depth {d}: {fast[d]} != {ref_t[d]}"
+    assert fast["control_t1"] == ref_ctl
+    assert fast["anchor_t2"] == ref_anc
+
+    # Verify val_record stock_t1_cache populates on step 0 and reuses exact T=1 on step 100
+    cache = {}
+    r0 = TR.val_record(m, rows, [1, 2, 3, 4], 2.0, 0, False, 0, "val", stock_t1_cache=cache)
+    assert cache[("val", 3)] == ref_t[1]
+    assert r0["nll_by_T"][1] == ref_t[1]
+    r100 = TR.val_record(m, rows, [1, 2, 3, 4], 2.0, 0, False, 100, "val", stock_t1_cache=cache)
+    for d in (1, 2, 3, 4):
+        assert r100["nll_by_T"][d] == ref_t[d]
+    assert r100["nll_t1_control"] == ref_ctl
+    assert r100["nll_by_T_anchor"][2] == ref_anc
+    assert r100["state_gain_t2"] == ref_anc - ref_t[2]
+    assert r100["loop_gain_by_T"][2] == ref_ctl - ref_t[2]

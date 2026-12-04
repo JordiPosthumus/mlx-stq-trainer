@@ -701,6 +701,37 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
     return out
 
 
+def val_nll_multi(model, rows, depths, scale=2.0, batch=2, *, batch_tokens=0,
+                  include_control_t1=False, include_anchor_t2=False):
+    """Bit-exact shared-chain version of calling val_nll separately across `depths`, control_t1, and anchor_t2.
+    Returns {key: mean_nll} for each int in `depths` plus optional 'control_t1' and 'anchor_t2'."""
+    depths = [int(d) for d in depths]
+    if (not model.stem) or model.control or float(model.loop_cd_omega) != 0.0:
+        out = val_nll(model, rows, depths, scale, batch, batch_tokens=batch_tokens)
+        if include_control_t1:
+            out["control_t1"] = val_nll(model, rows, [1], scale, batch, batch_tokens=batch_tokens, control_t1=True)[1]
+        if include_anchor_t2:
+            out["anchor_t2"] = val_nll(model, rows, [2], scale, batch, batch_tokens=batch_tokens,
+                                       ablate=LP.anchor_only_loop)[2]
+        return out
+    none = {L: {} for L in model.layers}
+    keys = list(depths) + (["control_t1"] if include_control_t1 else []) + (["anchor_t2"] if include_anchor_t2 else [])
+    vals = {k: [] for k in keys}
+    for grp in pass_groups(rows, batch, batch_tokens):
+        res = model.logprobs_multi(grp, none, scale, depths,
+                                   include_control_t1=include_control_t1,
+                                   include_anchor_t2=include_anchor_t2)
+        for k in keys:
+            for r, lp in zip(grp, res[k]):
+                lp = np.asarray(lp, np.float64)
+                ls = int(r["loss_start"])
+                if r.get("loss_mask") is not None:
+                    sel = np.asarray(r["loss_mask"][ls:], bool)
+                    lp = lp[sel]
+                vals[k].append(float(-np.mean(lp)))
+    return {k: (float(np.mean(v)) if v else None) for k, v in vals.items()}
+
+
 def estimate(times, steps):
     """The estimation-postmortem rule: project from the p90 of real step times, plus 15 %."""
     t = np.asarray(times, np.float64)
