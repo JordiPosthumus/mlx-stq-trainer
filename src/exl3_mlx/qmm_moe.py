@@ -631,7 +631,8 @@ def load_mxfp4_head_norm(index: _SafetensorIndex) -> tuple[mx.array, mx.array]:
 
 def parse_pin_layers(layers: tuple[int, ...]) -> set[int]:
     """Parse EXL3_QMM_PIN_LAYERS (e.g. '24-35', 'all', 'none'). Default: all layers pinned in VRAM."""
-    spec = (os.environ.get("EXL3_QMM_PIN_LAYERS", "all") or "all").strip().lower()
+    raw = os.environ.get("EXL3_QMM_PIN_LAYERS")
+    spec = ("all" if raw is None else raw).strip().lower()
     if spec in ("all", "*"):
         return set(layers)
     if spec in ("none", "0", ""):

@@ -65,7 +65,9 @@ def parse_args(argv=None):
                          "fixed cost; activation memory grows ~3 MB/token at T = 3)")
     ap.add_argument("--lr", type=float, default=1e-4, help="entry mixers A/B and gm (gs uses lr * --gate-lr-mult)")
     ap.add_argument("--gate-lr-mult", type=float, default=15.0,
-                    help="entry gs gate trains at lr * this (gm stays at lr so gm opens in sync with A/B)")
+                    help="entry gs gate trains at lr * this")
+    ap.add_argument("--gm-lr-mult", type=float, default=1.0,
+                    help="entry gm gate trains at lr * this (1.0 for delta_rms_match; 10-15 for sushi-compat mHC)")
     ap.add_argument("--lora-lr", type=float, default=3e-5, help="core / coda LoRA")
     ap.add_argument("--warmup-frac", type=float, default=0.05)
     ap.add_argument("--min-lr-ratio", type=float, default=0.1)
@@ -103,8 +105,26 @@ def parse_args(argv=None):
                     help="v4 Phase A: freeze core_lora & coda_lora for steps 1..N while opening entry channel")
     ap.add_argument("--anchor-dropout", type=float, default=0.0,
                     help="v4 Phase B: probability per supervised T>=2 micro-batch of forcing gs_eff=1.0 (force_carry)")
+    ap.add_argument("--tie-stream-gates", action="store_true",
+                    help="v4 mHC: tie gs and gm across hidden dim per mHC stream [hc, 1] -> [hc, D] and clamp gs >= 0")
     ap.add_argument("--warmstart-loop", default="",
                     help="v4 surgical tune: load core_lora + active coda_lora from existing ckpt/export, fresh entry")
+    ap.add_argument("--warmstart-entry", default="",
+                    help="v4.1: load entry (a,b,gs,gm) from existing ckpt/export (e.g. Phase-A pre-aligned entry)")
+    ap.add_argument("--warmstart-entry-min-gs", type=float, default=0.0,
+                    help="v4.1: if > 0, clamp warmstarted entry gs >= atanh(this) (e.g. 0.05 -> 5%% state carry)")
+    ap.add_argument("--partial-anchor-dropout", action="store_true",
+                    help="v4.1: on anchor_dropout steps, force gs_eff=1 on 50%% token spans so gs keeps direct grad")
+    ap.add_argument("--cot-elision-prob", type=float, default=0.0,
+                    help="v4.1: probability on T >= 3 sup steps of eliding <think> clauses in anchor/entry")
+    ap.add_argument("--cot-elision-frac", type=float, default=0.20,
+                    help="v4.1: fraction of <think> tokens elided when CoT elision triggers")
+    ap.add_argument("--prog-margin-w", type=float, default=0.0,
+                    help="v4.1: Dual Progressive Margin weight (0 = disabled)")
+    ap.add_argument("--prog-margin-d1", type=float, default=0.05,
+                    help="v4.1: target NLL margin below T=1 reference on uncertain tokens")
+    ap.add_argument("--prog-margin-prev", type=float, default=0.025,
+                    help="v4.1: target NLL margin below pass T-1 on T >= 3 steps")
     ap.add_argument("--targets", default="all",
                     help="'all' (8 sites) or comma-separated subset (e.g. wq_a,wkv,wq_b,wo_b,w2)")
     ap.add_argument("--indep-cursors", action="store_true",
@@ -202,7 +222,7 @@ def main(argv=None):
     cfg = S.SFTConfig(steps=a.steps, rows_per_step=a.rows_per_step, rows_per_pass=a.rows_per_pass,
                       pass_tokens=a.pass_tokens,
                       max_train_passes=a.max_train_passes, t2_prob=a.t2_prob, ret_frac=a.ret_frac, lr=a.lr,
-                      gate_lr_mult=a.gate_lr_mult,
+                      gate_lr_mult=a.gate_lr_mult, gm_lr_mult=a.gm_lr_mult,
                       lora_lr=a.lora_lr, wd=a.wd, warmup_frac=a.warmup_frac, min_lr_ratio=a.min_lr_ratio,
                       lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all,
                       kl_window=a.kl_window, kl_topk=a.kl_topk, lam_stop=a.lam_stop,
@@ -211,7 +231,16 @@ def main(argv=None):
                       scale=a.scale, seed=a.seed, control=a.control,
                       targets=targets_cfg, indep_cursors=a.indep_cursors,
                       freeze_lora_steps=a.freeze_lora_steps, anchor_dropout=a.anchor_dropout,
-                      warmstart_loop=a.warmstart_loop)
+                      tie_stream_gates=bool(a.tie_stream_gates),
+                      warmstart_loop=a.warmstart_loop,
+                      warmstart_entry=a.warmstart_entry,
+                      warmstart_entry_min_gs=a.warmstart_entry_min_gs,
+                      partial_anchor_dropout=bool(a.partial_anchor_dropout),
+                      cot_elision_prob=a.cot_elision_prob,
+                      cot_elision_frac=a.cot_elision_frac,
+                      prog_margin_w=a.prog_margin_w,
+                      prog_margin_d1=a.prog_margin_d1,
+                      prog_margin_prev=a.prog_margin_prev)
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if tr.warmstart_info and not a.resume:
         log({"event": "warmstart", **tr.warmstart_info})
@@ -301,7 +330,8 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
         rec["nll_t1_control"] = t1_ctl
         rec["nll_by_T_gates0"] = {t: t1_ctl for t in loop_ts}
         rec["loop_gain_by_T"] = {t: t1_ctl - rec["nll_by_T"][t] for t in loop_ts}
-        anc = S.val_nll(model, rows, [2], scale, batch_tokens=pass_tokens, ablate=LP.anchor_only_loop)
+        anc = S.val_nll(model, rows, [2], scale, batch_tokens=pass_tokens,
+                        ablate=lambda lp: LP.anchor_only_loop(lp, delta_rms_match=model.spec.delta_rms_match))
         rec["nll_by_T_anchor"] = anc
         rec["loop_state_gain_by_T"] = {2: anc[2] - rec["nll_by_T"][2]}
         rec["state_gain_t2"] = anc[2] - rec["nll_by_T"][2]

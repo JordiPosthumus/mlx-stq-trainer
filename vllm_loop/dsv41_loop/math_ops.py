@@ -187,16 +187,18 @@ class WorkspaceEntryWeights:
             is_zero=self.is_zero,
         )
 
-    def anchor_only(self) -> WorkspaceEntryWeights:
-        """Exact match to `exl3_mlx.loop.anchor_only_loop`: zero `gs` and state-reading `a[:D]`."""
+    def anchor_only(self, *, delta_rms_match: bool = False) -> WorkspaceEntryWeights:
+        """Exact match to `exl3_mlx.loop.anchor_only_loop`: zero `gs` and state-reading `a[:D]`
+        (and zero `gm` when `delta_rms_match=True` to avoid scale-invariant RMS re-inflation)."""
         d = self.gs.shape[-1]
         a_anc = self.a.clone()
         a_anc[:d, :].zero_()
         gs_zero = torch.zeros_like(self.gs)
-        is_zero = bool(torch.count_nonzero(self.gm) == 0)
+        gm_anc = torch.zeros_like(self.gm) if delta_rms_match else self.gm.clone()
+        is_zero = True if delta_rms_match else bool(torch.count_nonzero(gm_anc) == 0)
         return WorkspaceEntryWeights(
             gs=gs_zero,
-            gm=self.gm.clone(),
+            gm=gm_anc,
             a=a_anc,
             b=self.b.clone(),
             is_zero=is_zero,

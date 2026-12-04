@@ -123,16 +123,27 @@ def rms_match(src, ref):
     return src * (_rms(ref) / _rms(src))
 
 
-def entry_apply(anchor, s, gs, gm, a, b, *, force_carry=False, delta_rms_match=False):
+def entry_apply(anchor, s, gs, gm, a, b, *, force_carry=False, delta_rms_match=False,
+                carry_mask=None, elide_mask=None):
     """Workspace entry per stream: anchor, s [S, hc, D] (bf16) -> [S, hc, D] in anchor's dtype (fp32 inside).
     force_carry=True (Anchor-Carry Dropout): overrides gs_eff = 1.0 (x = s_hat + gm_term) while keeping na in [ns, na].
+    carry_mask: optional [S] float32 in [0, 1] for partial-span forced state carry (gs remains differentiable elsewhere).
+    elide_mask: optional [S] float32 in [0, 1] for CoT <think> span elision (forces gs_eff = 1.0 and zeros na on span).
     delta_rms_match=True: scales delta to ref_af = stop_gradient(af) RMS and bounds gm via tanh(gm)."""
     af, sf = anchor.astype(mx.float32), s.astype(mx.float32)
     ref_af = mx.stop_gradient(af) if delta_rms_match else af
     ns, na = sf / _rms(sf), af / _rms(af)
+    if elide_mask is not None:
+        em = elide_mask.astype(mx.float32).reshape(-1, 1, 1)
+        na = (1.0 - em) * na
     s_hat = ns * (_rms(ref_af) / _rms(ns))
     delta = (mx.concatenate([ns, na], axis=-1) @ a) @ b
-    gs_eff = 1.0 if force_carry else mx.tanh(gs)
+    gs_eff = mx.ones_like(mx.tanh(gs)) if force_carry else mx.tanh(gs)
+    if carry_mask is not None:
+        cm = carry_mask.astype(mx.float32).reshape(-1, 1, 1)
+        gs_eff = cm + (1.0 - cm) * gs_eff
+    if elide_mask is not None:
+        gs_eff = em + (1.0 - em) * gs_eff
     gm_term = mx.tanh(gm) * rms_match(delta, ref_af) if delta_rms_match else gm * delta
     out = af + gs_eff * (s_hat - af) + gm_term
     return out.astype(anchor.dtype)
@@ -160,26 +171,38 @@ def entry_is_zero(e):
     return not (bool(mx.any(e["gs"] != 0).item()) or bool(mx.any(e["gm"] != 0).item()))
 
 
-def entry_forward(anchor, s, e, *, zero=None, chunk=ENTRY_TOKEN_CHUNK, force_carry=False, delta_rms_match=False):
-    """Token-chunked entry (every op is per token). zero=True returns the anchor itself unless force_carry=True."""
-    if not force_carry and (zero if zero is not None else entry_is_zero(e)):
+def entry_forward(anchor, s, e, *, zero=None, chunk=ENTRY_TOKEN_CHUNK, force_carry=False, delta_rms_match=False,
+                  carry_mask=None, elide_mask=None):
+    """Token-chunked entry (every op is per token). zero=True returns the anchor itself unless force_carry or masks set."""
+    has_mask = (carry_mask is not None) or (elide_mask is not None)
+    if not force_carry and not has_mask and (zero if zero is not None else entry_is_zero(e)):
         return anchor
+    cm_mx = None if carry_mask is None else mx.array(np.asarray(carry_mask, np.float32))
+    em_mx = None if elide_mask is None else mx.array(np.asarray(elide_mask, np.float32))
     parts = [entry_apply(anchor[c0:c0 + chunk], s[c0:c0 + chunk], e["gs"], e["gm"], e["a"], e["b"],
-                         force_carry=force_carry, delta_rms_match=delta_rms_match)
+                         force_carry=force_carry, delta_rms_match=delta_rms_match,
+                         carry_mask=None if cm_mx is None else cm_mx[c0:c0 + chunk],
+                         elide_mask=None if em_mx is None else em_mx[c0:c0 + chunk])
              for c0 in range(0, anchor.shape[0], chunk)]
     out = mx.concatenate(parts, axis=0)
     mx.eval(out)
     return out
 
 
-def entry_vjp(anchor, s, e, d_out, *, chunk=ENTRY_TOKEN_CHUNK, force_carry=False, delta_rms_match=False):
+def entry_vjp(anchor, s, e, d_out, *, chunk=ENTRY_TOKEN_CHUNK, force_carry=False, delta_rms_match=False,
+              carry_mask=None, elide_mask=None):
     """(d anchor, d s, {name: d param fp32}) of entry_apply given d_out (anchor's dtype), token-chunked; the parameter
     grads are summed over chunks in fp32."""
+    cm_mx = None if carry_mask is None else mx.array(np.asarray(carry_mask, np.float32))
+    em_mx = None if elide_mask is None else mx.array(np.asarray(elide_mask, np.float32))
     da_parts, ds_parts, acc = [], [], None
     for c0 in range(0, anchor.shape[0], chunk):
         prim = [anchor[c0:c0 + chunk], s[c0:c0 + chunk], e["gs"], e["gm"], e["a"], e["b"]]
-        _, g = mx.vjp(lambda a_, s_, gs, gm, A, B: entry_apply(a_, s_, gs, gm, A, B, force_carry=force_carry,
-                                                               delta_rms_match=delta_rms_match),
+        cm_c = None if cm_mx is None else cm_mx[c0:c0 + chunk]
+        em_c = None if em_mx is None else em_mx[c0:c0 + chunk]
+        _, g = mx.vjp(lambda a_, s_, gs, gm, A, B, cm_c=cm_c, em_c=em_c:
+                      entry_apply(a_, s_, gs, gm, A, B, force_carry=force_carry,
+                                  delta_rms_match=delta_rms_match, carry_mask=cm_c, elide_mask=em_c),
                       prim, [d_out[c0:c0 + chunk]])
         mx.eval(*g)
         da_parts.append(g[0])
@@ -382,12 +405,14 @@ def zero_loop(loop):
     return out
 
 
-def anchor_only_loop(loop):
+def anchor_only_loop(loop, *, delta_rms_match=False):
     """The entries with the looped state cut out: gs = 0 and the state half of the mixer (a[:D], the rows that read the
-    normalized s) = 0, keeping gm, the anchor half a[D:] and b. Pass p >= 1 then recomputes the core from
-    anchor + gm * (na @ a[D:]) @ b, an input adapter that sees no earlier pass. zero_loop removes that adapter as well, so
-    nll(gates 0) - nll(trained) credits the loop with adapter capacity; nll(anchor-only) - nll(trained) is what the
-    looped state itself contributes (review 2026-11-28)."""
+    normalized s) = 0, keeping gm, the anchor half a[D:] and b (or zeroing gm too when delta_rms_match=True, because
+    rms_match() is scale-invariant above ~3*sqrt(eps) and would otherwise re-inflate the anchor-only delta to full
+    |tanh(gm)| * RMS(anchor)). Pass p >= 1 then recomputes the core from anchor + gm * (na @ a[D:]) @ b (or bare anchor
+    under delta_rms_match=True), an input adapter that sees no earlier pass."""
+    if delta_rms_match:
+        return zero_loop(loop)
     out = dict(loop)
     ent = {}
     for q, e in loop["entry"].items():
@@ -485,7 +510,27 @@ def teacher_topk(model, h, pre, positions, k=128, extra_ids=(), chunk=32):
     return cat(idx), cat(lp), cat(ex)
 
 
-def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chunk=32):
+def token_nll(model, h, pre, ids, loss_start, chunk=32):
+    """Detached per-token NLL (numpy float32 [n]) over ids[loss_start:] for Dual Progressive Margin references."""
+    ids = [int(t) for t in ids]
+    s = len(ids) - 1
+    ls = int(loss_start)
+    n = s - ls + 1
+    hidden = final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
+    rows = hidden[ls - 1:s]
+    tgt = np.asarray(ids[ls:], np.int32)
+    out = np.zeros(n, np.float32)
+    for c0 in range(0, n, chunk):
+        c1 = min(n, c0 + chunk)
+        lg = _logits(rows[c0:c1], model.head)
+        lse = mx.logsumexp(lg, axis=-1)
+        lp = mx.take_along_axis(lg, mx.array(tgt[c0:c1])[:, None], axis=-1)[:, 0] - lse
+        mx.eval(lp)
+        out[c0:c1] = np.array(-lp, np.float32)
+    return out
+
+
+def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, prog=None, chunk=32):
     """Loss and (d h, d pre) of one row's head: sum_t ce_w[t] * NLL_t over the supervised span (ids[loss_start:]) +
     kl['w'] * mean over kl['rel'] positions of the looped-Qwen sparse KL(teacher top-k || student) (with the tail mass)
     + stop['w'] * mean over stop['mask'] positions of relu(logp(stop_id) - teacher logp(stop_id))^2 (the v3 one-sided
@@ -503,7 +548,14 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
     kl_pos = {int(p): j for j, p in enumerate(kl_rel)}
     st_mask = np.asarray(stop["mask"], bool) if stop else np.zeros(n, bool)
     n_kl, n_st = max(1, len(kl_rel)), max(1, int(st_mask.sum()))
-    parts, tot = [], {"ce": 0.0, "kl": 0.0, "stop": 0.0, "nll": np.zeros(n, np.float32)}
+    prog_w = float(prog["w"]) if prog and float(prog.get("w", 0.0)) > 0 else 0.0
+    ref_nll = np.asarray(prog["ref_nll"], np.float32) if (prog_w > 0 and prog.get("ref_nll") is not None) else None
+    prev_nll = np.asarray(prog["prev_nll"], np.float32) if (prog_w > 0 and prog.get("prev_nll") is not None) else None
+    m_d1 = float(prog.get("m_d1", 0.05)) if prog_w > 0 else 0.0
+    m_prev = float(prog.get("m_prev", 0.025)) if prog_w > 0 else 0.0
+    min_ref1 = max(0.10, m_d1 + 0.05)
+    min_ref2 = max(0.08, m_prev + 0.04)
+    parts, tot = [], {"ce": 0.0, "kl": 0.0, "stop": 0.0, "prog": 0.0, "nll": np.zeros(n, np.float32)}
     for c0 in range(0, n, chunk):
         c1 = min(n, c0 + chunk)
         x = rows[c0:c1]
@@ -512,8 +564,10 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
         jj = [kl_pos[p] for p in range(c0, c1) if p in kl_pos]
         rr = mx.array([p - c0 for p in range(c0, c1) if p in kl_pos], dtype=mx.int32) if jj else None
         sm = mx.array(st_mask[c0:c1].astype(np.float32)) if stop is not None else None
+        ref_c = mx.array(ref_nll[c0:c1]) if ref_nll is not None else None
+        prev_c = mx.array(prev_nll[c0:c1]) if prev_nll is not None else None
 
-        def f(xx, rr=rr, jj=jj, t_c=t_c, w_c=w_c, sm=sm, c0=c0, c1=c1):
+        def f(xx, rr=rr, jj=jj, t_c=t_c, w_c=w_c, sm=sm, ref_c=ref_c, prev_c=prev_c, c0=c0, c1=c1):
             lg = _logits(xx, model.head)
             lse = mx.logsumexp(lg, axis=-1)
             lp_t = mx.take_along_axis(lg, t_c[:, None], axis=-1)[:, 0] - lse
@@ -537,17 +591,28 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
                 lp_s = lg[:, stop["id"]] - lse
                 gap = mx.maximum(lp_s - stop["ref"][c0:c1], 0.0)
                 stv = mx.sum(gap * gap * sm)
-            loss = ce + (kl["w"] / n_kl if kl else 0.0) * klv + (stop["w"] / n_st if stop else 0.0) * stv
-            return loss, ce, klv, stv, -lp_t
+            prgv = mx.array(0.0)
+            if ref_c is not None:
+                h1 = mx.where(ref_c > min_ref1, mx.maximum(-lp_t - ref_c + m_d1, 0.0), 0.0)
+                prgv = mx.sum(w_c * h1)
+            if prev_c is not None:
+                h2 = mx.where(prev_c > min_ref2, mx.maximum(-lp_t - prev_c + m_prev, 0.0), 0.0)
+                prgv = prgv + mx.sum(w_c * h2)
+            loss = (ce + (kl["w"] / n_kl if kl else 0.0) * klv
+                    + (stop["w"] / n_st if stop else 0.0) * stv + prog_w * prgv)
+            return loss, ce, klv, stv, prgv, -lp_t
 
-        outs, (dx,) = mx.vjp(lambda xx: list(f(xx)), [x],
-                             [mx.array(1.0), mx.array(0.0), mx.array(0.0), mx.array(0.0), mx.zeros((c1 - c0,))])
-        loss, ce, klv, stv, nll = outs
-        mx.eval(dx, loss, ce, klv, stv, nll)
+        outs, (dx,) = mx.vjp(
+            lambda xx: list(f(xx)), [x],
+            [mx.array(1.0), mx.array(0.0), mx.array(0.0), mx.array(0.0), mx.array(0.0), mx.zeros((c1 - c0,))],
+        )
+        loss, ce, klv, stv, prgv, nll = outs
+        mx.eval(dx, loss, ce, klv, stv, prgv, nll)
         parts.append(dx)
         tot["ce"] += float(ce.item())
         tot["kl"] += float(klv.item())
         tot["stop"] += float(stv.item())
+        tot["prog"] += float(prgv.item())
         tot["nll"][c0:c1] = np.array(nll, np.float32)
     drows = mx.concatenate(parts, axis=0).astype(hidden.dtype)
     dhidden = mx.concatenate([mx.zeros((ls - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
@@ -555,7 +620,7 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, chun
                            [dhidden])
     mx.eval(dh, dpre)
     info = {"ce_sum": tot["ce"], "kl_mean": tot["kl"] / n_kl if kl else 0.0,
-            "stop_mean": tot["stop"] / n_st if stop else 0.0, "nll": tot["nll"], "n": n}
+            "stop_mean": tot["stop"] / n_st if stop else 0.0, "prog_sum": tot["prog"], "nll": tot["nll"], "n": n}
     return dh, dpre, info
 
 
@@ -649,13 +714,16 @@ class LoopModel(T.Model):
             raise ValueError("passes > 1 needs set_loop(params)")
 
     # ---- chain
-    def _forward_rows(self, hs, pres, state, lora, scale, keep, *, force_carry=False):
+    def _forward_rows(self, hs, pres, state, lora, scale, keep, *, force_carry=False,
+                      carry_masks=None, elide_masks=None):
         """Layer-major looped chain over a sub-batch. Returns (h_last, pre_last, ctx); ctx holds the stores of the
         trainable visits (keep=True), the anchor, every pass's input s_{p-1}, and s_0 with its selection state (the T = 1
         teacher's start)."""
         self._need_loop()
         visits, m_prev = [], {}
         fc = bool(force_carry and keep and not self.control)
+        cms = carry_masks if (keep and not self.control) else None
+        ems = elide_masks if (keep and not self.control) else None
         drm = bool(self.spec.delta_rms_match)
 
         def run(L, p, role, hs, pres):
@@ -671,7 +739,7 @@ class LoopModel(T.Model):
             hs, pres = run(L, 0, "prelude", hs, pres)
         anchor = (hs, pres)
         sel0 = list(state["selected"])  # the selection the core's first layer read on pass 0
-        s0 = sel_p0 = None
+        s0 = sel_p0 = s_prev = sel_prev = None
         cd_at = None if keep else loop_cd_pass(self.loop_cd_omega, self.loop_cd_ref, self.passes)
         cd_ref = None
         for p in range(self.passes):
@@ -680,7 +748,9 @@ class LoopModel(T.Model):
                 if keep:
                     m_prev[p] = hs
                 e = self.loop["entry"][q]
-                hs = [entry_forward(anchor[0][r], hs[r], e, zero=self._zero[q], force_carry=fc, delta_rms_match=drm)
+                hs = [entry_forward(anchor[0][r], hs[r], e, zero=self._zero[q], force_carry=fc, delta_rms_match=drm,
+                                    carry_mask=None if cms is None else cms[r],
+                                    elide_mask=None if ems is None else ems[r])
                       for r in range(len(hs))]
                 pres = anchor[1]
                 state["selected"] = list(sel0)
@@ -688,6 +758,8 @@ class LoopModel(T.Model):
                 hs, pres = run(L, p, "core", hs, pres)
             if p == 0:
                 s0, sel_p0 = (hs, pres), list(state["selected"])
+            if keep and self.passes >= 3 and p == self.passes - 2:
+                s_prev, sel_prev = (hs, pres), list(state["selected"])
             if p == cd_at:
                 cd_ref = hs
         if cd_ref is not None:  # the coda reads the extrapolated streams; its collapse weights stay the last pass's
@@ -695,7 +767,8 @@ class LoopModel(T.Model):
         for L in self.coda:
             hs, pres = run(L, 0, "coda", hs, pres)
         return hs, pres, {"visits": visits, "anchor": anchor, "m_prev": m_prev, "s0": s0, "sel_p0": sel_p0,
-                          "sel0": sel0, "passes": self.passes, "force_carry": fc}
+                          "s_prev": s_prev, "sel_prev": sel_prev, "sel0": sel0, "passes": self.passes,
+                          "force_carry": fc, "carry_masks": cms, "elide_masks": ems}
 
     def teacher_states(self, ctx, lora, scale, state):
         """(h, pre) per row of the ONE-pass chain continued from s_0 through the coda: in stem mode the coda carries no
@@ -712,6 +785,17 @@ class LoopModel(T.Model):
         for L in self.coda:
             layer = Layer(self.weights[L], scale, keep_ffn_side=False)
             hs, pres, _ = layer.forward(hs, pres, {} if self.stem else lora[L], state)
+        return hs, pres
+
+    def prev_pass_states(self, ctx, lora, scale, state):
+        """(h, pre) per row of pass T-1 continued through the coda (with coda_lora active): detached T-1 reference."""
+        if ctx.get("s_prev") is None:
+            return None, None
+        hs, pres = ctx["s_prev"]
+        state["selected"] = list(ctx["sel_prev"])
+        for L in self.coda:
+            layer = Layer(self.weights[L], scale, keep_ffn_side=False)
+            hs, pres, _ = layer.forward(hs, pres, self._role_lora(lora, L, 0, "coda"), state)
         return hs, pres
 
     def _acc_grad(self, per_r, lg_r, L, p, role, g):
@@ -767,15 +851,21 @@ class LoopModel(T.Model):
             q = self._q(p)
             e = self.loop["entry"][q]
             fc = bool(ctx.get("force_carry", False))
+            cms = ctx.get("carry_masks")
+            ems = ctx.get("elide_masks")
             drm = bool(self.spec.delta_rms_match)
+            m_prev_p = ctx["m_prev"].pop(p)
             d_prev = []
             for r in range(n):
-                dah, dsr, gp = entry_vjp(anchor_h[r], ctx["m_prev"][p][r], e, d_out[r],
-                                         force_carry=fc, delta_rms_match=drm)
+                dah, dsr, gp = entry_vjp(anchor_h[r], m_prev_p[r], e, d_out[r],
+                                         force_carry=fc, delta_rms_match=drm,
+                                         carry_mask=None if cms is None else cms[r],
+                                         elide_mask=None if ems is None else ems[r])
                 if not stem:
                     da_h[r] = dah if da_h[r] is None else da_h[r] + dah
                 lg[r]["entry"][q] = _add(lg[r]["entry"].get(q), gp)
                 d_prev.append(dsr)
+            del m_prev_p
             if stem and p == 1:
                 break  # s_0 and the anchor are detached
             d_out, d_pre = d_prev, None  # pass p-1's last ffn_pre feeds nothing (every pass reads the anchor's pre)
@@ -823,28 +913,44 @@ class LoopModel(T.Model):
             out.append(-nll)
         return out
 
-    def rows_grads_fn(self, rows, lora, scale, head_fn, *, teacher=False, force_carry=False):
+    def rows_grads_fn(self, rows, lora, scale, head_fn, *, teacher=False, force_carry=False,
+                      carry_masks=None, elide_masks=None, prev_pass=False):
         """Generic looped rows_grads: head_fn(i, h, pre, teacher_state_or_None) -> (d h, d pre, info) per row.
         Returns [(LoRA grads, info)] in row order with info['loop_grads'] = {flat key: fp32}."""
         comp = self._comp_for(lora, scale)
         hs, pres, state = self._load_rows(rows, comp)
         if comp is not None:
             state["d_shared_kv"] = [mx.zeros(kv.shape, dtype=mx.float32) for kv in state["shared_kv"]]
-        hs, pres, ctx = self._forward_rows(hs, pres, state, lora, scale, keep=True, force_carry=force_carry)
+        hs, pres, ctx = self._forward_rows(hs, pres, state, lora, scale, keep=True, force_carry=force_carry,
+                                           carry_masks=carry_masks, elide_masks=elide_masks)
         if not ctx["visits"]:
             raise ValueError("nothing to train at this depth (stem mode at T = 1)")
         routes = {}
         for L, p, role, _, _, store, _ in ctx["visits"]:  # the last visit of a layer (the final pass) names its routes
             routes[L] = store["idx"]
         th, tp = self.teacher_states(ctx, lora, scale, state) if teacher else (None, None)
+        ph, pp = self.prev_pass_states(ctx, lora, scale, state) if prev_pass else (None, None)
+        self._last_prev_states = (ph, pp)
         d_out, d_pre, infos = [], [], []
-        for i in range(len(rows)):
-            dh, dpre, info = head_fn(i, hs[i], pres[i], None if th is None else (th[i], tp[i]))
-            mx.eval(dh, dpre)
-            d_out.append(dh)
-            d_pre.append(dpre)
-            infos.append(info)
-        del th, tp
+        try:
+            for i in range(len(rows)):
+                t_pair = None if th is None else (th[i], tp[i])
+                dh, dpre, info = head_fn(i, hs[i], pres[i], t_pair)
+                mx.eval(dh, dpre)
+                hs[i] = pres[i] = None
+                if th is not None:
+                    th[i] = tp[i] = None
+                if ph is not None:
+                    ph[i] = pp[i] = None
+                d_out.append(dh)
+                d_pre.append(dpre)
+                infos.append(info)
+        finally:
+            self._last_prev_states = (None, None)
+        del hs, pres, th, tp, ph, pp
+        for _k in ("s0", "sel_p0", "s_prev", "sel_prev"):
+            ctx.pop(_k, None)
+        mx.clear_cache()
         flips0 = block.STATS["route_flips_recompute"]
         per, lg = self._backward_rows(ctx, lora, scale, state, d_out, d_pre)
         if comp is not None:

@@ -178,7 +178,7 @@ start_server() {
       --max-num-seqs "$MAX_SEQS" \
       --max-num-batched-tokens "$MAX_BTOK" \
       --gpu-memory-utilization "$GPU_UTIL" \
-      --enforce-eager \
+      --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --no-swa-bounded-replay \
       --trust-remote-code \
       > "$R/logs/vllm_${tag}.log" 2>&1 &

@@ -217,6 +217,13 @@ def test_three_group_clip_isolation():
     # Verify gs moved ~15x farther than gm on identical mild gradients!
     ratio = float(np.abs(new1["loop.entry.p1.gs"]).mean() / np.abs(new1["loop.entry.p1.gm"]).mean())
     assert 14.9 < ratio < 15.1
+    # Verify explicit gm_lr_mult scales gate_gm independently of entry_proj and gate_gs!
+    cfg_mhc = S.SFTConfig(lr=2.0e-4, gate_lr_mult=25.0, gm_lr_mult=12.0, lora_lr=1.5e-5, wd=0.01, clip=1.0)
+    lr_mhc, wd_mhc = S.lr_groups(cfg_mhc, 0.5, 0.25)
+    assert math.isclose(lr_mhc("loop.entry.p1.gs"), 2.0e-4 * 25.0 * 0.5)
+    assert math.isclose(lr_mhc("loop.entry.p1.gm"), 2.0e-4 * 12.0 * 0.5)
+    assert math.isclose(lr_mhc("loop.entry.p1.a"), 2.0e-4 * 0.5)
+    assert wd_mhc("loop.entry.p1.gm") == 0.0
 
 
 def test_freeze_lora_steps_warmstart_anchor_dropout_and_control_t1(tmp_path):
@@ -301,3 +308,131 @@ def test_freeze_lora_steps_warmstart_anchor_dropout_and_control_t1(tmp_path):
     assert meta["coda"] == [23]
     assert meta["coda_lora_layers"] == 1
     assert meta["delta_rms_match"] is False
+
+
+def test_tie_stream_gates_mhc_convex_and_uniform(tmp_path):
+    """Verify tie_stream_gates=True keeps gs and gm constant across D per mHC stream [hc, 1] -> [hc, D] and gs >= 0."""
+    m = _stem_model(core=(22, 23), passes=3, coda_lora_layers=1, b_init_scale=12.0)
+    rows = _rows(2)
+    cfg = S.SFTConfig(
+        steps=4,
+        rows_per_step=2,
+        rows_per_pass=2,
+        max_train_passes=3,
+        t2_prob=0.5,
+        ret_frac=0.0,
+        lr=2.0e-4,
+        gate_lr_mult=25.0,
+        gm_lr_mult=12.0,
+        lora_lr=1.5e-5,
+        lam_kl=0.1,
+        kl_topk=16,
+        freeze_lora_steps=2,
+        anchor_dropout=0.0,
+        tie_stream_gates=True,
+    )
+    tr = S.LoopSFT(m, rows, [], cfg, tmp_path / "run_tied")
+    tr.train_step()
+    tr.train_step()
+    flat = LP.loop_to_tensors(m.loop)
+    for q in (1, 2):
+        gs = flat[f"loop.entry.p{q}.gs"]
+        gm = flat[f"loop.entry.p{q}.gm"]
+        assert gs.shape == (4, D) and gm.shape == (4, D)
+        assert np.all(gs >= 0.0), f"p{q}.gs went negative under tie_stream_gates: {gs.min()}"
+        for c in range(4):
+            assert float(np.ptp(gs[c])) == 0.0, f"p{q}.gs stream {c} not tied across D: ptp={np.ptp(gs[c])}"
+            assert float(np.ptp(gm[c])) == 0.0, f"p{q}.gm stream {c} not tied across D: ptp={np.ptp(gm[c])}"
+
+
+def test_v41_warmstart_entry_cot_elision_and_prog_margin(tmp_path):
+    """Verify v4.1 features: finite-diff VJP for carry_mask + elide_mask, warmstart_entry + min_gs floor,
+    partial_anchor_dropout (gs keeps non-zero grad!), CoT elision, and Dual Progressive Margin."""
+    rng = np.random.default_rng(101)
+    S_len, hc, r = 12, 4, 8
+    anchor = mx.array((rng.standard_normal((S_len, hc, D)) * 10.0).astype(np.float32))
+    s_in = mx.array((rng.standard_normal((S_len, hc, D)) * 8.0).astype(np.float32))
+    dy = mx.array(rng.standard_normal((S_len, hc, D)).astype(np.float32))
+    e = {
+        "gs": mx.array((rng.standard_normal((hc, D)) * 0.2).astype(np.float32)),
+        "gm": mx.array((rng.standard_normal((hc, D)) * 0.1).astype(np.float32)),
+        "a": mx.array((rng.standard_normal((2 * D, r)) * 0.05).astype(np.float32)),
+        "b": mx.array((rng.standard_normal((r, D)) * 0.5).astype(np.float32)),
+    }
+    cm = np.array([1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0], dtype=np.float32)
+    em = np.array([0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    da, ds, gp = LP.entry_vjp(anchor, s_in, e, dy, chunk=5, carry_mask=cm, elide_mask=em)
+    # gs MUST have non-zero gradient from unmasked tokens (unlike global force_carry=True where dgs==0)!
+    assert float(mx.abs(gp["gs"]).max().item()) > 1e-4
+    # Finite-difference check on gs[0, 0] and gm[0, 0]
+    eps = 1e-3
+    for pname in ("gs", "gm"):
+        p_np = np.array(e[pname], np.float32)
+        p_plus, p_minus = p_np.copy(), p_np.copy()
+        p_plus[0, 0] += eps
+        p_minus[0, 0] -= eps
+        e_p = {**e, pname: mx.array(p_plus)}
+        e_m = {**e, pname: mx.array(p_minus)}
+        yp = LP.entry_forward(anchor, s_in, e_p, chunk=5, carry_mask=cm, elide_mask=em)
+        ym = LP.entry_forward(anchor, s_in, e_m, chunk=5, carry_mask=cm, elide_mask=em)
+        fd = float(mx.sum((yp - ym) * dy).item()) / (2 * eps)
+        an = float(gp[pname][0, 0].item())
+        assert abs(fd - an) < 5e-2 * max(1.0, abs(fd)), f"{pname} fd={fd} vs analytic={an}"
+
+    # Verify warmstart_entry + min_gs + Dual Progressive Margin + CoT elision end-to-end
+    donor = _stem_model(core=(22, 23), passes=3, coda_lora_layers=1, b_init_scale=12.0)
+    dflat = LP.loop_to_tensors(donor.loop)
+    dflat["loop.entry.p1.gm"] = np.full((4, D), 0.012, np.float32)
+    dflat["loop.entry.p2.gm"] = np.full((4, D), 0.018, np.float32)
+    donor.set_loop(LP.tensors_to_loop(dflat, donor.spec))
+    ent_ckpt = tmp_path / "s45_entry"
+    LP.save_loop(ent_ckpt / "loop", donor.spec, donor.loop)
+
+    m = _stem_model(core=(22, 23), passes=3, coda_lora_layers=1, b_init_scale=12.0)
+    g = np.random.default_rng(19)
+    rows = [
+        {
+            "entry": 210 + i,
+            "input_ids": [int(x) for x in g.integers(2, V, 41)],
+            "loss_start": 4,
+            "kind": "sup",
+            "mode": "think",
+            "think_end": 34,
+            "think_tokens": 30,
+        }
+        for i in range(2)
+    ]
+    cfg = S.SFTConfig(
+        steps=2,
+        rows_per_step=2,
+        rows_per_pass=2,
+        max_train_passes=3,
+        t2_prob=0.20,  # favor T=3
+        ret_frac=0.0,
+        lr=2.0e-4,
+        gate_lr_mult=25.0,
+        gm_lr_mult=12.0,
+        lora_lr=1.5e-5,
+        lam_kl=0.1,
+        kl_topk=16,
+        lam_stop=0.0,
+        anchor_dropout=1.0,
+        partial_anchor_dropout=True,
+        cot_elision_prob=1.0,
+        cot_elision_frac=0.25,
+        prog_margin_w=1.0,
+        prog_margin_d1=0.05,
+        prog_margin_prev=0.025,
+        tie_stream_gates=True,
+        warmstart_entry=str(ent_ckpt),
+        warmstart_entry_min_gs=0.05,
+    )
+    tr = S.LoopSFT(m, rows, [], cfg, tmp_path / "run_v41")
+    est0 = LP.entry_stats(m.loop)
+    assert abs(est0["p1"]["gs_tanh_mean_abs"] - 0.05) < 1e-4
+    assert abs(est0["p1"]["gm_mean_abs"] - 0.012) < 1e-5
+    rec1 = tr.train_step()
+    rec2 = tr.train_step()
+    assert rec1["force_carry"] is True and rec2["force_carry"] is True
+    assert rec1["grad_norm_gate_gs"] > 0.0 or rec2["grad_norm_gate_gs"] > 0.0
+    assert rec1["prog"] >= 0.0 and rec2["prog"] >= 0.0

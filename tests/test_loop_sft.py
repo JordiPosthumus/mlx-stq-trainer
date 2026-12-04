@@ -134,7 +134,7 @@ def test_control_arm_trains_at_T1_against_the_stock_teacher(tmp_path):
 def test_lr_groups_give_the_gates_their_own_rate():
     cfg = S.SFTConfig(lr=1e-4, gate_lr_mult=20.0, lora_lr=3e-5)
     lr_of, wd_of = S.lr_groups(cfg, 0.5)
-    assert lr_of("loop.entry.p1.gs") == pytest.approx(1e-3) and lr_of("loop.entry.p2.gm") == pytest.approx(1e-3)
+    assert lr_of("loop.entry.p1.gs") == pytest.approx(1e-3) and lr_of("loop.entry.p2.gm") == pytest.approx(5e-5)
     assert lr_of("loop.entry.p1.a") == pytest.approx(5e-5) and lr_of("loop.entry.p1.b") == pytest.approx(5e-5)
     assert lr_of("loop.core.lora.24.wq_a.a") == pytest.approx(1.5e-5)
     assert wd_of("loop.entry.p1.gs") == 0.0 and wd_of("loop.entry.p1.a") == cfg.wd

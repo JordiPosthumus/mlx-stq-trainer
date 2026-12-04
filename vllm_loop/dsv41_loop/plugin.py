@@ -4,8 +4,9 @@ Activated automatically by vLLM in every engine & TP worker process via the
 `vllm.general_plugins` entry point when `DSV41_LOOP_DIR` is set in the environment.
 
 Required vLLM CLI flags when active (`DSV41_LOOP_DEPTH > 1` or `control=True`):
-    --enforce-eager
     --no-swa-bounded-replay
+    --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    (or `--enforce-eager` as an optional debug fallback)
 
 Environment variables:
     DSV41_LOOP_DIR          Path to trainer ckpt (`ckpt/step-N` or `.../loop`)
@@ -727,12 +728,30 @@ def register() -> None:
         self.records_decode_metadata = False
 
     def patched_model_init(self: Any, *, vllm_config: Any, prefix: str = "") -> None:
-        # P2-4 fix: clear message covering depth > 1 or control=True.
+        require_eager = os.environ.get("DSV41_LOOP_REQUIRE_EAGER", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        comp_cfg = getattr(vllm_config, "compilation_config", None)
+        comp_mode = getattr(comp_cfg, "mode", getattr(comp_cfg, "level", 0)) if comp_cfg is not None else 0
+        cg_mode = (
+            str(getattr(comp_cfg, "cudagraph_mode", "NONE")).split(".")[-1].upper()
+            if comp_cfg is not None
+            else "NONE"
+        )
         if not vllm_config.model_config.enforce_eager:
-            raise RuntimeError(
-                "dsv41_loop requires --enforce-eager when DSV41_LOOP_DEPTH > 1 or control=True "
-                "(CUDA graph capture would freeze per-pass SWA cache and LoRA hook state)."
-            )
+            if require_eager:
+                raise RuntimeError(
+                    "dsv41_loop requires --enforce-eager when DSV41_LOOP_REQUIRE_EAGER=1 is set."
+                )
+            if int(comp_mode) != 0 or cg_mode not in ("NONE", "0", "FULL_DECODE_ONLY", "FULL"):
+                raise RuntimeError(
+                    f"dsv41_loop requires either --enforce-eager or "
+                    f"--compilation-config '{{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}}' "
+                    f"(got mode={comp_mode!r}, cudagraph_mode={cg_mode!r}; TorchDynamo/PIECEWISE "
+                    f"cannot trace mid-forward per-pass SWA/LoRA state swaps)."
+                )
         # P0-6 fix: fail fast instead of silently mutating Worker-only cache_config!
         if getattr(vllm_config.cache_config, "swa_bounded_replay", False):
             raise RuntimeError(
@@ -742,6 +761,66 @@ def register() -> None:
 
         orig_model_init(self, vllm_config=vllm_config, prefix=prefix)
         assert self.decoder_replay_layers is None, "decoder_replay_layers must be None for dsv41_loop"
+
+        orig_run_layers = self._run_layers
+        self._dsv41_orig_run_layers = orig_run_layers
+
+        def looped_run_layers(
+            layer_ids: range,
+            hidden_states: Any,
+            pos: torch.Tensor,
+            in_ids: torch.Tensor | None,
+            pre_mix: torch.Tensor | None,
+            post_mix: torch.Tensor | None,
+            res_mix: torch.Tensor | None,
+            residual: torch.Tensor | None,
+            aux_hidden_by_layer: dict[int, torch.Tensor],
+            engram_hashes: torch.Tensor | None = None,
+            engram_mask: torch.Tensor | None = None,
+        ) -> Any:
+            if (
+                not getattr(self, "_dsv41_in_loop_dispatch", False)
+                and layer_ids.start == self.start_layer
+                and layer_ids.stop == self.end_layer
+            ):
+                self._dsv41_in_loop_dispatch = True
+                try:
+                    return run_looped_layers(
+                        self,
+                        hidden_states=hidden_states,
+                        positions=pos,
+                        input_ids=in_ids,
+                        pre_mix=pre_mix,
+                        post_mix=post_mix,
+                        res_mix=res_mix,
+                        residual=residual,
+                        aux_hidden_by_layer=aux_hidden_by_layer,
+                        engram_hashes=engram_hashes,
+                        engram_mask=engram_mask,
+                        cfg=self._dsv41_loop_cfg,
+                        bundle=self._dsv41_loop_bundle,
+                        device_entries=self._dsv41_loop_entries,
+                        boundary_all_reduce_fn=dsv41_mod.boundary_all_reduce,
+                        mhc_post_fn=dsv41_mod.mhc_post_tilelang,
+                    )
+                finally:
+                    self._dsv41_in_loop_dispatch = False
+            return orig_run_layers(
+                layer_ids,
+                hidden_states,
+                pos,
+                in_ids,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+                aux_hidden_by_layer,
+                engram_hashes,
+                engram_mask,
+            )
+
+        self._dsv41_in_loop_dispatch = False
+        self._run_layers = looped_run_layers
 
         # P2-1 fix: fail fast before loading 300+ GB weights if PP splits the loop core.
         if self.start_layer > bundle.core_start or self.end_layer < bundle.core_end:
@@ -817,7 +896,7 @@ def register() -> None:
 
         # P1-2 fix: apply exact `anchor_only_loop` transform (gs=0, a[:D]=0) at bind time!
         self._dsv41_loop_entries = {
-            q: (ew.anchor_only() if cfg.anchor_only else ew).to(device)
+            q: (ew.anchor_only(delta_rms_match=bundle.delta_rms_match) if cfg.anchor_only else ew).to(device)
             for q, ew in bundle.entries.items()
         }
 
@@ -881,73 +960,22 @@ def register() -> None:
         if decode_step is not None:
             raise RuntimeError("dsv41_loop: decode_step must be None (specialized_decode disabled)")
         if not self._dsv41_loop_weights_bound:
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "dsv41_loop: loop weights were not bound before CUDA Graph capture; "
+                    "ensure load_weights() or eager warmup runs prior to graph capture."
+                )
             _bind_loop_weights(self)
 
-        orig_run_layers = self._run_layers
-
-        def looped_run_layers(
-            layer_ids: range,
-            hidden_states: Any,
-            pos: torch.Tensor,
-            in_ids: torch.Tensor | None,
-            pre_mix: torch.Tensor | None,
-            post_mix: torch.Tensor | None,
-            res_mix: torch.Tensor | None,
-            residual: torch.Tensor | None,
-            aux_hidden_by_layer: dict[int, torch.Tensor],
-            engram_hashes: torch.Tensor | None = None,
-            engram_mask: torch.Tensor | None = None,
-        ) -> Any:
-            if layer_ids.start == self.start_layer and layer_ids.stop == self.end_layer:
-                self._run_layers = orig_run_layers
-                try:
-                    return run_looped_layers(
-                        self,
-                        hidden_states=hidden_states,
-                        positions=pos,
-                        input_ids=in_ids,
-                        pre_mix=pre_mix,
-                        post_mix=post_mix,
-                        res_mix=res_mix,
-                        residual=residual,
-                        aux_hidden_by_layer=aux_hidden_by_layer,
-                        engram_hashes=engram_hashes,
-                        engram_mask=engram_mask,
-                        cfg=self._dsv41_loop_cfg,
-                        bundle=self._dsv41_loop_bundle,
-                        device_entries=self._dsv41_loop_entries,
-                        boundary_all_reduce_fn=dsv41_mod.boundary_all_reduce,
-                        mhc_post_fn=dsv41_mod.mhc_post_tilelang,
-                    )
-                finally:
-                    self._run_layers = orig_run_layers
-            return orig_run_layers(
-                layer_ids,
-                hidden_states,
-                pos,
-                in_ids,
-                pre_mix,
-                post_mix,
-                res_mix,
-                residual,
-                aux_hidden_by_layer,
-                engram_hashes,
-                engram_mask,
-            )
-
-        self._run_layers = looped_run_layers
-        try:
-            return orig_model_forward(
-                self,
-                input_ids,
-                positions,
-                intermediate_tensors,
-                inputs_embeds=inputs_embeds,
-                lookback_token_ids=lookback_token_ids,
-                decode_step=None,
-            )
-        finally:
-            self._run_layers = orig_run_layers
+        return orig_model_forward(
+            self,
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds=inputs_embeds,
+            lookback_token_ids=lookback_token_ids,
+            decode_step=None,
+        )
 
     dsv41_mod.DeepseekV41LLMForCausalLM.__init__ = patched_causal_init
     dsv41_mod.DeepseekV4Model.__init__ = patched_model_init

@@ -56,7 +56,8 @@ class SFTConfig:
     t2_prob: float = 0.65
     ret_frac: float = 0.25
     lr: float = 1e-4
-    gate_lr_mult: float = 20.0  # entry gates gs / gm train at lr * gate_lr_mult (see the module doc)
+    gate_lr_mult: float = 20.0  # entry gs gate trains at lr * gate_lr_mult
+    gm_lr_mult: float = 1.0  # entry gm gate trains at lr * gm_lr_mult
     lora_lr: float = 3e-5
     wd: float = 0.01
     warmup_frac: float = 0.05
@@ -79,7 +80,16 @@ class SFTConfig:
     indep_cursors: bool = False  # True = independent sup/ret cursors so ret draws never skip sup rows
     freeze_lora_steps: int = 0  # v4 Phase A: keep core/coda LoRAs frozen for steps 1..freeze_lora_steps
     anchor_dropout: float = 0.0  # v4 Phase B: probability of force_carry=True on supervised T >= 2 micro-batches
+    tie_stream_gates: bool = False  # v4 mHC: tie gs/gm per mHC stream [hc, 1] broadcast to [hc, D] + clamp gs >= 0
     warmstart_loop: str = ""  # optional existing checkpoint/export to warm-start core + active coda LoRAs from
+    warmstart_entry: str = ""  # v4.1: optional checkpoint/export to warm-start entry (a, b, gs, gm) from
+    warmstart_entry_min_gs: float = 0.0  # v4.1: clamp warm-started entry gs >= atanh(min_gs)
+    partial_anchor_dropout: bool = False  # v4.1: 50% span carry_mask on anchor_dropout so gs keeps direct VJP
+    cot_elision_prob: float = 0.0  # v4.1: probability on T >= 3 sup steps of eliding <think> clauses
+    cot_elision_frac: float = 0.20  # v4.1: fraction of <think> span tokens elided
+    prog_margin_w: float = 0.0  # v4.1: Dual Progressive Margin loss weight
+    prog_margin_d1: float = 0.05  # v4.1: margin below T=1 reference NLL
+    prog_margin_prev: float = 0.025  # v4.1: margin below pass T-1 NLL on T >= 3 steps
 
 
 def pass_groups(picks, rows_per_pass, pass_tokens=0):
@@ -131,7 +141,9 @@ def lr_groups(cfg, entry_mult, lora_mult=None):
         grp = param_group_of(k)
         if grp == "gate_gs":
             return cfg.lr * cfg.gate_lr_mult * entry_mult
-        if grp in ("gate_gm", "entry_proj"):
+        if grp == "gate_gm":
+            return cfg.lr * cfg.gm_lr_mult * entry_mult
+        if grp == "entry_proj":
             return cfg.lr * entry_mult
         return cfg.lora_lr * lora_mult
 
@@ -191,6 +203,66 @@ def load_warmstart_loop(model, path):
         "skipped_coda_layers": sorted(set(src_coda) - set(new_loop["coda_lora"])),
         "entry_reinitialized": True,
     }
+
+
+def load_warmstart_entry(model, path, min_gs=0.0):
+    """Load `entry` (`gs`, `gm`, `a`, `b`) from a trainer ckpt (`ckpt/step-N[/loop]`) or sushi export (`entry.safetensors`)."""
+    p = Path(path)
+    if (p / "loop_config.json").is_file() or (p / "loop" / "loop_config.json").is_file():
+        ldir = p if (p / "loop_config.json").is_file() else p / "loop"
+        _, src_loop = LP.load_loop(ldir)
+        src_entry = src_loop["entry"]
+    elif (p / "entry.safetensors").is_file():
+        flat = T.load_tensors(p / "entry.safetensors")
+        src_entry = {}
+        for q in model.loop["entry"]:
+            d = {}
+            for k in LP.ENTRY_NAMES:
+                key = f"p{q}.{k}" if f"p{q}.{k}" in flat else f"loop.entry.p{q}.{k}"
+                if key not in flat:
+                    raise KeyError(f"{p}/entry.safetensors: missing {key}")
+                d[k] = flat[key]
+            src_entry[q] = d
+    else:
+        raise FileNotFoundError(f"{p}: expected loop_config.json, loop/loop_config.json, or entry.safetensors")
+
+    floor_gs = float(np.arctanh(min(0.99, float(min_gs)))) if float(min_gs) > 0.0 else None
+    new_entry = {}
+    for q, target_e in model.loop["entry"].items():
+        sq = q if q in src_entry else max(src_entry)
+        se = src_entry[sq]
+        de = {}
+        for k, tv in target_e.items():
+            arr = np.array(se[k], np.float32)
+            if tuple(arr.shape) != tuple(tv.shape):
+                raise ValueError(f"warmstart_entry {p}: p{q}.{k} shape {arr.shape} != {tv.shape}")
+            if k == "gs" and floor_gs is not None:
+                arr = np.maximum(arr, np.float32(floor_gs))
+            de[k] = mx.array(arr)
+        new_entry[q] = de
+    new_loop = dict(model.loop)
+    new_loop["entry"] = new_entry
+    model.set_loop(new_loop)
+    return {
+        "warmstart_entry_from": str(p),
+        "warmstart_entry_min_gs": float(min_gs),
+        "entry_stats": LP.entry_stats(model.loop),
+    }
+
+
+def _sample_span_mask(seq_len, start, end, frac, block_len, rng):
+    """Sample contiguous blocks of ~`block_len` inside `[start, end)` covering `~frac` of that span."""
+    mask = np.zeros(seq_len, np.float32)
+    span = max(0, int(end) - int(start))
+    target = int(round(span * float(frac)))
+    if span < 16 or target <= 0:
+        return mask
+    bl = max(8, min(int(block_len), span // 2))
+    n_blocks = max(1, int(round(target / bl)))
+    for _ in range(n_blocks):
+        b0 = rng.randint(int(start), max(int(start), int(end) - bl))
+        mask[b0:min(int(end), b0 + bl)] = 1.0
+    return mask
 
 
 def gate_budget(cfg, steps_done):
@@ -285,6 +357,9 @@ class LoopSFT:
         self.warmstart_info = None
         if cfg.warmstart_loop:
             self.warmstart_info = load_warmstart_loop(model, cfg.warmstart_loop)
+        if cfg.warmstart_entry:
+            einfo = load_warmstart_entry(model, cfg.warmstart_entry, min_gs=cfg.warmstart_entry_min_gs)
+            self.warmstart_info = {**(self.warmstart_info or {}), **einfo}
         self.opt = T.new_opt(LP.loop_to_tensors(model.loop))
         self.step = 0
         self.stop_id = getattr(model, "stop_id", None)
@@ -354,7 +429,7 @@ class LoopSFT:
         return out
 
     # ---- objective
-    def _head(self, rows, metrics):
+    def _head(self, rows, metrics, elide_masks=None):
         cfg, m = self.cfg, self.m
 
         def head_fn(i, h, pre, teacher):
@@ -364,7 +439,7 @@ class LoopSFT:
             w_kl = cfg.lam_kl * (0.5 if sup else 1.0)
             want_kl = w_kl > 0 and (not sup or cfg.kl_on_all)
             thinks = bool(o["spans"])
-            kl = stop = None
+            kl = stop = prog = None
             if want_kl or (cfg.lam_stop > 0 and thinks):
                 rel = o["rel"]
                 guard = cfg.lam_stop > 0 and thinks and self.stop_id is not None
@@ -379,14 +454,30 @@ class LoopSFT:
                     stop = {"ids": list(gids), "mask": o["stop_mask"], "ref": ex, "w": cfg.lam_stop}
                 elif guard:
                     stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0], "w": cfg.lam_stop}
-            dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, ce_w=o["ce_w"], kl=kl, stop=stop)
-            metrics.append({"kind": r.get("kind", "sup"), "ce": info["ce_sum"], "kl": info["kl_mean"],
-                            "stop": info["stop_mean"], "tokens": len(ids) - 1, "sup_tokens": o["n_sup"]})
+            if sup and not cfg.control and cfg.prog_margin_w > 0.0 and teacher is not None:
+                ref_nll = LP.token_nll(m, teacher[0], teacher[1], ids, ls)
+                if elide_masks is not None and elide_masks[i] is not None:
+                    # Pass 0 saw un-elided anchor; don't force elided span tokens to beat un-elided d=1 token-by-token
+                    em_sup = np.asarray(elide_masks[i][ls - 1:len(ids) - 1], np.float32)
+                    ref_nll = np.where(em_sup > 0.0, 0.0, ref_nll)
+                ph, pp = getattr(m, "_last_prev_states", (None, None))
+                prev_nll = LP.token_nll(m, ph[i], pp[i], ids, ls) if (ph is not None and pp is not None) else None
+                prog = {"w": cfg.prog_margin_w, "ref_nll": ref_nll, "m_d1": cfg.prog_margin_d1,
+                        "prev_nll": prev_nll, "m_prev": cfg.prog_margin_prev}
+            head_kw = {"ce_w": o["ce_w"], "kl": kl, "stop": stop}
+            if prog is not None:
+                head_kw["prog"] = prog
+            dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, **head_kw)
+            mrec = {"kind": r.get("kind", "sup"), "ce": info["ce_sum"], "kl": info["kl_mean"],
+                    "stop": info["stop_mean"], "tokens": len(ids) - 1, "sup_tokens": o["n_sup"]}
+            if prog is not None:
+                mrec["prog"] = info.get("prog_sum", 0.0)
+            metrics.append(mrec)
             return dh, dpre, {}
         return head_fn
 
     def need_teacher(self):
-        return self.cfg.lam_kl > 0 or self.cfg.lam_stop > 0
+        return self.cfg.lam_kl > 0 or self.cfg.lam_stop > 0 or self.cfg.prog_margin_w > 0
 
     # ---- one optimizer step
     def train_step(self):
@@ -394,16 +485,43 @@ class LoopSFT:
         t0 = time.perf_counter()
         lora_frozen = bool(cfg.freeze_lora_steps > 0 and self.step < cfg.freeze_lora_steps and not cfg.control)
         drop_rng = random.Random(cfg.seed * 2_000_033 + self.step)
-        acc, metrics, depths, carries = None, [], [], []
+        acc, metrics, depths, carries, elides = None, [], [], [], []
         for rows, depth in self.plan(self.step):
             m.passes = depth
             depths.append(depth)
             has_sup = any(r.get("kind", "sup") == "sup" for r in rows)
-            fc = bool((not lora_frozen) and (not cfg.control) and depth >= 2 and has_sup
-                      and cfg.anchor_dropout > 0.0 and drop_rng.random() < cfg.anchor_dropout)
-            carries.append(fc)
-            res = m.rows_grads_fn(rows, self.none, cfg.scale, self._head(rows, metrics), teacher=self.need_teacher(),
-                                  force_carry=fc)
+            do_drop = bool((not lora_frozen) and (not cfg.control) and depth >= 2 and has_sup
+                           and cfg.anchor_dropout > 0.0 and drop_rng.random() < cfg.anchor_dropout)
+            do_elide = bool((not lora_frozen) and (not cfg.control) and depth >= 3 and has_sup
+                            and cfg.cot_elision_prob > 0.0 and drop_rng.random() < cfg.cot_elision_prob)
+            fc = bool(do_drop and not cfg.partial_anchor_dropout)
+            cms = None
+            if do_drop and cfg.partial_anchor_dropout:
+                cms = []
+                for r in rows:
+                    sl = len(r["input_ids"]) - 1
+                    ls0 = max(0, int(r["loss_start"]) - 1)
+                    cms.append(_sample_span_mask(sl, ls0, sl, 0.50, 64, drop_rng)
+                               if r.get("kind", "sup") == "sup" else np.zeros(sl, np.float32))
+            ems = None
+            if do_elide:
+                ems = []
+                for r in rows:
+                    sl = len(r["input_ids"]) - 1
+                    em = np.zeros(sl, np.float32)
+                    if r.get("kind", "sup") == "sup":
+                        for a_sp, e_sp, k_sp in row_objective(r, cfg)["spans"]:
+                            if k_sp >= 24:
+                                tail_guard = min(16, k_sp // 4)
+                                em = np.maximum(em, _sample_span_mask(sl, max(0, a_sp - 1), max(0, e_sp - tail_guard),
+                                                                      cfg.cot_elision_frac, 48, drop_rng))
+                    ems.append(em)
+            carries.append(do_drop)
+            elides.append(do_elide)
+            need_prev = bool((not cfg.control) and depth >= 3 and has_sup and cfg.prog_margin_w > 0.0)
+            res = m.rows_grads_fn(rows, self.none, cfg.scale, self._head(rows, metrics, elide_masks=ems),
+                                  teacher=self.need_teacher(),
+                                  force_carry=fc, carry_masks=cms, elide_masks=ems, prev_pass=need_prev)
             for _, info in res:
                 if info["route_flips_recompute"]:
                     raise RuntimeError("router replay mismatch on recompute")
@@ -422,6 +540,12 @@ class LoopSFT:
         frozen_of = (lambda k: param_group_of(k) == "lora") if lora_frozen else None
         step_of = (lambda k, t: max(1, t - cfg.freeze_lora_steps)
                    if (cfg.freeze_lora_steps > 0 and not cfg.control and param_group_of(k) == "lora") else t)
+        if cfg.tie_stream_gates:
+            acc = {
+                k: (np.broadcast_to(v.mean(axis=-1, keepdims=True), v.shape).copy().astype(np.float32)
+                    if LP.is_gate_key(k) else v)
+                for k, v in acc.items()
+            }
         sq = {"gate_gs": 0.0, "gate_gm": 0.0, "entry_proj": 0.0, "lora": 0.0}
         for k, v in acc.items():
             grp = param_group_of(k)
@@ -432,13 +556,19 @@ class LoopSFT:
             params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of, group_of=param_group_of, wd_of=wd_of,
             frozen_of=frozen_of, step_of=step_of, clip=cfg.clip,
         )
+        if cfg.tie_stream_gates:
+            for k in list(new):
+                if k.startswith("loop.entry.") and k.endswith(".gs"):
+                    new[k] = np.maximum(new[k], np.float32(0.0))
         m.set_loop(LP.tensors_to_loop(new, m.spec))
         m.passes = 1 if cfg.control else m.spec.passes
         self.step += 1
         sup = [x for x in metrics if x["kind"] == "sup"]
         rec = {"event": "step", "step": self.step, "depths": depths, "force_carry": any(carries),
+               "cot_elide": any(elides),
                "lora_frozen": lora_frozen, "lr_mult": entry_mult, "lora_lr_mult": lora_mult,
                "ce": float(np.mean([x["ce"] for x in sup])) if sup else None,
+               "prog": float(np.mean([x.get("prog", 0.0) for x in sup])) if sup else 0.0,
                "kl": float(np.mean([x["kl"] for x in metrics])), "stop": float(np.mean([x["stop"] for x in metrics])),
                "rows": len(metrics), "ret_rows": len(metrics) - len(sup), "tokens": sum(x["tokens"] for x in metrics),
                "grad_norm": st["grad_norm"],
