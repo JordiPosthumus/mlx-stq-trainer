@@ -459,7 +459,9 @@ def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None,
         if scales[gk] < 1.0:
             for k in ks:
                 g[k] = (g[k] * np.float32(scales[gk])).astype(np.float32)
-    scale = scales.get(False, scales.get(None, 1.0))
+    scale = scales.get(False, scales.get("lora", scales.get(None, 1.0)))
+    loop_scales = [v for gk, v in scales.items() if gk not in (False, None, "lora")]
+    clip_scale_loop = scales.get(True, min(loop_scales) if loop_scales else None)
     t = opt["t"] + 1
     new = {}
     for k in keys:
@@ -482,7 +484,7 @@ def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None,
     sq = {is_l: math.sqrt(sum(float(np.sum(raw[k] * raw[k], dtype=np.float32)) for k in active_keys
                               if is_loop_key(k) == is_l))
           for is_l in (False, True)}
-    return new, opt, {"grad_norm": total, "clip_scale": scale, "clip_scale_loop": scales.get(True),
+    return new, opt, {"grad_norm": total, "clip_scale": scale, "clip_scale_loop": clip_scale_loop,
                       "grad_norm_lora": sq[False], "grad_norm_loop": sq[True],
                       "group_grad_norms": group_norms,
                       "group_clip_scales": {str(k): v for k, v in scales.items()}}

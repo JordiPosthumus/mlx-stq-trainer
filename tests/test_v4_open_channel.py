@@ -512,3 +512,76 @@ def test_shared_chain_val_multi_bit_exact():
     assert r100["nll_by_T_anchor"][2] == ref_anc
     assert r100["state_gain_t2"] == ref_anc - ref_t[2]
     assert r100["loop_gain_by_T"][2] == ref_ctl - ref_t[2]
+
+
+def test_untouched_deeper_pass_entries_frozen_and_clip_telemetry(tmp_path):
+    """On a T=2 step of a 4-pass model, entry.p2 and entry.p3 must suffer ZERO weight decay and ZERO Adam m/v drift,
+    while per-pass entry_steps survive checkpoint save/load and clip_scale/clip_scale_loop reflect string groups."""
+    m = _stem_model(core=(22, 23), passes=4, coda_lora_layers=1, b_init_scale=8.0)
+    rows = _rows(3)
+    cfg = S.SFTConfig(
+        steps=6,
+        rows_per_step=2,
+        rows_per_pass=2,
+        max_train_passes=4,
+        t2_prob=0.90,
+        lr=2e-4,
+        gate_lr_mult=15.0,
+        lora_lr=3e-5,
+        wd=0.1,  # intentionally huge wd to prove untouched p2/p3 suffer ZERO weight-decay shrinkage!
+        lam_kl=0.1,
+        kl_topk=16,
+        indep_cursors=True,
+    )
+    tr = S.LoopSFT(m, rows, [], cfg, tmp_path / "run_sparse_depth", log=lambda _r: None)
+    init_t = LP.loop_to_tensors(m.loop)
+
+    # Force step 0 to run at depth T=2 only
+    orig_plan = tr.plan
+    tr.plan = lambda _s: [(rows[:2], 2)]
+    r1 = tr.train_step()
+    assert r1["depths"] == [2]
+    assert tr.entry_steps == {1: 1, 2: 0, 3: 0}
+    after_t2 = LP.loop_to_tensors(m.loop)
+    assert not np.array_equal(after_t2["loop.entry.p1.a"], init_t["loop.entry.p1.a"])
+    for q in (2, 3):
+        for name in LP.ENTRY_NAMES:
+            k = f"loop.entry.p{q}.{name}"
+            assert np.array_equal(after_t2[k], init_t[k]), f"untouched {k} mutated on T=2 step!"
+            assert np.all(tr.opt["m"][k] == 0.0) and np.all(tr.opt["v"][k] == 0.0)
+
+    # Save and reload checkpoint: entry_steps must round-trip cleanly
+    ck = tr.save()
+    m2 = _stem_model(core=(22, 23), passes=4, coda_lora_layers=1, b_init_scale=8.0)
+    tr2 = S.LoopSFT(m2, rows, [], cfg, tmp_path / "run_sparse_depth_resumed", log=lambda _r: None)
+    tr2.load(ck)
+    assert tr2.entry_steps == {1: 1, 2: 0, 3: 0}
+
+    # Now force a T=3 step: p1 & p2 update, p3 remains bit-identical!
+    tr2.plan = lambda _s: [(rows[:2], 3)]
+    tr2.train_step()
+    assert tr2.entry_steps == {1: 2, 2: 1, 3: 0}
+    after_t3 = LP.loop_to_tensors(m2.loop)
+    assert not np.array_equal(after_t3["loop.entry.p2.a"], init_t["loop.entry.p2.a"])
+    for name in LP.ENTRY_NAMES:
+        k = f"loop.entry.p3.{name}"
+        assert np.array_equal(after_t3[k], init_t[k]), f"untouched {k} mutated on T=3 step!"
+    tr.plan = orig_plan
+
+    # String-keyed v4 groups: clip_scale tracks 'lora' and clip_scale_loop tracks min entry clip scale
+    params = {
+        "loop.entry.p1.gs": np.zeros((4, 8), np.float32),
+        "loop.entry.p1.a": np.zeros((16, 4), np.float32),
+        "loop.core.blocks.22.attn.linears.wq_a.lora_b": np.zeros((4, 8), np.float32),
+    }
+    grads = {
+        "loop.entry.p1.gs": np.full((4, 8), 0.01, np.float32),
+        "loop.entry.p1.a": np.full((16, 4), 10.0, np.float32),  # norm = 80 -> clip scale ~ 1/80
+        "loop.core.blocks.22.attn.linears.wq_a.lora_b": np.full((4, 8), 2.0, np.float32),  # norm ~ 11.3 -> < 1
+    }
+    lr_of, wd_of = S.lr_groups(cfg, 1.0, 1.0)
+    _, _, st = LP.clip_and_adam_groups(
+        params, grads, 1, T.new_opt(params), lr_of=lr_of, group_of=S.param_group_of, wd_of=wd_of, clip=1.0
+    )
+    assert st["clip_scale"] < 0.2
+    assert st["clip_scale_loop"] is not None and st["clip_scale_loop"] < 0.05
