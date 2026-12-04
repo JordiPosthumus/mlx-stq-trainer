@@ -140,18 +140,30 @@ def lora_addmm(
 ) -> torch.Tensor:
     """Fast Tensor-Core `base + (x @ a) @ b_scaled` with pre-folded scale, zero `.clone()`, and zero fp32 casts.
 
-    When `base`, `x`, and `(a, b_scaled)` share `bfloat16` (the default serving path), executes in just 2 cuBLASLt
-    BF16 Tensor-Core GEMMs (`mm` + `addmm` with FP32 internal accumulation) instead of 6–13 FP32/cast/copy kernels.
+    When `base`, `x`, and `(a, b_scaled)` share `bfloat16` on GPU (the default serving path), executes in just 2
+    cuBLASLt BF16 Tensor-Core GEMMs (`mm` + `addmm` with FP32 internal accumulation) instead of 6–13 FP32/cast/copy kernels.
     """
-    if base.numel() == 0:
+    out_dim = b_scaled.shape[1]
+    if base.shape[-1] != out_dim or base.shape[:-1] != x.shape[:-1]:
+        raise ValueError(
+            f"lora_addmm shape mismatch: base={tuple(base.shape)}, x={tuple(x.shape)}, out_dim={out_dim}"
+        )
+    if base.numel() == 0 or a.shape[1] == 0:
         return base
     x_in = x if x.dtype == a.dtype else x.to(a.dtype)
-    mid = torch.mm(x_in.reshape(-1, a.shape[0]), a)
-    out_dim = b_scaled.shape[1]
-    if base.dtype == a.dtype and base.is_contiguous():
+    x_2d = x_in.reshape(-1, a.shape[0])
+    if not (
+        x_2d.is_contiguous()
+        or (x_2d.stride(-1) == 1 and (x_2d.shape[0] <= 1 or x_2d.stride(0) >= x_2d.shape[1]))
+    ):
+        x_2d = x_2d.contiguous()
+    mid = torch.mm(x_2d, a)
+    if base.device.type != "cpu" and base.dtype == a.dtype and base.is_contiguous():
         return torch.addmm(base.view(-1, out_dim), mid, b_scaled).view(base.shape)
     delta = torch.mm(mid, b_scaled).view(base.shape)
-    return base + (delta if delta.dtype == base.dtype else delta.to(base.dtype))
+    if delta.dtype == base.dtype:
+        return base + delta
+    return (base.to(torch.float32) + delta.to(torch.float32)).to(base.dtype)
 
 
 def lora_mm_pair(

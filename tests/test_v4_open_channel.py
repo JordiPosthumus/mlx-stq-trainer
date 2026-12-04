@@ -436,3 +436,38 @@ def test_v41_warmstart_entry_cot_elision_and_prog_margin(tmp_path):
     assert rec1["force_carry"] is True and rec2["force_carry"] is True
     assert rec1["grad_norm_gate_gs"] > 0.0 or rec2["grad_norm_gate_gs"] > 0.0
     assert rec1["prog"] >= 0.0 and rec2["prog"] >= 0.0
+
+
+def test_warmstart_entry_from_sushi_export_and_pass_clamp(tmp_path):
+    """P1-1 regression: load_warmstart_entry supports sushi `entry.p{q}.*` keys, clamps passes=2 -> passes=3, and ties stream gates."""
+    donor2 = _stem_model(core=(22, 23), passes=2, coda_lora_layers=1)
+    rng = np.random.default_rng(17)
+    dflat = LP.loop_to_tensors(donor2.loop)
+    # Fill full width with distinct per-channel values so tie_stream_gates averaging is observable
+    gs_raw = rng.uniform(-0.02, 0.08, size=donor2.loop["entry"][1]["gs"].shape).astype(np.float32)
+    gm_raw = rng.uniform(-0.03, 0.03, size=donor2.loop["entry"][1]["gm"].shape).astype(np.float32)
+    dflat["loop.entry.p1.gs"] = gs_raw
+    dflat["loop.entry.p1.gm"] = gm_raw
+    donor2.set_loop(LP.tensors_to_loop(dflat, donor2.spec))
+    d_ckpt = tmp_path / "d2_ckpt"
+    LP.save_loop(d_ckpt / "loop", donor2.spec, donor2.loop)
+    d_sushi = tmp_path / "d2_sushi"
+    EXP.export(d_ckpt, d_sushi)
+
+    # Target model has passes=3 (entries p1 and p2), loaded from 2-pass sushi export `entry.safetensors` (`entry.p1.*` only!)
+    target3 = _stem_model(core=(22, 23), passes=3, coda_lora_layers=1)
+    rows = _rows(2)
+    cfg = S.SFTConfig(
+        steps=1, rows_per_step=2, rows_per_pass=2, max_train_passes=3,
+        tie_stream_gates=True, warmstart_entry=str(d_sushi), warmstart_entry_min_gs=0.04,
+    )
+    _ = S.LoopSFT(target3, rows, [], cfg, tmp_path / "run_ws_sushi")
+    tflat = LP.loop_to_tensors(target3.loop)
+    # Both p1 and clamped p2 must be populated and stream-tied (zero variance along last axis, >= 0 for gs)
+    for pq in ("p1", "p2"):
+        gs_q = tflat[f"loop.entry.{pq}.gs"]
+        gm_q = tflat[f"loop.entry.{pq}.gm"]
+        assert np.all(gs_q >= 0.0)
+        assert float(np.max(np.abs(gs_q - gs_q[:, :1]))) == 0.0
+        assert float(np.max(np.abs(gm_q - gm_q[:, :1]))) == 0.0
+

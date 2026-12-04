@@ -581,7 +581,7 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, prog
                 kl_top = mx.sum(p_top * (rlp - s_top), axis=-1)
                 p_tail = mx.maximum(1.0 - mx.sum(p_top, axis=-1), 1e-7)
                 q_tail = mx.maximum(1.0 - mx.minimum(mx.sum(mx.exp(s_top), axis=-1), 1.0 - 1e-7), 1e-7)
-                klv = mx.sum(kl_top + mx.maximum(p_tail * (mx.log(p_tail) - mx.log(q_tail)), 0.0))
+                klv = mx.sum(mx.maximum(kl_top + p_tail * (mx.log(p_tail) - mx.log(q_tail)), 0.0))
             stv = mx.array(0.0)
             if sm is not None and "ids" in stop:
                 lp_s = lg[:, mx.array([int(t) for t in stop["ids"]])] - lse[:, None]

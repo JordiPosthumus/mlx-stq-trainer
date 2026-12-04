@@ -210,13 +210,14 @@ else
   PY="$VENV/bin/python"
 fi
 
-# ---- 3. Resolve checkpoint (auto: r5a-000300 > r5a-000250 > r4bp-000200) ----
+# ---- 3. Resolve checkpoint (auto: v41-000060 > r5a-000300 > r5a-000250 > r4bp-000200) ----
 resolve_ckpt() {
   local arg="$1"
   if [ -d "$arg" ] && [ -f "$arg/loop.json" ]; then echo "$arg"; return 0; fi
   local cands=()
   case "$arg" in
-    auto)               cands=("r5a-000300" "step-000300" "r5a-000250" "step-000250" "r5a-000225" "r4bp-000200") ;;
+    auto)               cands=("v41-000060" "r5a-000300" "step-000300" "r5a-000250" "step-000250" "r5a-000225" "r4bp-000200") ;;
+    v41|v4.1|v41-60|60) cands=("v41-000060") ;;
     r5a-300|r5-300|300) cands=("r5a-000300" "step-000300") ;;
     r5a-250|r5-250|250) cands=("r5a-000250" "step-000250") ;;
     r4bp-200|r4-200)    cands=("r4bp-000200") ;;
@@ -636,11 +637,11 @@ PY
     log "Starting Full-Precision vLLM [$arm_name] on port $port (TP=$VLLM_TP ${EXTRA_DIST[*]:-local}, depth=$d, omega=$om, engram=$ENGRAM_CFG)..."
 
     # CRITICAL: VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY ensures Ray copies DSV41_LOOP_* & CUDA_HOME to all remote Spark workers!
+    unset PYTORCH_CUDA_ALLOC_CONF
     env \
       VLLM_ENGINE_READY_TIMEOUT_S=3600 \
       VLLM_USE_RUST_FRONTEND=1 \
-      PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-      VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY="DSV41_LOOP_,CUDA_,NCCL_,GLOO_,TP_,PYTORCH_,TORCH_,FLASHINFER_" \
+      VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY="DSV41_LOOP_,CUDA_,NCCL_,GLOO_,TP_,TORCH_,FLASHINFER_" \
       VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="DSV41_LOOP_DIR,DSV41_LOOP_DEPTH,DSV41_LOOP_ZERO,DSV41_LOOP_CD_OMEGA,DSV41_LOOP_CD_REF,DSV41_LOOP_ANCHOR_ONLY,CUDA_HOME,CUDA_PATH,LIBRARY_PATH,LD_LIBRARY_PATH,PATH" \
       DSV41_LOOP_DIR="$CKPT_DIR" \
       DSV41_LOOP_DEPTH="$d" \
@@ -661,7 +662,7 @@ PY
         --max-num-seqs "$MAX_SEQS" \
         --max-num-batched-tokens "$MAX_BTOK" \
         --gpu-memory-utilization "$GPU_UTIL" \
-        --enforce-eager \
+        --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --no-swa-bounded-replay \
         --trust-remote-code \
         > "$out_dir/vllm.log" 2>&1 &

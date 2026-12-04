@@ -215,12 +215,26 @@ def load_warmstart_entry(model, path, min_gs=0.0):
     elif (p / "entry.safetensors").is_file():
         flat = T.load_tensors(p / "entry.safetensors")
         src_entry = {}
-        for q in model.loop["entry"]:
+        q_found = set()
+        for fk in flat:
+            for pfx in ("entry.p", "loop.entry.p", "p"):
+                if fk.startswith(pfx):
+                    rest = fk[len(pfx):]
+                    dot = rest.find(".")
+                    if dot > 0 and rest[:dot].isdigit():
+                        q_found.add(int(rest[:dot]))
+                    break
+        if not q_found:
+            raise KeyError(f"{p}/entry.safetensors: no entry pass keys found")
+        for q in sorted(q_found):
             d = {}
             for k in LP.ENTRY_NAMES:
-                key = f"p{q}.{k}" if f"p{q}.{k}" in flat else f"loop.entry.p{q}.{k}"
-                if key not in flat:
-                    raise KeyError(f"{p}/entry.safetensors: missing {key}")
+                key = next(
+                    (cand for cand in (f"entry.p{q}.{k}", f"loop.entry.p{q}.{k}", f"p{q}.{k}") if cand in flat),
+                    None,
+                )
+                if key is None:
+                    raise KeyError(f"{p}/entry.safetensors: missing entry.p{q}.{k}")
                 d[k] = flat[key]
             src_entry[q] = d
     else:
@@ -360,6 +374,15 @@ class LoopSFT:
         if cfg.warmstart_entry:
             einfo = load_warmstart_entry(model, cfg.warmstart_entry, min_gs=cfg.warmstart_entry_min_gs)
             self.warmstart_info = {**(self.warmstart_info or {}), **einfo}
+        if cfg.tie_stream_gates:
+            tied = LP.loop_to_tensors(model.loop)
+            for k in list(tied):
+                if LP.is_gate_key(k):
+                    v = np.broadcast_to(tied[k].mean(axis=-1, keepdims=True), tied[k].shape).copy().astype(np.float32)
+                    if k.endswith(".gs"):
+                        v = np.maximum(v, np.float32(0.0))
+                    tied[k] = v
+            model.set_loop(LP.tensors_to_loop(tied, model.spec))
         self.opt = T.new_opt(LP.loop_to_tensors(model.loop))
         self.step = 0
         self.stop_id = getattr(model, "stop_id", None)

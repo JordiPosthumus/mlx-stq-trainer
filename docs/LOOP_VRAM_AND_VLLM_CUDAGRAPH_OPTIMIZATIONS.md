@@ -79,23 +79,24 @@ def chunked_seq_nll_and_topk(
     return seq_mean_nll, token_nll, tk_vals, tk_idx
 ```
 
-1. **Right after Pass `0` (`d=1`):** Compute `L_d1, _, tk_vals_d1, tk_idx_d1 = chunked_seq_nll_and_topk(h_coda_d1[:, :-1], labels[:, 1:], lm_head, final_norm, topk=kl_topk)` inside `torch.no_grad()`, then **`del h_coda_d1` immediately** before running Pass `1`.
-2. **Right after Pass `T-2` (`T-1` at `T=3`):** Compute `L_prev, _, _, _ = chunked_seq_nll_and_topk(h_coda_prev[:, :-1], labels[:, 1:], lm_head, final_norm, topk=0)`, then **`del h_coda_prev` immediately** before running Pass `T-1`.
-3. **At Pass `T` (`h_final`, shape `[B, S+1, D]`):**
+1. **Right after Pass `0` (`d=1`):** Compute `L_d1, _, tk_vals_d1, tk_idx_d1 = chunked_seq_nll_and_topk(h_coda_d1[:, :-1], labels[:, 1:], lm_head, final_norm, topk=kl_topk)` inside `torch.no_grad()` (passing `kl_mask` if teacher KL is also evaluated on retention rows where `labels == -100`), then **`del h_coda_d1` immediately** before running Pass `1`.
+2. **Only when `T >= 3`, right after Pass `T-2` (`Pass 1` at `T=3`):** Compute `L_prev, _, _, _ = chunked_seq_nll_and_topk(h_coda_prev[:, :-1], labels[:, 1:], lm_head, final_norm, topk=0)`, then **`del h_coda_prev` immediately** before running Pass `T-1`. *(When `T == 2`, set `L_prev = None` so `d=1` is not double-penalized!)*
+3. **At Pass `T` (`h_final`, shape `[B, S+1, D]`, with frozen `lm_head` & `final_norm`):**
    ```python
    targets = labels[:, 1:]                       # [B, S]
    h_fin_s = h_final[:, :-1]                     # [B, S, D]
    B, S, D = h_fin_s.shape
    valid_mask = (targets >= 0).float()
-   seq_denom = valid_mask.sum(dim=-1).clamp_min(1.0)  # [B]
+   kl_mask_f = valid_mask if kl_mask is None else kl_mask[:, 1:].float()
+   seq_denom = valid_mask.sum(dim=-1).clamp_min(1.0)     # [B]
+   kl_denom = kl_mask_f.sum(dim=-1).clamp_min(1.0)       # [B]
+   n_ce = (valid_mask.sum(dim=-1) > 0).sum().clamp_min(1).float()
 
    # Exact Pass-T sequence-mean NLL in no_grad to evaluate exact sequence-level Dual Progressive Margin hinges
    L_T, _, _, _ = chunked_seq_nll_and_topk(h_fin_s.detach(), targets, lm_head, final_norm, topk=0)
-   # Active sequence-mean hinge multipliers per batch item b: d/d(L_T) [L_T + w1*relu(L_T - L_d1 + m1) + w2*relu(L_T - L_prev + m2)]
    hinge_d1 = (L_T - L_d1 + margin_d1 > 0.0).float()
-   hinge_prev = (L_T - L_prev + margin_prev > 0.0).float() if L_prev is not None else 0.0
-   # Per-sequence CE multiplier normalized across batch B:
-   ce_mult = (1.0 + prog_w_d1 * hinge_d1 + prog_w_prev * hinge_prev) / (B * seq_denom)  # [B]
+   hinge_prev = (L_T - L_prev + margin_prev > 0.0).float() if (T >= 3 and L_prev is not None) else 0.0
+   ce_mult = ((valid_mask.sum(dim=-1) > 0).float() * (1.0 + prog_w_d1 * hinge_d1 + prog_w_prev * hinge_prev)) / (n_ce * seq_denom)
 
    grad_h_final = torch.zeros_like(h_final)      # [B, S+1, D] (last position grad stays 0)
    sync_ctx = model.no_sync() if hasattr(model, "no_sync") else contextlib.nullcontext()
@@ -103,7 +104,10 @@ def chunked_seq_nll_and_topk(
        for s0 in range(0, S, chunk_size):
            s1 = min(S, s0 + chunk_size)
            tgt = targets[:, s0:s1]
-           if not (tgt >= 0).any():
+           km = kl_mask_f[:, s0:s1]
+           has_ce = bool((tgt >= 0).any())
+           has_kl = bool(tk_vals_d1 is not None and kl_weight > 0.0 and (km > 0).any())
+           if not (has_ce or has_kl):
                continue                          # skip pure-prompt chunks completely!
            vm = valid_mask[:, s0:s1]
            h_chunk = h_fin_s[:, s0:s1].detach().requires_grad_(True)
@@ -113,15 +117,16 @@ def chunked_seq_nll_and_topk(
            nll_T = (lse - t_logit) * vm          # [B, c]
 
            chunk_loss = (nll_T.sum(dim=-1) * ce_mult).sum()
-           if tk_vals_d1 is not None and kl_weight > 0.0:
+           if has_kl:
                idx_c = tk_idx_d1[:, s0:s1].long()  # MUST cast int32 -> int64 on CUDA!
                rlp = tk_vals_d1[:, s0:s1].float()
                s_top = logits.gather(-1, idx_c) - lse.unsqueeze(-1)
                p_top = rlp.exp()
                p_tail = (1.0 - p_top.sum(-1)).clamp_min(1e-7)
                q_tail = (1.0 - s_top.exp().sum(-1).clamp_max(1.0 - 1e-7)).clamp_min(1e-7)
-               kl_tok = p_top.mul(rlp - s_top).sum(-1) + (p_tail * (p_tail.log() - q_tail.log())).clamp_min(0.0)
-               chunk_loss = chunk_loss + kl_weight * ((kl_tok * vm).sum(dim=-1) / (B * seq_denom)).sum()
+               # Clamp the TOTAL (K+1)-bucket KL sum (not the tail summand alone, which can be < 0 when q_tail > p_tail!)
+               kl_tok = (p_top.mul(rlp - s_top).sum(-1) + p_tail * (p_tail.log() - q_tail.log())).clamp_min(0.0)
+               chunk_loss = chunk_loss + kl_weight * ((kl_tok * km).sum(dim=-1) / (B * kl_denom)).sum()
 
            chunk_loss.backward()
            grad_h_final[:, s0:s1].copy_(h_chunk.grad)
@@ -130,11 +135,11 @@ def chunked_seq_nll_and_topk(
    del tk_vals_d1, tk_idx_d1, L_d1, L_prev, L_T
    torch.cuda.empty_cache()                      # free head scratch BEFORE coda/core backward!
 
-   # Backprop through coda + T core passes (outside no_sync so DDP/FSDP reduces all params cleanly once!)
+   # Backprop through coda + T core passes (outside no_sync so DDP/FSDP reduces all trainable trunk params cleanly once!)
    h_final.backward(grad_h_final)
    del h_final, grad_h_final
    ```
-   *(Note: if `lm_head` or `final_norm` is trainable under `DDP`, its gradients accumulated inside `no_sync()` will not auto-reduce unless touched during `h_final.backward(...)` or explicitly `dist.all_reduce`-d once after `h_final.backward(...)`; in standard stem/core/coda LoRA training where `lm_head` & `final_norm` are frozen, zero extra reduction is needed.)*
+   *(Important DDP note: keep `lm_head` & `final_norm` frozen (`requires_grad_(False)`) when wrapping the full model in `DDP`, or wrap only the trainable loop module in `DDP` — otherwise `h_final.backward(...)` outside `no_sync()` arms DDP reducer buckets for `lm_head`/`final_norm` without traversing them!)*
 
 ---
 
@@ -164,7 +169,7 @@ You do **not** need TorchDynamo (`mode=3`) to get full CUDA-Graph decode speed i
 ### 2.4 Fused BF16 Tensor-Core `addmm` LoRA Hooks (`4×` Fewer Kernels, `2.6×–2.9×` Faster Hook Execution)
 
 #### Why Naive Unmerged LoRA Hooks Still Slow Down Captured CUDA Graphs
-Even inside a captured `FULL_DECODE_ONLY` CUDA Graph, evaluating 8 unmerged LoRA adapters per layer (`wq_a`, `wkv`, `wq_b`, `wo_a`, `wo_b`, `w1`, `w3`, `w2`) via `.clone()` + `.to(float32)` + FP32 SIMT `matmul` + `* scale` + `.to(bfloat16)` + slice assignment launches **`52` extra GPU kernels per adapted layer** (`1,456` extra kernels/token across all `28` adapted layer-passes at `T=3`). On `4× H200` (`FULL_DECODE_ONLY`), this unmerged FP32 hook overhead measurably cost **`-7.9%` end-to-end decode throughput even at `T=1`** (`997.4 -> 918.7 tok/s` batch, `132.4 -> 121.6 tok/s` at `batch=1`) with zero extra layer passes.
+Even inside a captured `FULL_DECODE_ONLY` CUDA Graph, evaluating 8 unmerged LoRA adapters per layer (`wq_a`, `wkv`, `wq_b`, `wo_a`, `wo_b`, `w1`, `w3`, `w2`) via `.clone()` + `.to(float32)` + FP32 SIMT `matmul` + `* scale` + `.to(bfloat16)` + slice assignment launches **`52` extra GPU kernels per adapted layer** (`1,352`–`1,456` extra kernels/token across `26`–`28` adapted layer-passes at `T=3`). On `4× H200` (`FULL_DECODE_ONLY`), this unmerged FP32 hook overhead measurably cost **`-7.9%` end-to-end decode throughput even at `T=1`** (`997.4 -> 918.7 tok/s` batch, `132.4 -> 121.6 tok/s` at `batch=1`) with zero extra layer passes.
 
 #### Three Bind-Time + Tensor-Core Optimizations (`vllm_loop/dsv41_loop/{math_ops,plugin}.py`)
 1. **Pre-Folded `scale` in `FP32` + Native `BF16` Tensor Cores (`DSV41_LOOP_FP32_LORA=1` Debug Fallback):**
@@ -174,7 +179,7 @@ Even inside a captured `FULL_DECODE_ONLY` CUDA Graph, evaluating 8 unmerged LoRA
    - Whenever two LoRA adapters share the same input activation and write to adjacent slices of a fused base projection (`(wq_a, wkv)` on `_fused_wqa_wkv_gemm` and `(w1, w3)` on `shared_experts.gate_up_proj`), concatenate `A_cat = [A_1 | A_2]` (`[D, r_1 + r_2]`) and construct block-diagonal `B_blk = diag(scale * B_1, scale * B_2)` (`[r_1 + r_2, out_1 + out_2]`) once at bind time (`[5120, 32] @ [32, 1792]` for `(wq_a, wkv)` and `[5120, 32] @ [32, 2 * inter_local]` for `(w1, w3)`).
    - Eliminates both full-buffer `.clone()` copies (`qr_kv.clone()`, `gate_up.clone()`), all 4 slice views/writes, and halves the GEMM count on both sites.
 3. **Out-of-Place `torch.addmm(base, x @ A, B_scaled)` (`beta=1.0`):**
-   - Fuses `base + mid @ B_scaled` into the second Tensor-Core GEMM epilogue (`0` `.clone()` copies, `0` residual `+` kernels on non-TP-reduced projections), cutting kernel launches **`4.0×` (`52 -> 13` kernels per adapted layer; `1,456 -> 364` kernels/token at `T=3`)**.
+   - Fuses `base + mid @ B_scaled` into the second Tensor-Core GEMM epilogue (`0` `.clone()` copies, `0` residual `+` kernels on non-TP-reduced projections), cutting kernel launches **`~4×` (`52 -> 13`–`14` compute kernels per adapted layer; `1,352 -> 338`–`364` kernels/token on `v4.1` `26` layer-passes at `T=3`)**.
    - Across `26` adapted layer-passes on GPU (`MPS` microbenchmark), LoRA hook execution time dropped **`2.86×` at `B=1` (`38.62 -> 13.51 ms/step`)** and **`2.60×` at `B=36` (`53.50 -> 20.61 ms/step`)**.
 
 ```python
@@ -194,15 +199,20 @@ def fuse_lora_pair_at_bind(
 
 def lora_addmm(base: torch.Tensor, x: torch.Tensor, a: torch.Tensor, b_scaled: torch.Tensor) -> torch.Tensor:
     """2-kernel BF16 Tensor-Core `base + (x @ a) @ b_scaled` (zero .clone(), casts, or scale mul)."""
-    if base.numel() == 0:
+    out_dim = b_scaled.shape[1]
+    if base.shape[-1] != out_dim or base.shape[:-1] != x.shape[:-1]:
+        raise ValueError(f"lora_addmm shape mismatch: base={tuple(base.shape)}, x={tuple(x.shape)}, out_dim={out_dim}")
+    if base.numel() == 0 or a.shape[1] == 0:
         return base
     x_in = x if x.dtype == a.dtype else x.to(a.dtype)
-    mid = torch.mm(x_in.reshape(-1, a.shape[0]), a)
-    out_dim = b_scaled.shape[1]
-    if base.dtype == a.dtype and base.is_contiguous():
+    x_2d = x_in.reshape(-1, a.shape[0])
+    if not (x_2d.is_contiguous() or (x_2d.stride(-1) == 1 and (x_2d.shape[0] <= 1 or x_2d.stride(0) >= x_2d.shape[1]))):
+        x_2d = x_2d.contiguous()
+    mid = torch.mm(x_2d, a)
+    if base.device.type != "cpu" and base.dtype == a.dtype and base.is_contiguous():
         return torch.addmm(base.view(-1, out_dim), mid, b_scaled).view(base.shape)
     delta = torch.mm(mid, b_scaled).view(base.shape)
-    return base + (delta if delta.dtype == base.dtype else delta.to(base.dtype))
+    return base + delta if delta.dtype == base.dtype else (base.float() + delta.float()).to(base.dtype)
 ```
 
 ---

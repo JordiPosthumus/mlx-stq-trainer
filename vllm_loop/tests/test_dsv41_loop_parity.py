@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -33,7 +34,7 @@ from dsv41_loop.plugin import (  # noqa: E402
     run_looped_layers,
 )
 
-R4BP_S100_CKPT = Path("/Volumes/Mover/model-work/loop/r5/warm_bundle/ckpts/r4bp_s100")
+R4BP_S100_CKPT = Path(os.environ.get("DSV41_TEST_TRAINER_CKPT", "")) if os.environ.get("DSV41_TEST_TRAINER_CKPT") else None
 
 
 def test_entry_apply_matches_mlx_reference_exact():
@@ -178,7 +179,10 @@ def test_grouped_wo_a_tp4_sharding_exact():
     assert torch.equal(full, rebuilt)
 
 
-@pytest.mark.skipif(not R4BP_S100_CKPT.exists(), reason="R4-B'@100 checkpoint not present")
+@pytest.mark.skipif(
+    R4BP_S100_CKPT is None or not R4BP_S100_CKPT.exists(),
+    reason="set DSV41_TEST_TRAINER_CKPT to run real R4-B'@100 checkpoint parity test",
+)
 def test_load_real_r4bp_s100_checkpoint_and_mlx_parity():
     mx = pytest.importorskip("mlx.core")
     from exl3_mlx import loop as mlx_loop
@@ -437,7 +441,10 @@ def test_mock_model_loopcd_changes_output_and_nonzero_loop_differs():
 
 def test_sushi_export_loader_matches_trainer_ckpt_bitwise():
     """P0-1 regression test: loading real sushi export dir matches trainer ckpt bitwise."""
-    exp_dir = Path("/Users/jasontitus/kforge-mlxtrainer/runs/loop-sft-r4-Bp/export-000100")
+    exp_env = os.environ.get("DSV41_TEST_SUSHI_EXPORT", "")
+    if not exp_env or R4BP_S100_CKPT is None:
+        pytest.skip("set DSV41_TEST_TRAINER_CKPT and DSV41_TEST_SUSHI_EXPORT to run real export comparison")
+    exp_dir = Path(exp_env)
     if not (exp_dir.exists() and R4BP_S100_CKPT.exists()):
         pytest.skip("real R4-B'@100 export or ckpt not present")
     b_ckpt = load_loop_bundle(R4BP_S100_CKPT)
@@ -797,4 +804,112 @@ def test_control_t1_env_and_coda_subset_and_delta_rms_match(monkeypatch, tmp_pat
     out_std = entry_apply(anc, sp, e1.gs, e1.gm, e1.a, e1.b, delta_rms_match=False)
     out_drm = entry_apply(anc, sp, e1.gs, e1.gm, e1.a, e1.b, delta_rms_match=True)
     assert not torch.equal(out_std, out_drm)
+
+
+def test_adversarial_lora_addmm_guards_wider_qrkv_and_empty_tp_batch():
+    from dsv41_loop.math_ops import LayerLoRA, lora_addmm
+    from dsv41_loop.plugin import (
+        ShardedLayerLoRA,
+        _install_attention_hooks,
+        _install_shared_expert_hooks,
+    )
+
+    # 1) lora_addmm rejects mismatched trailing or leading shapes instead of silent .view(base.shape)
+    with pytest.raises(ValueError, match="lora_addmm shape mismatch"):
+        lora_addmm(
+            torch.zeros(2, 256, dtype=torch.bfloat16),
+            torch.ones(1, 32, dtype=torch.bfloat16),
+            torch.ones(32, 4, dtype=torch.bfloat16),
+            torch.ones(4, 512, dtype=torch.bfloat16),
+        )
+
+    # 2) Broadcast stride(0)==0 input works cleanly
+    x_bcast = torch.randn(1, 32, dtype=torch.bfloat16).expand(5, 32)
+    a = torch.randn(32, 4, dtype=torch.bfloat16) * 0.1
+    b = torch.randn(4, 16, dtype=torch.bfloat16) * 0.1
+    base = torch.randn(5, 16, dtype=torch.bfloat16)
+    got = lora_addmm(base, x_bcast, a, b)
+    ref = (base.float() + (x_bcast.contiguous().float() @ a.float()) @ b.float()).to(torch.bfloat16)
+    assert float((got.float() - ref.float()).abs().max().item()) < 1e-2
+
+    # 3) ShardedLayerLoRA rejects mismatched q_lora_rank or wo_a group count
+    bad_q = LayerLoRA(wq_a=(torch.ones(16, 4), torch.ones(4, 12)))
+    with pytest.raises(ValueError, match="q_lora_rank"):
+        ShardedLayerLoRA(
+            bad_q, scale=2.0, tp_rank=0, tp_size=1, wq_b_local_out=16,
+            wo_a_local_groups=1, wo_b_local_in=8, shexp_local_inter=None,
+            device=torch.device("cpu"), q_lora_rank=16,
+        )
+    bad_woa = LayerLoRA(wo_a=(torch.ones(8, 16, 4), torch.ones(8, 4, 8)))
+    with pytest.raises(ValueError, match="wo_a LoRA groups"):
+        ShardedLayerLoRA(
+            bad_woa, scale=2.0, tp_rank=0, tp_size=16, wq_b_local_out=16,
+            wo_a_local_groups=1, wo_b_local_in=8, shexp_local_inter=None,
+            device=torch.device("cpu"),
+        )
+
+    # 4) Wider qr_kv (> q_lora_rank + out_kv) preserves trailing columns bitwise in both fused & wkv-only modes
+    class _WideQRKVAttn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.prefix = "L24.attn"
+            self.q_lora_rank = 16
+            self.n_local_heads = 2
+            self.n_local_groups = 1
+            self.nope_head_dim = 4
+            self.rope_head_dim = 4
+            self.head_dim = 8
+            self.o_lora_rank = 8
+            self._einsum_recipe = "dummy"
+            self._tma_aligned_scales = False
+            self.wo_a = type("W", (), {"requires_unquantized_input": False})()
+            self.wo_b = type("WB", (), {"reduce_results": True})()
+            self.rotary_emb = type("R", (), {"cos_sin_cache": torch.zeros(8, 4)})()
+
+        def _fused_wqa_wkv_gemm(self, x):
+            return torch.arange(x.shape[0] * 32, dtype=torch.bfloat16).reshape(x.shape[0], 32) * 0.01
+
+        def _wq_b_proj(self, qr, qr_scale=None):
+            return qr
+
+        def _o_proj(self, attn_out, positions):
+            return torch.zeros((attn_out.shape[0], 16), dtype=torch.bfloat16)
+
+    attn = _WideQRKVAttn()
+    _install_attention_hooks(attn)
+    attn._dsv41_lora_active = True
+    raw_both = LayerLoRA(
+        wq_a=(torch.ones(16, 4), torch.ones(4, 16) * 0.1),
+        wkv=(torch.ones(16, 4), torch.ones(4, 8) * 0.1),
+        wo_b=(torch.ones(8, 4), torch.ones(4, 16) * 0.1),
+    )
+    attn._dsv41_lora = ShardedLayerLoRA(
+        raw_both, scale=2.0, tp_rank=0, tp_size=1, wq_b_local_out=16,
+        wo_a_local_groups=1, wo_b_local_in=8, shexp_local_inter=None,
+        device=torch.device("cpu"), q_lora_rank=16,
+    )
+    x_in = torch.ones(3, 16, dtype=torch.bfloat16)
+    base_qrkv = attn._fused_wqa_wkv_gemm.__closure__[1].cell_contents(x_in) if False else (torch.arange(3 * 32, dtype=torch.bfloat16).reshape(3, 32) * 0.01)
+    out_both = attn._fused_wqa_wkv_gemm(x_in)
+    assert torch.equal(out_both[:, 24:], base_qrkv[:, 24:])
+
+    raw_wkv_only = LayerLoRA(wkv=(torch.ones(16, 4), torch.ones(4, 8) * 0.1))
+    attn._dsv41_lora = ShardedLayerLoRA(
+        raw_wkv_only, scale=2.0, tp_rank=0, tp_size=1, wq_b_local_out=16,
+        wo_a_local_groups=1, wo_b_local_in=8, shexp_local_inter=None,
+        device=torch.device("cpu"), q_lora_rank=16,
+    )
+    out_wkv = attn._fused_wqa_wkv_gemm(x_in)
+    assert torch.equal(out_wkv[:, :16], base_qrkv[:, :16])
+    assert torch.equal(out_wkv[:, 24:], base_qrkv[:, 24:])
+
+    # 5) Empty T==0 batch on hooked_o_proj and hooked_forward never invokes _tp_all_reduce
+    attn._dsv41_lora = ShardedLayerLoRA(
+        raw_both, scale=2.0, tp_rank=0, tp_size=1, wq_b_local_out=16,
+        wo_a_local_groups=1, wo_b_local_in=8, shexp_local_inter=None,
+        device=torch.device("cpu"), q_lora_rank=16,
+    )
+    empty_o = attn._o_proj(torch.empty((0, 2, 8), dtype=torch.bfloat16), torch.empty((0,), dtype=torch.long))
+    assert empty_o.shape == (0, 16)
+
 

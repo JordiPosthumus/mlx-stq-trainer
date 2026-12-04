@@ -286,7 +286,7 @@ def main(argv=None):
 
     def val_rec(step, rows=None, event="val"):
         return val_record(model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event,
-                          warmstarted=bool(a.warmstart_loop),
+                          warmstarted=bool(a.warmstart_loop or a.warmstart_entry),
                           long_rows=long_val if event == "val" else None, long_edges=long_edges)
 
     if val and tr.step == 0:

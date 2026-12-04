@@ -157,6 +157,7 @@ class ShardedLayerLoRA:
         shexp_local_inter: int | None,
         device: torch.device,
         lora_dtype: torch.dtype = torch.bfloat16,
+        q_lora_rank: int | None = None,
     ) -> None:
         self.scale = float(scale)
         self.lora_dtype = lora_dtype
@@ -167,6 +168,10 @@ class ShardedLayerLoRA:
         def mv_b(t: torch.Tensor) -> torch.Tensor:
             return (t.to(dtype=torch.float32) * self.scale).to(device=device, dtype=lora_dtype).contiguous()
 
+        if raw.wq_a is not None and q_lora_rank is not None and raw.wq_a[1].shape[1] != q_lora_rank:
+            raise ValueError(
+                f"wq_a LoRA out_dim={raw.wq_a[1].shape[1]} != q_lora_rank={q_lora_rank}"
+            )
         self.wq_a = None if raw.wq_a is None else (mv_a(raw.wq_a[0]), mv_b(raw.wq_a[1]))
         self.wkv = None if raw.wkv is None else (mv_a(raw.wkv[0]), mv_b(raw.wkv[1]))
         self.fused_wqa_wkv: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -194,6 +199,11 @@ class ShardedLayerLoRA:
             self.wq_b = None
 
         if raw.wo_a is not None:
+            total_groups = raw.wo_a[0].shape[0]
+            if tp_size * wo_a_local_groups != total_groups:
+                raise ValueError(
+                    f"wo_a LoRA groups={total_groups} != tp_size*wo_a_local_groups={tp_size}*{wo_a_local_groups}"
+                )
             g0 = tp_rank * wo_a_local_groups
             g1 = g0 + wo_a_local_groups
             self.wo_a: tuple[torch.Tensor, torch.Tensor] | None = (
@@ -282,13 +292,18 @@ def _install_attention_hooks(attn: nn.Module) -> None:
         if lora.fused_wqa_wkv is not None and qr_kv.shape[-1] == lora.fused_wqa_wkv_out:
             return lora_addmm(qr_kv, hidden_states, lora.fused_wqa_wkv[0], lora.fused_wqa_wkv[1])
         out = qr_kv.clone()
+        if lora.fused_wqa_wkv is not None and qr_kv.shape[-1] > lora.fused_wqa_wkv_out:
+            w = lora.fused_wqa_wkv_out
+            out[..., :w] = lora_addmm(out[..., :w], hidden_states, lora.fused_wqa_wkv[0], lora.fused_wqa_wkv[1])
+            return out
         if lora.wq_a is not None:
             out[..., : attn.q_lora_rank] = lora_addmm(
                 out[..., : attn.q_lora_rank], hidden_states, lora.wq_a[0], lora.wq_a[1]
             )
         if lora.wkv is not None:
-            out[..., attn.q_lora_rank :] = lora_addmm(
-                out[..., attn.q_lora_rank :], hidden_states, lora.wkv[0], lora.wkv[1]
+            kv_end = attn.q_lora_rank + lora.wkv[1].shape[1]
+            out[..., attn.q_lora_rank : kv_end] = lora_addmm(
+                out[..., attn.q_lora_rank : kv_end], hidden_states, lora.wkv[0], lora.wkv[1]
             )
         return out
 
@@ -319,6 +334,8 @@ def _install_attention_hooks(attn: nn.Module) -> None:
                 f"{attn.prefix}: expected unquantized tensor attn_out for wo_a/wo_b LoRA, "
                 f"got {type(attn_out)}"
             )
+        if attn_out.shape[0] == 0:
+            return orig_o_proj(attn_out, positions)
         o = attn_out[:, : attn.n_local_heads, :]
         cos_sin_cache = attn.rotary_emb.cos_sin_cache
         heads_per_group = attn.n_local_heads // attn.n_local_groups
@@ -385,7 +402,7 @@ def _install_shared_expert_hooks(layer: nn.Module, *, expect_shared_lora: bool =
     orig_forward = shexp.forward
 
     def hooked_forward(x: torch.Tensor) -> torch.Tensor:
-        if not shexp._dsv41_lora_active or shexp._dsv41_lora is None:
+        if not shexp._dsv41_lora_active or shexp._dsv41_lora is None or x.shape[0] == 0:
             return orig_forward(x)
         lora = shexp._dsv41_lora
         if lora.w1 is None and lora.w3 is None and lora.w2 is None:
@@ -908,26 +925,39 @@ def register() -> None:
                 moe = self.layers[b_lid].ffn
                 moe.defers_finalize = lambda _n: False  # type: ignore[method-assign]
 
-        # Register per-pass SWA caches on core layers and install LoRA hooks on core + coda.
+        bad_core = [lid for lid in bundle.core_lora if not (bundle.core_start <= lid < bundle.core_end)]
+        if bad_core:
+            raise ValueError(
+                f"dsv41_loop core_lora has layer IDs {bad_core} outside [{bundle.core_start}, {bundle.core_end})"
+            )
+        bad_coda = [lid for lid in bundle.coda_lora if lid < bundle.core_end]
+        if bad_coda:
+            raise ValueError(
+                f"dsv41_loop coda_lora has layer IDs {bad_coda} < core_end ({bundle.core_end})"
+            )
+
+        # Register per-pass SWA caches on core layers and install LoRA hooks only where LoRA is active.
         for lid in range(bundle.core_start, bundle.core_end):
             _register_pass_swa_caches(
                 self.layers[lid].attn, vllm_config.cache_config, cfg.depth
             )
-            _install_attention_hooks(self.layers[lid].attn)
-            raw_core = bundle.core_lora.get(lid)
-            _install_shared_expert_hooks(
-                self.layers[lid],
-                expect_shared_lora=bool(raw_core and raw_core.has_shared_expert_lora()),
-            )
-
-        for lid in range(max(bundle.core_end, self.start_layer), self.end_layer):
-            if lid in bundle.coda_lora:
+            raw_core = None if cfg.disable_lora else bundle.core_lora.get(lid)
+            if raw_core is not None:
                 _install_attention_hooks(self.layers[lid].attn)
-                raw_coda = bundle.coda_lora[lid]
                 _install_shared_expert_hooks(
                     self.layers[lid],
-                    expect_shared_lora=raw_coda.has_shared_expert_lora(),
+                    expect_shared_lora=raw_core.has_shared_expert_lora(),
                 )
+
+        if not cfg.disable_lora:
+            for lid in range(max(bundle.core_end, self.start_layer), self.end_layer):
+                if lid in bundle.coda_lora:
+                    _install_attention_hooks(self.layers[lid].attn)
+                    raw_coda = bundle.coda_lora[lid]
+                    _install_shared_expert_hooks(
+                        self.layers[lid],
+                        expect_shared_lora=raw_coda.has_shared_expert_lora(),
+                    )
 
         self._dsv41_loop_cfg = cfg
         self._dsv41_loop_bundle = bundle
@@ -947,14 +977,11 @@ def register() -> None:
             for q, ew in bundle.entries.items()
         }
 
+        norm_dt = sample_layer.attn_norm.weight.dtype
         lora_dtype = (
             torch.float32
-            if cfg.fp32_lora
-            else (
-                sample_layer.attn_norm.weight.dtype
-                if sample_layer.attn_norm.weight.dtype in (torch.bfloat16, torch.float16)
-                else torch.bfloat16
-            )
+            if (cfg.fp32_lora or norm_dt == torch.float16)
+            else torch.bfloat16
         )
 
         def bind_layer(lid: int, raw: LayerLoRA) -> None:
@@ -980,17 +1007,19 @@ def register() -> None:
                 shexp_local_inter=shexp_local_inter,
                 device=device,
                 lora_dtype=lora_dtype,
+                q_lora_rank=int(attn.q_lora_rank),
             )
             attn._dsv41_lora = sharded
             if shexp is not None:
                 shexp._dsv41_lora = sharded
 
-        for lid, raw in bundle.core_lora.items():
-            if self.start_layer <= lid < self.end_layer:
-                bind_layer(lid, raw)
-        for lid, raw in bundle.coda_lora.items():
-            if self.start_layer <= lid < self.end_layer:
-                bind_layer(lid, raw)
+        if not cfg.disable_lora:
+            for lid, raw in bundle.core_lora.items():
+                if self.start_layer <= lid < self.end_layer:
+                    bind_layer(lid, raw)
+            for lid, raw in bundle.coda_lora.items():
+                if self.start_layer <= lid < self.end_layer:
+                    bind_layer(lid, raw)
 
         self._dsv41_loop_weights_bound = True
         msg = (
