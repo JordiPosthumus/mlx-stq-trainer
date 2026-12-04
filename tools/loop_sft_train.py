@@ -7,6 +7,8 @@
 
 The file name ends in ..._train.py; tools/run_guard.sh matches 'r0_train.py', so wrap it with your own guard or rename.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os

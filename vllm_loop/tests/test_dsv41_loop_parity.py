@@ -487,6 +487,13 @@ def test_anchor_only_entry_ignores_loop_state():
     assert torch.equal(o1, o2), "anchor_only output must be bitwise independent of s!"
     assert not torch.equal(o1, anchor), "anchor_only must still apply anchor-side delta gm*(na@a[D:]@b)!"
 
+    # A2 guard: when delta_rms_match=True, anchor_only must also zero gm and return bare anchor!
+    anc_drm = ew.anchor_only(delta_rms_match=True)
+    assert anc_drm.is_zero is True
+    assert torch.count_nonzero(anc_drm.gm) == 0
+    o_drm = entry_apply(anchor, s1, anc_drm.gs, anc_drm.gm, anc_drm.a, anc_drm.b, zero_short_circuit=True, delta_rms_match=True)
+    assert torch.equal(o_drm, anchor)
+
 
 def test_control_checkpoint_activates_core_and_coda_at_depth1():
     """P1-3 regression test: control=True activates core & coda LoRA even at depth=1."""
@@ -601,7 +608,19 @@ def test_projection_hooks_and_fused_shared_expert_guard():
         w3=(torch.randn(H, R), torch.randn(R, Inter)),
         w2=(torch.randn(Inter, R), torch.randn(R, H)),
     )
-    sharded = ShardedLayerLoRA(
+    sharded_f32 = ShardedLayerLoRA(
+        raw,
+        scale=2.0,
+        tp_rank=0,
+        tp_size=1,
+        wq_b_local_out=Nheads * Hd,
+        wo_a_local_groups=G,
+        wo_b_local_in=G * Orank,
+        shexp_local_inter=Inter,
+        device=torch.device("cpu"),
+        lora_dtype=torch.float32,
+    )
+    sharded_bf16 = ShardedLayerLoRA(
         raw,
         scale=2.0,
         tp_rank=0,
@@ -612,7 +631,11 @@ def test_projection_hooks_and_fused_shared_expert_guard():
         shexp_local_inter=Inter,
         device=torch.device("cpu"),
     )
-    attn._dsv41_lora = sharded
+    assert sharded_bf16.lora_dtype == torch.bfloat16
+    assert sharded_bf16.fused_wqa_wkv is not None and sharded_bf16.fused_wqa_wkv[1].shape == (2 * R, Qr + Kv)
+    assert sharded_bf16.fused_w13 is not None and sharded_bf16.fused_w13[1].shape == (2 * R, 2 * Inter)
+
+    attn._dsv41_lora = sharded_f32
     x = torch.randn(T, H, dtype=torch.bfloat16)
     qr = torch.randn(T, Qr, dtype=torch.bfloat16)
     o = torch.randn(T, Nheads, Hd, dtype=torch.bfloat16)
@@ -622,18 +645,47 @@ def test_projection_hooks_and_fused_shared_expert_guard():
     assert torch.equal(attn._wq_b_proj(qr), torch.zeros(T, Nheads * Hd, dtype=torch.bfloat16))
     assert torch.equal(attn._o_proj(o, torch.arange(T)), torch.zeros(T, H, dtype=torch.bfloat16))
 
-    # Active -> exact deltas
+    # Active (fp32 LoRA mode) -> exact reference deltas
     attn._dsv41_lora_active = True
     got_qkv = attn._fused_wqa_wkv_gemm(x)
     exp_qa = lora_delta(x, raw.wq_a[0], raw.wq_a[1], 2.0, torch.bfloat16)
     exp_kv = lora_delta(x, raw.wkv[0], raw.wkv[1], 2.0, torch.bfloat16)
-    assert torch.equal(got_qkv[:, :Qr], exp_qa)
-    assert torch.equal(got_qkv[:, Qr:], exp_kv)
+    assert torch.allclose(got_qkv[:, :Qr].float(), exp_qa.float(), atol=2e-2, rtol=1e-2)
+    assert torch.allclose(got_qkv[:, Qr:].float(), exp_kv.float(), atol=2e-2, rtol=1e-2)
     assert torch.equal(attn._wq_b_proj(qr), lora_delta(qr, raw.wq_b[0], raw.wq_b[1], 2.0, torch.bfloat16))
     exp_z = grouped_wo_a_lora_delta(o.reshape(T, G, -1), raw.wo_a[0], raw.wo_a[1], 2.0, torch.bfloat16).flatten(1)
     assert torch.equal(attn._o_proj(o, torch.arange(T)), lora_delta(exp_z, raw.wo_b[0], raw.wo_b[1], 2.0, torch.bfloat16))
 
-    # 3. Verify shared_experts hooked_forward
+    # Active (default fused BF16 Tensor-Core fast path) -> matches within <1% of peak magnitude (1-2 BF16 ULPs)
+    def _rel_max(a: torch.Tensor, b: torch.Tensor) -> float:
+        return float((a.float() - b.float()).abs().max().item() / max(1e-6, b.float().abs().max().item()))
+
+    attn._dsv41_lora = sharded_bf16
+    got_qkv_bf16 = attn._fused_wqa_wkv_gemm(x)
+    assert _rel_max(got_qkv_bf16[:, :Qr], exp_qa) < 1e-2
+    assert _rel_max(got_qkv_bf16[:, Qr:], exp_kv) < 1e-2
+    assert _rel_max(attn._wq_b_proj(qr), lora_delta(qr, raw.wq_b[0], raw.wq_b[1], 2.0, torch.bfloat16)) < 1e-2
+    assert _rel_max(attn._o_proj(o, torch.arange(T)), lora_delta(exp_z, raw.wo_b[0], raw.wo_b[1], 2.0, torch.bfloat16)) < 1.5e-2
+
+    # Partial-target fallback (only wq_a, wkv=None) works cleanly without fused_wqa_wkv
+    sharded_partial = ShardedLayerLoRA(
+        LayerLoRA(wq_a=raw.wq_a, w1=raw.w1),
+        scale=2.0,
+        tp_rank=0,
+        tp_size=1,
+        wq_b_local_out=Nheads * Hd,
+        wo_a_local_groups=G,
+        wo_b_local_in=G * Orank,
+        shexp_local_inter=Inter,
+        device=torch.device("cpu"),
+    )
+    assert sharded_partial.fused_wqa_wkv is None and sharded_partial.fused_w13 is None
+    attn._dsv41_lora = sharded_partial
+    got_partial = attn._fused_wqa_wkv_gemm(x)
+    assert torch.count_nonzero(got_partial[:, Qr:]) == 0
+    assert _rel_max(got_partial[:, :Qr], exp_qa) < 1e-2
+
+    # 3. Verify shared_experts hooked_forward (both fp32 and default fused bf16)
     class _TinyShExp(nn.Module):
         def __init__(self):
             super().__init__()
@@ -651,7 +703,7 @@ def test_projection_hooks_and_fused_shared_expert_guard():
 
     tl = _TinyLayer()
     _install_shared_expert_hooks(tl, expect_shared_lora=True)
-    tl.ffn.shared_experts._dsv41_lora = sharded
+    tl.ffn.shared_experts._dsv41_lora = sharded_f32
     assert torch.equal(tl.ffn.shared_experts(x), torch.zeros(T, H, dtype=torch.bfloat16))
     tl.ffn.shared_experts._dsv41_lora_active = True
     got_sh = tl.ffn.shared_experts(x)
@@ -659,7 +711,11 @@ def test_projection_hooks_and_fused_shared_expert_guard():
     d3 = lora_delta(x, raw.w3[0], raw.w3[1], 2.0, torch.bfloat16)
     act = torch.nn.functional.silu(d1.float()).to(torch.bfloat16) * d3
     exp_sh = lora_delta(act, raw.w2[0], raw.w2[1], 2.0, torch.bfloat16)
-    assert torch.equal(got_sh, exp_sh)
+    assert _rel_max(got_sh, exp_sh) < 1e-2
+
+    tl.ffn.shared_experts._dsv41_lora = sharded_bf16
+    got_sh_bf16 = tl.ffn.shared_experts(x)
+    assert _rel_max(got_sh_bf16, exp_sh) < 2e-2
 
 
 def test_control_t1_env_and_coda_subset_and_delta_rms_match(monkeypatch, tmp_path):

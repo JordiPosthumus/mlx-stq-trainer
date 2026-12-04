@@ -23,6 +23,8 @@ Environment variables:
                             bypassed, without editing `loop.json`).
     DSV41_LOOP_DISABLE_LORA "1" to keep `core_lora` and `coda_lora` inactive (e.g.
                             pure stock `depth=1` or entry-only ablation at `depth>1`).
+    DSV41_LOOP_FP32_LORA    "1" to evaluate LoRA projections in FP32 instead of the
+                            default fused BF16 Tensor-Core `addmm` fast path.
 """
 
 from __future__ import annotations
@@ -41,10 +43,13 @@ from .math_ops import (
     LoopAdapterBundle,
     WorkspaceEntryWeights,
     entry_apply,
+    grouped_wo_a_lora_add,
     grouped_wo_a_lora_delta,
     load_loop_bundle,
     loop_cd,
+    lora_addmm,
     lora_delta,
+    lora_mm_pair,
     pad_and_slice_column,
     pad_and_slice_row,
 )
@@ -64,6 +69,7 @@ class LoopRuntimeConfig:
     anchor_only: bool
     control_t1: bool = False
     disable_lora: bool = False
+    fp32_lora: bool = False
 
     @classmethod
     def from_env(cls) -> LoopRuntimeConfig | None:
@@ -97,6 +103,11 @@ class LoopRuntimeConfig:
             "true",
             "yes",
         )
+        fp32_lora = os.environ.get("DSV41_LOOP_FP32_LORA", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         return cls(
             loop_dir=loop_dir,
             depth=depth,
@@ -106,6 +117,7 @@ class LoopRuntimeConfig:
             anchor_only=anchor_only,
             control_t1=control_t1,
             disable_lora=disable_lora,
+            fp32_lora=fp32_lora,
         )
 
 
@@ -125,7 +137,12 @@ def _tp_info() -> tuple[int, int]:
 
 
 class ShardedLayerLoRA:
-    """TP-sharded, device-resident LoRA weights for one adapted DeepSeek-V4.1 layer."""
+    """TP-sharded, pre-scaled, fused Tensor-Core LoRA weights for one adapted DeepSeek-V4.1 layer.
+
+    Pre-folds `scale` into `B` in FP32 at bind time, casts `(A, B_scaled)` to `lora_dtype` (`torch.bfloat16`
+    by default for native Tensor-Core `mm`/`addmm` execution without FP32 casts), and fuses dual-output
+    `(wq_a, wkv)` and `(w1, w3)` pairs to eliminate `.clone()` copies and cut LoRA kernel launches ~4x.
+    """
 
     def __init__(
         self,
@@ -139,20 +156,39 @@ class ShardedLayerLoRA:
         wo_b_local_in: int,
         shexp_local_inter: int | None,
         device: torch.device,
+        lora_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         self.scale = float(scale)
+        self.lora_dtype = lora_dtype
 
-        def mv(t: torch.Tensor) -> torch.Tensor:
-            return t.to(device=device, dtype=torch.float32).contiguous()
+        def mv_a(t: torch.Tensor) -> torch.Tensor:
+            return t.to(device=device, dtype=lora_dtype).contiguous()
 
-        self.wq_a = None if raw.wq_a is None else (mv(raw.wq_a[0]), mv(raw.wq_a[1]))
-        self.wkv = None if raw.wkv is None else (mv(raw.wkv[0]), mv(raw.wkv[1]))
+        def mv_b(t: torch.Tensor) -> torch.Tensor:
+            return (t.to(dtype=torch.float32) * self.scale).to(device=device, dtype=lora_dtype).contiguous()
+
+        self.wq_a = None if raw.wq_a is None else (mv_a(raw.wq_a[0]), mv_b(raw.wq_a[1]))
+        self.wkv = None if raw.wkv is None else (mv_a(raw.wkv[0]), mv_b(raw.wkv[1]))
+        self.fused_wqa_wkv: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.fused_wqa_wkv_out: int = 0
+        if raw.wq_a is not None and raw.wkv is not None:
+            r_qa, out_qa = raw.wq_a[1].shape
+            r_kv, out_kv = raw.wkv[1].shape
+            a_cat = torch.cat((raw.wq_a[0].to(torch.float32), raw.wkv[0].to(torch.float32)), dim=1)
+            b_blk = torch.zeros((r_qa + r_kv, out_qa + out_kv), dtype=torch.float32)
+            b_blk[:r_qa, :out_qa] = raw.wq_a[1].to(torch.float32) * self.scale
+            b_blk[r_qa:, out_qa:] = raw.wkv[1].to(torch.float32) * self.scale
+            self.fused_wqa_wkv = (
+                a_cat.to(device=device, dtype=lora_dtype).contiguous(),
+                b_blk.to(device=device, dtype=lora_dtype).contiguous(),
+            )
+            self.fused_wqa_wkv_out = int(out_qa + out_kv)
 
         if raw.wq_b is not None:
             b_shard = pad_and_slice_column(raw.wq_b[1], tp_rank, tp_size, wq_b_local_out)
             self.wq_b: tuple[torch.Tensor, torch.Tensor] | None = (
-                mv(raw.wq_b[0]),
-                mv(b_shard),
+                mv_a(raw.wq_b[0]),
+                mv_b(b_shard),
             )
         else:
             self.wq_b = None
@@ -161,8 +197,8 @@ class ShardedLayerLoRA:
             g0 = tp_rank * wo_a_local_groups
             g1 = g0 + wo_a_local_groups
             self.wo_a: tuple[torch.Tensor, torch.Tensor] | None = (
-                mv(raw.wo_a[0][g0:g1]),
-                mv(raw.wo_a[1][g0:g1]),
+                mv_a(raw.wo_a[0][g0:g1]),
+                mv_b(raw.wo_a[1][g0:g1]),
             )
         else:
             self.wo_a = None
@@ -170,14 +206,15 @@ class ShardedLayerLoRA:
         if raw.wo_b is not None:
             a_shard = pad_and_slice_row(raw.wo_b[0], tp_rank, tp_size, wo_b_local_in)
             self.wo_b: tuple[torch.Tensor, torch.Tensor] | None = (
-                mv(a_shard),
-                mv(raw.wo_b[1]),
+                mv_a(a_shard),
+                mv_b(raw.wo_b[1]),
             )
         else:
             self.wo_b = None
 
         self.w1 = None
         self.w3 = None
+        self.fused_w13: tuple[torch.Tensor, torch.Tensor] | None = None
         self.w2 = None
         if raw.has_shared_expert_lora() and shexp_local_inter is None:
             raise RuntimeError(
@@ -185,20 +222,26 @@ class ShardedLayerLoRA:
                 "shared_experts module is absent/fused (shexp_local_inter=None)."
             )
         if shexp_local_inter is not None:
-            if raw.w1 is not None:
-                self.w1 = (
-                    mv(raw.w1[0]),
-                    mv(pad_and_slice_column(raw.w1[1], tp_rank, tp_size, shexp_local_inter)),
-                )
-            if raw.w3 is not None:
-                self.w3 = (
-                    mv(raw.w3[0]),
-                    mv(pad_and_slice_column(raw.w3[1], tp_rank, tp_size, shexp_local_inter)),
+            b1_s = pad_and_slice_column(raw.w1[1], tp_rank, tp_size, shexp_local_inter) if raw.w1 is not None else None
+            b3_s = pad_and_slice_column(raw.w3[1], tp_rank, tp_size, shexp_local_inter) if raw.w3 is not None else None
+            if raw.w1 is not None and b1_s is not None:
+                self.w1 = (mv_a(raw.w1[0]), mv_b(b1_s))
+            if raw.w3 is not None and b3_s is not None:
+                self.w3 = (mv_a(raw.w3[0]), mv_b(b3_s))
+            if raw.w1 is not None and raw.w3 is not None and b1_s is not None and b3_s is not None:
+                r1, r3 = b1_s.shape[0], b3_s.shape[0]
+                a_w13 = torch.cat((raw.w1[0].to(torch.float32), raw.w3[0].to(torch.float32)), dim=1)
+                b_w13 = torch.zeros((r1 + r3, 2 * shexp_local_inter), dtype=torch.float32)
+                b_w13[:r1, :shexp_local_inter] = b1_s.to(torch.float32) * self.scale
+                b_w13[r1:, shexp_local_inter:] = b3_s.to(torch.float32) * self.scale
+                self.fused_w13 = (
+                    a_w13.to(device=device, dtype=lora_dtype).contiguous(),
+                    b_w13.to(device=device, dtype=lora_dtype).contiguous(),
                 )
             if raw.w2 is not None:
                 self.w2 = (
-                    mv(pad_and_slice_row(raw.w2[0], tp_rank, tp_size, shexp_local_inter)),
-                    mv(raw.w2[1]),
+                    mv_a(pad_and_slice_row(raw.w2[0], tp_rank, tp_size, shexp_local_inter)),
+                    mv_b(raw.w2[1]),
                 )
 
 
@@ -236,14 +279,16 @@ def _install_attention_hooks(attn: nn.Module) -> None:
         lora = attn._dsv41_lora
         if lora.wq_a is None and lora.wkv is None:
             return qr_kv
+        if lora.fused_wqa_wkv is not None and qr_kv.shape[-1] == lora.fused_wqa_wkv_out:
+            return lora_addmm(qr_kv, hidden_states, lora.fused_wqa_wkv[0], lora.fused_wqa_wkv[1])
         out = qr_kv.clone()
         if lora.wq_a is not None:
-            out[..., : attn.q_lora_rank] += lora_delta(
-                hidden_states, lora.wq_a[0], lora.wq_a[1], lora.scale, out.dtype
+            out[..., : attn.q_lora_rank] = lora_addmm(
+                out[..., : attn.q_lora_rank], hidden_states, lora.wq_a[0], lora.wq_a[1]
             )
         if lora.wkv is not None:
-            out[..., attn.q_lora_rank :] += lora_delta(
-                hidden_states, lora.wkv[0], lora.wkv[1], lora.scale, out.dtype
+            out[..., attn.q_lora_rank :] = lora_addmm(
+                out[..., attn.q_lora_rank :], hidden_states, lora.wkv[0], lora.wkv[1]
             )
         return out
 
@@ -261,7 +306,7 @@ def _install_attention_hooks(attn: nn.Module) -> None:
             raise TypeError(
                 f"{attn.prefix}: expected BF16 tensor qr for wq_b LoRA, got {type(qr)}"
             )
-        return q + lora_delta(qr, lora.wq_b[0], lora.wq_b[1], lora.scale, q.dtype)
+        return lora_addmm(q, qr, lora.wq_b[0], lora.wq_b[1])
 
     def hooked_o_proj(attn_out: Any, positions: torch.Tensor) -> torch.Tensor:
         if not attn._dsv41_lora_active or attn._dsv41_lora is None:
@@ -299,16 +344,15 @@ def _install_attention_hooks(attn: nn.Module) -> None:
                 nope_dim=attn.nope_head_dim,
                 rope_dim=attn.rope_head_dim,
             )
-            z = z + grouped_wo_a_lora_delta(
-                x_groups, lora.wo_a[0], lora.wo_a[1], lora.scale, z.dtype
-            )
+            z = grouped_wo_a_lora_add(z, x_groups, lora.wo_a[0], lora.wo_a[1])
         z_flat = z.flatten(1)
         out = attn._wo_b_proj(z_flat)
         if lora.wo_b is not None:
-            d = lora_delta(z_flat, lora.wo_b[0], lora.wo_b[1], lora.scale, out.dtype)
             if getattr(attn.wo_b, "reduce_results", True):
-                d = _tp_all_reduce(d)
-            out = out + d
+                d = _tp_all_reduce(lora_mm_pair(z_flat, lora.wo_b[0], lora.wo_b[1], out.dtype))
+                out = out + d
+            else:
+                out = lora_addmm(out, z_flat, lora.wo_b[0], lora.wo_b[1])
         return out
 
     attn._fused_wqa_wkv_gemm = hooked_fused_wqa_wkv
@@ -347,24 +391,27 @@ def _install_shared_expert_hooks(layer: nn.Module, *, expect_shared_lora: bool =
         if lora.w1 is None and lora.w3 is None and lora.w2 is None:
             return orig_forward(x)
         gate_up, _ = shexp.gate_up_proj(x)
-        if lora.w1 is not None or lora.w3 is not None:
+        if lora.fused_w13 is not None:
+            gate_up = lora_addmm(gate_up, x, lora.fused_w13[0], lora.fused_w13[1])
+        elif lora.w1 is not None or lora.w3 is not None:
             inter_local = gate_up.shape[-1] // 2
             gate_up = gate_up.clone()
             if lora.w1 is not None:
-                gate_up[..., :inter_local] += lora_delta(
-                    x, lora.w1[0], lora.w1[1], lora.scale, gate_up.dtype
+                gate_up[..., :inter_local] = lora_addmm(
+                    gate_up[..., :inter_local], x, lora.w1[0], lora.w1[1]
                 )
             if lora.w3 is not None:
-                gate_up[..., inter_local:] += lora_delta(
-                    x, lora.w3[0], lora.w3[1], lora.scale, gate_up.dtype
+                gate_up[..., inter_local:] = lora_addmm(
+                    gate_up[..., inter_local:], x, lora.w3[0], lora.w3[1]
                 )
         act = shexp.act_fn(gate_up)
         out, _ = shexp.down_proj(act)
         if lora.w2 is not None:
-            d = lora_delta(act, lora.w2[0], lora.w2[1], lora.scale, out.dtype)
             if getattr(shexp.down_proj, "reduce_results", False):
-                d = _tp_all_reduce(d)
-            out = out + d
+                d = _tp_all_reduce(lora_mm_pair(act, lora.w2[0], lora.w2[1], out.dtype))
+                out = out + d
+            else:
+                out = lora_addmm(out, act, lora.w2[0], lora.w2[1])
         return out
 
     shexp.forward = hooked_forward
@@ -900,6 +947,16 @@ def register() -> None:
             for q, ew in bundle.entries.items()
         }
 
+        lora_dtype = (
+            torch.float32
+            if cfg.fp32_lora
+            else (
+                sample_layer.attn_norm.weight.dtype
+                if sample_layer.attn_norm.weight.dtype in (torch.bfloat16, torch.float16)
+                else torch.bfloat16
+            )
+        )
+
         def bind_layer(lid: int, raw: LayerLoRA) -> None:
             layer = self.layers[lid]
             attn = layer.attn
@@ -922,6 +979,7 @@ def register() -> None:
                 wo_b_local_in=wo_b_local_in,
                 shexp_local_inter=shexp_local_inter,
                 device=device,
+                lora_dtype=lora_dtype,
             )
             attn._dsv41_lora = sharded
             if shexp is not None:

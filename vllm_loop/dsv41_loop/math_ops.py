@@ -116,7 +116,7 @@ def grouped_wo_a_lora_delta(
     scale: float,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Grouped `wo_a` LoRA delta over local attention head groups.
+    """Grouped `wo_a` LoRA delta over local attention head groups (fp32 reference).
 
     Args:
         x_groups: `[T, G_local, group_in]` (bf16 inverse-rotated attention outputs)
@@ -130,6 +130,57 @@ def grouped_wo_a_lora_delta(
     mid = torch.bmm(xt, a_groups)           # [G_local, T, r]
     out = torch.bmm(mid, b_groups)          # [G_local, T, group_out]
     return (out.transpose(0, 1) * float(scale)).to(out_dtype)
+
+
+def lora_addmm(
+    base: torch.Tensor,
+    x: torch.Tensor,
+    a: torch.Tensor,
+    b_scaled: torch.Tensor,
+) -> torch.Tensor:
+    """Fast Tensor-Core `base + (x @ a) @ b_scaled` with pre-folded scale, zero `.clone()`, and zero fp32 casts.
+
+    When `base`, `x`, and `(a, b_scaled)` share `bfloat16` (the default serving path), executes in just 2 cuBLASLt
+    BF16 Tensor-Core GEMMs (`mm` + `addmm` with FP32 internal accumulation) instead of 6–13 FP32/cast/copy kernels.
+    """
+    if base.numel() == 0:
+        return base
+    x_in = x if x.dtype == a.dtype else x.to(a.dtype)
+    mid = torch.mm(x_in.reshape(-1, a.shape[0]), a)
+    out_dim = b_scaled.shape[1]
+    if base.dtype == a.dtype and base.is_contiguous():
+        return torch.addmm(base.view(-1, out_dim), mid, b_scaled).view(base.shape)
+    delta = torch.mm(mid, b_scaled).view(base.shape)
+    return base + (delta if delta.dtype == base.dtype else delta.to(base.dtype))
+
+
+def lora_mm_pair(
+    x: torch.Tensor,
+    a: torch.Tensor,
+    b_scaled: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fast Tensor-Core `(x @ a) @ b_scaled` for RowParallel sites requiring TP all-reduce before residual add."""
+    if x.numel() == 0:
+        return x.new_zeros((*x.shape[:-1], b_scaled.shape[1]), dtype=out_dtype)
+    x_in = x if x.dtype == a.dtype else x.to(a.dtype)
+    d = torch.mm(torch.mm(x_in.reshape(-1, a.shape[0]), a), b_scaled).view(*x.shape[:-1], b_scaled.shape[1])
+    return d if d.dtype == out_dtype else d.to(out_dtype)
+
+
+def grouped_wo_a_lora_add(
+    z: torch.Tensor,
+    x_groups: torch.Tensor,
+    a_groups: torch.Tensor,
+    b_scaled_groups: torch.Tensor,
+) -> torch.Tensor:
+    """Fast Tensor-Core `z + bmm(bmm(x_groups^T, a_groups), b_scaled_groups)^T` with pre-folded scale."""
+    if z.numel() == 0:
+        return z
+    xg = x_groups if x_groups.dtype == a_groups.dtype else x_groups.to(a_groups.dtype)
+    mid = torch.bmm(xg.transpose(0, 1), a_groups)
+    d = torch.bmm(mid, b_scaled_groups).transpose(0, 1)
+    return z + (d if d.dtype == z.dtype else d.to(z.dtype))
 
 
 def pad_and_slice_column(
