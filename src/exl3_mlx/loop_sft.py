@@ -133,6 +133,16 @@ def param_group_of(k: str) -> str:
     return "lora"
 
 
+def _entry_pass_of(k: str) -> int | None:
+    """Return pass index q for 'loop.entry.p<q>.*' keys, else None."""
+    if not k.startswith("loop.entry.p"):
+        return None
+    parts = k.split(".")
+    if len(parts) >= 4 and parts[2].startswith("p") and parts[2][1:].isdigit():
+        return int(parts[2][1:])
+    return None
+
+
 def lr_groups(cfg, entry_mult, lora_mult=None):
     if lora_mult is None:
         lora_mult = entry_mult
@@ -384,6 +394,7 @@ class LoopSFT:
                     tied[k] = v
             model.set_loop(LP.tensors_to_loop(tied, model.spec))
         self.opt = T.new_opt(LP.loop_to_tensors(model.loop))
+        self.entry_steps = {int(q): 0 for q in model.loop["entry"]}
         self.step = 0
         self.stop_id = getattr(model, "stop_id", None)
         self.eos_id = getattr(model, "eos_id", None)
@@ -560,9 +571,23 @@ class LoopSFT:
             lora_mult = entry_mult
         lr_of, wd_of = lr_groups(cfg, entry_mult, lora_mult)
         params = LP.loop_to_tensors(m.loop)
-        frozen_of = (lambda k: param_group_of(k) == "lora") if lora_frozen else None
-        step_of = (lambda k, t: max(1, t - cfg.freeze_lora_steps)
-                   if (cfg.freeze_lora_steps > 0 and not cfg.control and param_group_of(k) == "lora") else t)
+        max_depth = 0 if cfg.control else max(depths, default=0)
+        untouched_passes = {q for q in self.entry_steps if q >= max_depth}
+
+        def frozen_of(k):
+            if lora_frozen and param_group_of(k) == "lora":
+                return True
+            q = _entry_pass_of(k)
+            return q is not None and q in untouched_passes
+
+        def step_of(k, t):
+            if cfg.freeze_lora_steps > 0 and not cfg.control and param_group_of(k) == "lora":
+                return max(1, t - cfg.freeze_lora_steps)
+            q = _entry_pass_of(k)
+            if q is not None:
+                return self.entry_steps[q] + 1
+            return t
+
         if cfg.tie_stream_gates:
             acc = {
                 k: (np.broadcast_to(v.mean(axis=-1, keepdims=True), v.shape).copy().astype(np.float32)
@@ -571,9 +596,9 @@ class LoopSFT:
             }
         sq = {"gate_gs": 0.0, "gate_gm": 0.0, "entry_proj": 0.0, "lora": 0.0}
         for k, v in acc.items():
-            grp = param_group_of(k)
-            if lora_frozen and grp == "lora":
+            if frozen_of(k):
                 continue
+            grp = param_group_of(k)
             sq[grp] += float(np.sum((v / cfg.rows_per_step) ** 2))
         new, self.opt, st = LP.clip_and_adam_groups(
             params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of, group_of=param_group_of, wd_of=wd_of,
@@ -581,8 +606,11 @@ class LoopSFT:
         )
         if cfg.tie_stream_gates:
             for k in list(new):
-                if k.startswith("loop.entry.") and k.endswith(".gs"):
+                if k.startswith("loop.entry.") and k.endswith(".gs") and not frozen_of(k):
                     new[k] = np.maximum(new[k], np.float32(0.0))
+        for q in self.entry_steps:
+            if q not in untouched_passes:
+                self.entry_steps[q] += 1
         m.set_loop(LP.tensors_to_loop(new, m.spec))
         m.passes = 1 if cfg.control else m.spec.passes
         self.step += 1
@@ -618,6 +646,7 @@ class LoopSFT:
         opt_t = {f"m.{k}": v for k, v in self.opt["m"].items()} | {f"v.{k}": v for k, v in self.opt["v"].items()}
         osha = T.save_tensors(opt_t, d / "optimizer.safetensors")
         (d / "state.json").write_text(json.dumps({"step": self.step, "adam_t": self.opt["t"],
+                                                  "entry_steps": {str(q): int(v) for q, v in self.entry_steps.items()},
                                                   "optimizer_sha256": osha, "cfg": asdict(self.cfg),
                                                   "rows_digest": self.rows_digest, **(extra or {})}, indent=1) + "\n")
         return d
@@ -642,6 +671,10 @@ class LoopSFT:
         ot = T.load_tensors(d / "optimizer.safetensors")
         keys = set(LP.loop_to_tensors(loop))
         self.opt = {"t": int(st["adam_t"]), "m": {k: ot[f"m.{k}"] for k in keys}, "v": {k: ot[f"v.{k}"] for k in keys}}
+        raw_es = st.get("entry_steps")
+        self.entry_steps = ({int(q): int(raw_es.get(str(q), st["adam_t"])) for q in self.m.loop["entry"]}
+                            if isinstance(raw_es, dict)
+                            else {int(q): int(st["adam_t"]) for q in self.m.loop["entry"]})
         self.step = int(st["step"])
         return st
 
@@ -699,6 +732,40 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
         if ablate is not None:
             model.set_loop(keep_loop)
     return out
+
+
+def val_nll_multi(model, rows, depths, scale=2.0, batch=2, *, batch_tokens=0,
+                  include_control_t1=False, include_anchor_t2=False):
+    """Bit-exact shared-chain version of calling val_nll separately across `depths`, control_t1, and anchor_t2.
+    Returns {key: mean_nll} for each int in `depths` plus optional 'control_t1' and 'anchor_t2'."""
+    depths = list(dict.fromkeys(int(d) for d in depths))
+    if (not model.stem) or model.control or float(model.loop_cd_omega) != 0.0:
+        out = val_nll(model, rows, depths, scale, batch, batch_tokens=batch_tokens) if depths else {}
+        if include_control_t1:
+            out["control_t1"] = val_nll(model, rows, [1], scale, batch, batch_tokens=batch_tokens, control_t1=True)[1]
+        if include_anchor_t2:
+            drm = bool(getattr(model.spec, "delta_rms_match", False))
+            out["anchor_t2"] = val_nll(model, rows, [2], scale, batch, batch_tokens=batch_tokens,
+                                       ablate=lambda lp: LP.anchor_only_loop(lp, delta_rms_match=drm))[2]
+        return out
+    none = {L: {} for L in model.layers}
+    keys = list(depths) + (["control_t1"] if include_control_t1 else []) + (["anchor_t2"] if include_anchor_t2 else [])
+    vals = {k: [] for k in keys}
+    for grp in pass_groups(rows, batch, batch_tokens):
+        res = model.logprobs_multi(grp, none, scale, depths,
+                                   include_control_t1=include_control_t1,
+                                   include_anchor_t2=include_anchor_t2)
+        for k in keys:
+            for r, lp in zip(grp, res[k]):
+                lp = np.asarray(lp, np.float64)
+                ls = int(r["loss_start"])
+                if r.get("loss_mask") is not None:
+                    sel = np.asarray(r["loss_mask"][ls:], bool)
+                    lp = lp[sel]
+                if lp.size == 0:
+                    continue
+                vals[k].append(float(-np.mean(lp)))
+    return {k: (float(np.mean(v)) if v else None) for k, v in vals.items()}
 
 
 def estimate(times, steps):

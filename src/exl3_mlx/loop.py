@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -448,16 +449,20 @@ def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None,
     raw = dict(g)
     total = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in active_keys))
     grp = (lambda k: None) if group_of is None else group_of
-    scales, group_norms = {}, {}
+    scales, group_norms, active_groups = {}, {}, set()
     for gk in sorted({grp(k) for k in keys}, key=str):
         ks = [k for k in active_keys if grp(k) == gk]
+        if ks:
+            active_groups.add(gk)
         norm = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in ks)) if ks else 0.0
         group_norms[str(gk)] = norm
         scales[gk] = min(clip / (norm + 1e-6), 1.0) if ks else 1.0
         if scales[gk] < 1.0:
             for k in ks:
                 g[k] = (g[k] * np.float32(scales[gk])).astype(np.float32)
-    scale = scales.get(False, scales.get(None, 1.0))
+    scale = scales.get(False, scales.get("lora", scales.get(None, 1.0)))
+    loop_scales = [v for gk, v in scales.items() if gk in active_groups and gk not in (False, None, "lora")]
+    clip_scale_loop = scales.get(True) if True in active_groups else (min(loop_scales) if loop_scales else None)
     t = opt["t"] + 1
     new = {}
     for k in keys:
@@ -480,7 +485,7 @@ def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None,
     sq = {is_l: math.sqrt(sum(float(np.sum(raw[k] * raw[k], dtype=np.float32)) for k in active_keys
                               if is_loop_key(k) == is_l))
           for is_l in (False, True)}
-    return new, opt, {"grad_norm": total, "clip_scale": scale, "clip_scale_loop": scales.get(True),
+    return new, opt, {"grad_norm": total, "clip_scale": scale, "clip_scale_loop": clip_scale_loop,
                       "grad_norm_lora": sq[False], "grad_norm_loop": sq[True],
                       "group_grad_norms": group_norms,
                       "group_clip_scales": {str(k): v for k, v in scales.items()}}
@@ -491,9 +496,21 @@ def _logits(x, head):
     return (x.astype(mx.bfloat16) @ head.T).astype(mx.float32)  # suffix._chunk_logits arithmetic
 
 
-def teacher_topk(model, h, pre, positions, k=128, extra_ids=(), chunk=32):
+def _head_chunk_default(chunk: int | None) -> int:
+    if chunk is None:
+        raw = os.environ.get("EXL3_HEAD_CHUNK")
+        val = int(raw) if (raw is not None and raw.strip()) else 32
+    else:
+        val = int(chunk)
+    if val < 1:
+        raise ValueError(f"EXL3_HEAD_CHUNK must be >= 1, got {val}")
+    return val
+
+
+def teacher_topk(model, h, pre, positions, k=128, extra_ids=(), chunk=None):
     """Teacher top-k token ids / log-probs at the hidden positions `positions` (numpy int), plus the log-probs of
     `extra_ids` (e.g. </think>) there: the frozen-reference half of the looped-Qwen sparse KL anchor."""
+    chunk = _head_chunk_default(chunk)
     hidden = final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
     rows = hidden[mx.array(np.asarray(positions, np.int32))]
     idx, lp, ex = [], [], []
@@ -510,8 +527,9 @@ def teacher_topk(model, h, pre, positions, k=128, extra_ids=(), chunk=32):
     return cat(idx), cat(lp), cat(ex)
 
 
-def token_nll(model, h, pre, ids, loss_start, chunk=32):
+def token_nll(model, h, pre, ids, loss_start, chunk=None):
     """Detached per-token NLL (numpy float32 [n]) over ids[loss_start:] for Dual Progressive Margin references."""
+    chunk = _head_chunk_default(chunk)
     ids = [int(t) for t in ids]
     s = len(ids) - 1
     ls = int(loss_start)
@@ -530,12 +548,13 @@ def token_nll(model, h, pre, ids, loss_start, chunk=32):
     return out
 
 
-def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, prog=None, chunk=32):
+def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, prog=None, chunk=None):
     """Loss and (d h, d pre) of one row's head: sum_t ce_w[t] * NLL_t over the supervised span (ids[loss_start:]) +
     kl['w'] * mean over kl['rel'] positions of the looped-Qwen sparse KL(teacher top-k || student) (with the tail mass)
     + stop['w'] * mean over stop['mask'] positions of relu(logp(stop_id) - teacher logp(stop_id))^2 (the v3 one-sided
     </think> guard). Positions are supervised-span relative. Gradients by autodiff per row chunk (the head and the KL
     are cheap next to the layers), then the VJP of the final collapse."""
+    chunk = _head_chunk_default(chunk)
     ids = [int(t) for t in ids]
     s = len(ids) - 1
     ls = int(loss_start)
@@ -912,6 +931,99 @@ class LoopModel(T.Model):
                                               r["loss_start"], self.head, lambda x: np.zeros_like(x))
             out.append(-nll)
         return out
+
+    def final_states_multi(self, rows, lora, scale, depths, *, include_control_t1=False, include_anchor_t2=False):
+        """Bit-exact shared-chain multi-depth forward in stem mode (keep=False, loop_cd_omega=0):
+        runs _load_rows, prelude, and core pass 0..max(depths)-1 ONCE, branching through the coda at each requested
+        depth and reusing (anchor, s_0) directly for T=1 control and T=2 anchor-only ablations (~2x fewer layer ops).
+        Returns {key: (hs, pres)} where keys are ints in `depths`, plus optional 'control_t1' and 'anchor_t2'."""
+        depths = sorted({int(d) for d in depths})
+        if any(d < 1 for d in depths):
+            raise ValueError(f"depths must be >= 1, got {depths}")
+        if (not self.stem) or self.control or float(self.loop_cd_omega) != 0.0:
+            raise ValueError("final_states_multi requires stem mode with control=False and loop_cd_omega=0")
+        if not depths and not include_control_t1 and not include_anchor_t2:
+            return {}
+        need_loop = any(d > 1 for d in depths) or include_control_t1 or include_anchor_t2
+        if need_loop and self.loop is None:
+            raise ValueError("depths > 1 / ablations need set_loop(params)")
+        drm = bool(self.spec.delta_rms_match)
+        hs, pres, state = self._load_rows(rows, self._comp_for(lora, scale))
+
+        def run_stack(layers, hs_in, pres_in, lora_map):
+            h_cur, p_cur = hs_in, pres_in
+            for L in layers:
+                layer = Layer(self.weights[L], scale, keep_ffn_side=False, keep_attn_side=False)
+                h_cur, p_cur, _ = layer.forward(h_cur, p_cur, lora_map.get(L, {}), state)
+            return h_cur, p_cur
+
+        def run_coda(hs_in, pres_in, sel_in, adapted):
+            state["selected"] = list(sel_in)
+            cmap = self.loop["coda_lora"] if adapted else {}
+            return run_stack(self.coda, hs_in, pres_in, cmap)
+
+        # 1. Shared prelude (layers < core_start)
+        hs, pres = run_stack(self.prelude, hs, pres, {})
+        anchor = (hs, pres)
+        sel0 = list(state["selected"])
+
+        out = {}
+        max_d = max(depths) if depths else 0
+        need_s0 = max_d >= 1 or include_anchor_t2
+        s0 = None
+        if need_s0:
+            # Pass 0 (stock core, shared by T=1, T=2..max_d, and anchor_t2)
+            state["selected"] = list(sel0)
+            hs, pres = run_stack(self.core, anchor[0], anchor[1], {})
+            s0 = (hs, pres)
+            sel_p0 = list(state["selected"])
+            if 1 in depths:
+                out[1] = run_coda(hs, pres, sel_p0, adapted=False)
+            # Passes 1..max_d-1 (shared core_lora chain)
+            for p in range(1, max_d):
+                q = self._q(p)
+                e = self.loop["entry"][q]
+                hs = [entry_forward(anchor[0][r], hs[r], e, zero=self._zero[q], delta_rms_match=drm)
+                      for r in range(len(hs))]
+                pres = anchor[1]
+                state["selected"] = list(sel0)
+                hs, pres = run_stack(self.core, hs, pres, self.loop["core_lora"])
+                sel_p = list(state["selected"])
+                if (p + 1) in depths:
+                    out[p + 1] = run_coda(hs, pres, sel_p, adapted=True)
+
+        if include_control_t1:
+            state["selected"] = list(sel0)
+            ch, cp = run_stack(self.core, anchor[0], anchor[1], self.loop["core_lora"])
+            sel_c = list(state["selected"])
+            out["control_t1"] = run_coda(ch, cp, sel_c, adapted=True)
+
+        if include_anchor_t2:
+            e1 = anchor_only_loop(self.loop, delta_rms_match=drm)["entry"][self._q(1)]
+            z1 = entry_is_zero(e1)
+            ah = [entry_forward(anchor[0][r], s0[0][r], e1, zero=z1, delta_rms_match=drm)
+                  for r in range(len(anchor[0]))]
+            state["selected"] = list(sel0)
+            ah, ap = run_stack(self.core, ah, anchor[1], self.loop["core_lora"])
+            sel_a = list(state["selected"])
+            out["anchor_t2"] = run_coda(ah, ap, sel_a, adapted=True)
+
+        return out
+
+    def logprobs_multi(self, rows, lora, scale, depths, *, include_control_t1=False, include_anchor_t2=False):
+        states = self.final_states_multi(rows, lora, scale, depths,
+                                         include_control_t1=include_control_t1,
+                                         include_anchor_t2=include_anchor_t2)
+        res = {}
+        for k, (hs, pres) in states.items():
+            lps = []
+            for i, r in enumerate(rows):
+                nll, _, _, _, _ = row_head_tokens(hs[i], pres[i], self.norm, self.cfg["rms_norm_eps"],
+                                                  r["input_ids"], r["loss_start"], self.head,
+                                                  lambda x: np.zeros_like(x))
+                lps.append(-nll)
+            res[k] = lps
+        return res
 
     def rows_grads_fn(self, rows, lora, scale, head_fn, *, teacher=False, force_carry=False,
                       carry_masks=None, elide_masks=None, prev_pass=False):
