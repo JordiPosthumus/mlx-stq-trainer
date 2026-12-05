@@ -269,7 +269,10 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
                 if model.control:
                     raise SystemExit(f"arm {arm['name']}: {arm['kind']} of a --control checkpoint is meaningless "
                                      "(no entries)")
-                model.set_loop((LP.zero_loop if arm["kind"] == "loop0" else LP.anchor_only_loop)(loop))
+                if arm["kind"] == "loop0":
+                    model.set_loop(LP.zero_loop(loop))
+                else:
+                    model.set_loop(LP.anchor_only_loop(loop, delta_rms_match=bool(getattr(spec, "delta_rms_match", False))))
             model.passes = 1 if model.control else int(arm["T"] or spec.passes)
             if arm["kind"] == "loopcd" and model.passes < 2:
                 raise SystemExit(f"arm {arm['name']}: LoopCD needs a loop at T >= 2 (a --control checkpoint runs T = 1)")

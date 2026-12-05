@@ -304,7 +304,7 @@ def main(argv=None):
                     d = tr.save({"power_stop": why})
                 log({"event": "power_stop", "step": tr.step, "reason": why, "ckpt": str(d)})
                 raise SystemExit(f"power stop: {why}")
-        if val and tr.step % a.val_every == 0:
+        if val and (tr.step % a.val_every == 0 or tr.step == until):
             log(val_rec(tr.step))
         elif probe and tr.step % a.probe_val_every == 0:
             log(val_rec(tr.step, probe, "probe_val"))

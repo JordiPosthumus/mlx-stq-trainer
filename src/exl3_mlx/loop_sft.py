@@ -518,7 +518,7 @@ class LoopSFT:
         cfg, m = self.cfg, self.m
         t0 = time.perf_counter()
         lora_frozen = bool(cfg.freeze_lora_steps > 0 and self.step < cfg.freeze_lora_steps and not cfg.control)
-        drop_rng = random.Random(cfg.seed * 2_000_033 + self.step)
+        drop_rng = random.Random(cfg.seed * 2_000_033 + self.step + 0x9E3779B9)
         acc, metrics, depths, carries, elides = None, [], [], [], []
         for rows, depth in self.plan(self.step):
             m.passes = depth
