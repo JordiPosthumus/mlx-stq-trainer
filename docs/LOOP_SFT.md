@@ -150,7 +150,7 @@ tools/with_gpu_lock.sh loop-sft-ctl -- python tools/loop_sft_train.py --pack $VI
   --rows loopdata/rows.jsonl --core 24-31 --max-train-passes 3 --steps 600 --control --out runs/loop-sft-ctl
 ```
 
-- **Logs** (`log.jsonl`): each step records the sampled depths, CE, KL, the stop penalty, grad norm and the entry gate magnitudes. Every `--val-every` steps a `val` line records held-out NLL at T = 1..max. T = 1 must stay constant: it is the stock model.
+- **Logs** (`log.jsonl`): each step records the sampled depths, CE, KL, the stop penalty, grad norm and the entry gate magnitudes. Every `--val-every` steps, and at the last step, a `val` line records held-out NLL at T = 1..max. T = 1 must stay constant: it is the stock model.
 - **Watch what the loop contributes, not the gate size.** Adam noise alone moves `gs_absmax` by a few 1e-3, so it cannot
   tell "unused" from "budget-limited". Each loop-arm `val` line also records `nll_by_T_gates0` (the same model with the gates
   at 0: the trained LoRA without the looped state) and `loop_gain_by_T` = gates0 − trained. **Pre-registered rule:**

@@ -153,6 +153,12 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
+def val_due(step, val_every, until):
+    """Full validation runs every `val_every` steps and at the run's last step (`until`), so a run shorter than
+    `val_every`, or one whose length it does not divide, still logs a trained validation."""
+    return step % val_every == 0 or step == until
+
+
 def probe_rows(val, n):
     """n val rows spread evenly over the val list (the val file is stratified by source, in order), never by outcome."""
     if n <= 0 or not val:
@@ -311,7 +317,7 @@ def main(argv=None):
                     d = tr.save({"power_stop": why})
                 log({"event": "power_stop", "step": tr.step, "reason": why, "ckpt": str(d)})
                 raise SystemExit(f"power stop: {why}")
-        if val and tr.step % a.val_every == 0:
+        if val and val_due(tr.step, a.val_every, until):
             log(val_rec(tr.step))
         elif probe and tr.step % a.probe_val_every == 0:
             log(val_rec(tr.step, probe, "probe_val"))
