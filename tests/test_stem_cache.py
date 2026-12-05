@@ -223,3 +223,22 @@ def test_stem_cache_skips_frozen_layers_on_hit(monkeypatch):
     assert warm_calls == 3
     assert m.stem_cache_stats()["hits"] == 2
     assert m.stem_cache_stats()["teacher_hits"] == 2
+
+
+def test_stem_cache_budget_warns_above_a_quarter_of_physical_ram(monkeypatch):
+    """No clamp, but an oversized budget is called out: 180 GB on a 512 GB machine warns, 80 GB and 0 (off) do not."""
+    import warnings
+
+    monkeypatch.setattr(LP, "_physical_ram_bytes", lambda: int(512e9))
+    with pytest.warns(RuntimeWarning, match="EXL3_STEM_CACHE_GB"):
+        LP.StemHostCache(180.0)
+    c = LP.StemHostCache(0.0)
+    with pytest.warns(RuntimeWarning, match="more than 25%"):
+        c.set_budget_gb(180.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        LP.StemHostCache(80.0).set_budget_gb(96.0)
+        LP.StemHostCache(0.0).set_budget_gb(0.0)
+        monkeypatch.setattr(LP, "_physical_ram_bytes", lambda: None)  # unreadable RAM: stay quiet
+        LP.StemHostCache(180.0)
+

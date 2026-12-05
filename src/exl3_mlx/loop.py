@@ -35,6 +35,7 @@ from collections import OrderedDict
 import json
 import math
 import os
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -661,6 +662,8 @@ def _add(a, b):
 
 # ---------------------------------------------------------------------------------------------------------------- stem cache
 def _stem_cache_gb_default() -> float:
+    """EXL3_STEM_CACHE_GB: host-RAM budget of the stem cache in GB; unset or 0 = off (the default). There is no upper
+    clamp, only a warning above STEM_CACHE_WARN_FRAC of physical RAM: see docs/LOOP_SFT.md section 5 for sizing."""
     raw = os.environ.get("EXL3_STEM_CACHE_GB")
     if raw is None or not raw.strip():
         return 0.0
@@ -668,6 +671,35 @@ def _stem_cache_gb_default() -> float:
     if val < 0.0:
         raise ValueError(f"EXL3_STEM_CACHE_GB must be >= 0, got {val}")
     return val
+
+
+STEM_CACHE_WARN_FRAC = 0.25  # of physical RAM; above this the budget draws a warning (there is no clamp)
+
+
+def _physical_ram_bytes() -> int | None:
+    """Physical RAM (or the cgroup limit when lower) in bytes, or None when it cannot be read."""
+    try:
+        ram = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+    except (AttributeError, ValueError, OSError):
+        return None
+    if ram <= 0:
+        return None
+    lim = block._cgroup_limit_bytes()
+    return min(ram, lim) if lim else ram
+
+
+def _warn_stem_cache_budget(budget_gb: float):
+    """The stem cache is host RAM on top of the trainer's own peak. Reported on a 512 GB Mac: 64-96 GB ran cleanly,
+    180 GB tripped macOS jetsam (exit 137) once the cache had grown to 143 GB."""
+    ram = _physical_ram_bytes()
+    if ram is None or float(budget_gb) * 1e9 <= STEM_CACHE_WARN_FRAC * ram:
+        return
+    warnings.warn(
+        f"stem cache budget {float(budget_gb):g} GB is more than {STEM_CACHE_WARN_FRAC:.0%} of this machine's "
+        f"{ram / 1e9:.0f} GB of memory. The cache is host RAM on top of the trainer's own peak and is not clamped: "
+        "on a 512 GB Mac 64-96 GB ran cleanly and 180 GB was killed by jetsam. Lower EXL3_STEM_CACHE_GB "
+        f"(about {0.15 * ram / 1e9:.0f} GB here) if the run is killed for memory.",
+        RuntimeWarning, stacklevel=3)
 
 
 def _mx_to_host(x: mx.array):
@@ -700,6 +732,7 @@ class StemHostCache:
 
     def __init__(self, budget_gb: float = 0.0):
         self.budget_bytes = max(0, int(float(budget_gb) * 1e9))
+        _warn_stem_cache_budget(budget_gb)
         self._od: OrderedDict = OrderedDict()
         self._bytes = 0
         self.hits = 0
@@ -720,6 +753,7 @@ class StemHostCache:
         if float(budget_gb) < 0.0:
             raise ValueError(f"stem cache budget_gb must be >= 0, got {budget_gb}")
         self.budget_bytes = int(float(budget_gb) * 1e9)
+        _warn_stem_cache_budget(budget_gb)
         if self.budget_bytes <= 0:
             self.clear()
         else:
