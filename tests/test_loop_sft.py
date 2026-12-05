@@ -117,6 +117,57 @@ def test_resume_is_exact(tmp_path):
     assert c.step == a.step == 3
 
 
+def test_checkpoint_save_is_atomic_and_never_overwrites_a_complete_step(tmp_path, monkeypatch):
+    """save() writes into a temporary sibling and renames it into place; a step directory without state.json (a crashed
+    save) is replaced; a complete one is refused, and run() says so before training instead of after it."""
+    out = tmp_path / "run"
+    a = _trainer(out)
+    d = a.save()  # clean save
+    assert d == out / "ckpt" / "step-000000"
+    assert sorted(p.name for p in d.iterdir()) == ["loop", "optimizer.safetensors", "state.json"]
+    assert [p.name for p in (out / "ckpt").iterdir()] == ["step-000000"]  # no temporary directory left behind
+    state0 = (d / "state.json").read_bytes()
+    with pytest.raises(FileExistsError, match="complete checkpoint"):
+        a.save()
+    assert (d / "state.json").read_bytes() == state0
+
+    # a save that dies part-way leaves no step directory at all (only the temporary one, removed by the next save)
+    real = S.T.save_tensors
+
+    def dies_on_optimizer(tensors, path, *args, **kw):
+        if "optimizer" in str(path):
+            raise OSError("disk full")
+        return real(tensors, path, *args, **kw)
+
+    b = _trainer(tmp_path / "crash")
+    monkeypatch.setattr(S.T, "save_tensors", dies_on_optimizer)
+    with pytest.raises(OSError, match="disk full"):
+        b.save()
+    monkeypatch.setattr(S.T, "save_tensors", real)
+    assert not (tmp_path / "crash" / "ckpt" / "step-000000").exists()
+    assert _trainer(tmp_path / "crash-reload").load(b.save())["step"] == 0
+    assert [p.name for p in (tmp_path / "crash" / "ckpt").iterdir()] == ["step-000000"]
+
+    # a partial step-000001 (loop/ written, no state.json: what the old non-atomic save left on a crash) is replaced
+    part = out / "ckpt" / "step-000001"
+    (part / "loop").mkdir(parents=True)
+    (part / "loop" / "junk").write_text("half a checkpoint")
+    a.run(2, ckpt_every=1)
+    assert (part / "state.json").exists() and not (part / "loop" / "junk").exists()
+    c = _trainer(out)
+    assert c.load(part)["step"] == 1
+
+    # resuming from step 1 would write step-000002, which is complete: refused up front, nothing trained or changed
+    state2 = (out / "ckpt" / "step-000002" / "state.json").read_bytes()
+    with pytest.raises(FileExistsError, match="step-000002"):
+        c.run(2, ckpt_every=1)
+    assert c.step == 1
+    assert (out / "ckpt" / "step-000002" / "state.json").read_bytes() == state2
+    c.check_ckpt_targets(1)  # nothing to write: fine
+    with pytest.raises(FileExistsError, match="step-000002"):
+        c.check_ckpt_targets(8, ckpt_every=2)
+
+
 def test_estimate_rule():
     est = S.estimate([10, 10, 12, 11, 30], 100)
     assert est["p90_s"] > est["p50_s"] and est["projected_h"] >= 100 * est["p90_s"] * 1.15 / 3600
