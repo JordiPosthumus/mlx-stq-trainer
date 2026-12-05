@@ -108,6 +108,17 @@ def pass_groups(picks, rows_per_pass, pass_tokens=0):
     return groups + [cur] if cur else groups
 
 
+# The batch plan draws from random.Random(seed * 1_000_003 + step); the anchor-dropout / CoT-elision draws need their
+# own stream. A different multiplier alone is not enough: at seed 0 both reduce to Random(step). The offset is half the
+# gap between the multipliers, so the two integers differ for every seed at every pair of steps < 500,015 apart.
+_DROP_STREAM_OFFSET = 500_015
+
+
+def drop_stream_seed(seed, step):
+    """Seed of the anchor-dropout / CoT-elision stream for optimizer step `step` (never the plan stream's)."""
+    return int(seed) * 2_000_033 + int(step) + _DROP_STREAM_OFFSET
+
+
 def sample_depth(rng, max_train_passes, t2_prob):
     """looped-Qwen v3 train_loop.sample_depth."""
     if max_train_passes <= 2:
@@ -521,7 +532,7 @@ class LoopSFT:
         cfg, m = self.cfg, self.m
         t0 = time.perf_counter()
         lora_frozen = bool(cfg.freeze_lora_steps > 0 and self.step < cfg.freeze_lora_steps and not cfg.control)
-        drop_rng = random.Random(cfg.seed * 2_000_033 + self.step)
+        drop_rng = random.Random(drop_stream_seed(cfg.seed, self.step))
         acc, metrics, depths, carries, elides = None, [], [], [], []
         for rows, depth in self.plan(self.step):
             m.passes = depth

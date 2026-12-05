@@ -61,6 +61,31 @@ def test_plan_is_replayable(tmp_path):
         assert [([r["i"] for r in g], t) for g, t in pa] == [([r["i"] for r in g], t) for g, t in pb]
 
 
+def test_dropout_stream_is_not_the_plan_stream_and_the_plan_is_unchanged(tmp_path):
+    """At --seed 0 the anchor-dropout / CoT-elision stream used to be Random(step), the batch plan's own stream, so the
+    dropout draw repeated the number that had picked the batch. The streams now differ for every seed; the plan stream
+    (and so every batch plan) is as it was."""
+    import random
+    for seed in (0, 1, 7):
+        plan = {seed * 1_000_003 + step for step in range(3000)}
+        drop = {S.drop_stream_seed(seed, step) for step in range(3000)}
+        assert not plan & drop
+        for step in range(300):
+            a = random.Random(seed * 1_000_003 + step)
+            b = random.Random(S.drop_stream_seed(seed, step))
+            assert a.random() != b.random()
+    # batch plans recorded before the fix (same helper rows and config)
+    golden = {
+        0: [[([3, 0], 2)], [([9, 1], 3)], [([0, 3], 2)], [([9, 2], 2)], [([9, 9], 2)], [([3, 2], 3)], [([2, 1], 2)],
+            [([3, 9], 3)]],
+        1: [[([2, 0], 2)], [([1, 9], 2)], [([1, 9], 2)], [([2, 9], 2)], [([1, 2], 3)], [([0, 3], 3)], [([1, 3], 2)],
+            [([9, 0], 3)]],
+    }
+    for seed, want in golden.items():
+        tr = _trainer(tmp_path / str(seed), seed=seed)
+        assert [[([r["i"] for r in g], t) for g, t in tr.plan(step)] for step in range(8)] == want
+
+
 def test_training_lowers_supervised_loss_and_keeps_T1_stock(tmp_path):
     tr = _trainer(tmp_path)
     sup = tr.sup
