@@ -127,6 +127,10 @@ def parse_args(argv=None):
                     help="v4.1: target NLL margin below T=1 reference on uncertain tokens")
     ap.add_argument("--prog-margin-prev", type=float, default=0.025,
                     help="v4.1: target NLL margin below pass T-1 on T >= 3 steps")
+    ap.add_argument("--surprisal-alpha", type=float, default=0.0,
+                    help="> 0: soft T=1 teacher-surprisal token weighting w_t *= (1 + alpha * clip(u_t, 0, cap))")
+    ap.add_argument("--surprisal-cap", type=float, default=2.5,
+                    help="upper cap (nats) on T=1 token NLL used in surprisal token weighting")
     ap.add_argument("--targets", default="all",
                     help="'all' (8 sites) or comma-separated subset (e.g. wq_a,wkv,wq_b,wo_b,w2)")
     ap.add_argument("--indep-cursors", action="store_true",
@@ -242,7 +246,9 @@ def main(argv=None):
                       cot_elision_frac=a.cot_elision_frac,
                       prog_margin_w=a.prog_margin_w,
                       prog_margin_d1=a.prog_margin_d1,
-                      prog_margin_prev=a.prog_margin_prev)
+                      prog_margin_prev=a.prog_margin_prev,
+                      surprisal_alpha=a.surprisal_alpha,
+                      surprisal_cap=a.surprisal_cap)
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if tr.warmstart_info and not a.resume:
         log({"event": "warmstart", **tr.warmstart_info})

@@ -90,6 +90,8 @@ class SFTConfig:
     prog_margin_w: float = 0.0  # v4.1: Dual Progressive Margin loss weight
     prog_margin_d1: float = 0.05  # v4.1: margin below T=1 reference NLL
     prog_margin_prev: float = 0.025  # v4.1: margin below pass T-1 NLL on T >= 3 steps
+    surprisal_alpha: float = 0.0  # > 0: soft T=1 teacher-surprisal boost w_t *= (1 + alpha * clip(u_t, 0, cap))
+    surprisal_cap: float = 2.5  # upper cap (nats) on T=1 token NLL used in surprisal boost
 
 
 def pass_groups(picks, rows_per_pass, pass_tokens=0):
@@ -313,11 +315,13 @@ def rows_digest(sup, ret):
 def check_row(r):
     """A multi-turn row's mask and spans must fit its ids: mask zero before loss_start, some supervised token after,
     every think span inside the supervised span with its </think> before the end."""
+    ids, ls = r["input_ids"], int(r["loss_start"])
+    if not 1 <= ls < len(ids):
+        raise ValueError(f"row {r.get('id')}: loss_start {ls} outside [1, {len(ids)})")
     m = r.get("loss_mask")
     if m is None:
         return
-    ids, ls = r["input_ids"], int(r["loss_start"])
-    if len(m) != len(ids) or not 1 <= ls < len(ids) or any(m[:ls]) or not any(m[ls:]):
+    if len(m) != len(ids) or any(m[:ls]) or not any(m[ls:]):
         raise ValueError(f"row {r.get('id')}: loss_mask does not fit input_ids / loss_start")
     for a, b in r.get("think_spans") or []:
         if not ls <= int(a) <= int(b) < len(ids):
@@ -349,10 +353,13 @@ def row_objective(r, cfg):
         rel = cand[max(0, len(cand) - cfg.kl_window):]
         if cfg.kl_stride > 0:
             rel = np.union1d(cand[::cfg.kl_stride], rel)
-    if sup and cfg.stop_ce_mask_below:
+    if sup and mask is None and cfg.stop_ce_mask_below:
         for _, e, k in spans:
             if k < cfg.stop_ce_mask_below:
                 ce_w[e - ls] = 0.0
+        sw = float(ce_w.sum())
+        if sw > 0.0:
+            ce_w = (ce_w / sw).astype(np.float32)
     stop_mask = np.zeros(n, bool)
     for a, e, _ in spans:
         stop_mask[a - ls:e - ls] = True
@@ -408,6 +415,7 @@ class LoopSFT:
             raise ValueError(f"freeze_lora_steps {cfg.freeze_lora_steps} must be >= 0")
         self.rows_digest = rows_digest(self.sup, self.ret)
         self._cursors = {0: (0, 0)}
+        self._ref_nll_cache: dict[tuple, np.ndarray] = {}
 
     # ---- data order (deterministic in (seed, step))
     def _perm(self, n, epoch, salt):
@@ -488,8 +496,26 @@ class LoopSFT:
                     stop = {"ids": list(gids), "mask": o["stop_mask"], "ref": ex, "w": cfg.lam_stop}
                 elif guard:
                     stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0], "w": cfg.lam_stop}
-            if sup and not cfg.control and cfg.prog_margin_w > 0.0 and teacher is not None:
-                ref_nll = LP.token_nll(m, teacher[0], teacher[1], ids, ls)
+            ce_w_unw = o["ce_w"]
+            ce_w_eff = ce_w_unw
+            ref_nll_cached = None
+            if sup and not cfg.control and (cfg.prog_margin_w > 0.0 or cfg.surprisal_alpha > 0.0) and teacher is not None:
+                ent = r.get("entry")
+                ek = str(ent) if isinstance(ent, (str, Path)) else f"id:{id(ent)}"
+                rkey = (ek, len(ids) - 1, int(ids[-1]), int(ls))
+                ref_nll_cached = self._ref_nll_cache.get(rkey)
+                if ref_nll_cached is None:
+                    ref_nll_cached = LP.token_nll(m, teacher[0], teacher[1], ids, ls, active_mask=(ce_w_unw > 0))
+                    if isinstance(ent, (str, Path)):
+                        self._ref_nll_cache[rkey] = ref_nll_cached
+            if sup and not cfg.control and cfg.surprisal_alpha > 0.0 and ref_nll_cached is not None:
+                u_clip = np.clip(ref_nll_cached, 0.0, max(0.0, float(cfg.surprisal_cap)))
+                w_raw = ce_w_unw.astype(np.float64) * (1.0 + float(cfg.surprisal_alpha) * u_clip)
+                ws = float(w_raw.sum())
+                if ws > 0.0:
+                    ce_w_eff = (w_raw / ws).astype(np.float32)
+            if sup and not cfg.control and cfg.prog_margin_w > 0.0 and ref_nll_cached is not None:
+                ref_nll = ref_nll_cached
                 if elide_masks is not None and elide_masks[i] is not None:
                     # Pass 0 saw un-elided anchor; don't force elided span tokens to beat un-elided d=1 token-by-token
                     em_sup = np.asarray(elide_masks[i][ls - 1:len(ids) - 1], np.float32)
@@ -498,12 +524,14 @@ class LoopSFT:
                 prev_nll = LP.token_nll(m, ph[i], pp[i], ids, ls) if (ph is not None and pp is not None) else None
                 prog = {"w": cfg.prog_margin_w, "ref_nll": ref_nll, "m_d1": cfg.prog_margin_d1,
                         "prev_nll": prev_nll, "m_prev": cfg.prog_margin_prev}
-            head_kw = {"ce_w": o["ce_w"], "kl": kl, "stop": stop}
+            head_kw = {"ce_w": ce_w_eff, "kl": kl, "stop": stop}
             if prog is not None:
                 head_kw["prog"] = prog
             dh, dpre, info = LP.head_ce_kl(m, h, pre, ids, ls, **head_kw)
-            mrec = {"kind": r.get("kind", "sup"), "ce": info["ce_sum"], "kl": info["kl_mean"],
-                    "stop": info["stop_mean"], "tokens": len(ids) - 1, "sup_tokens": o["n_sup"]}
+            ce_unw = float(np.sum(info["nll"] * ce_w_unw)) if sup else 0.0
+            mrec = {"kind": r.get("kind", "sup"), "ce": info["ce_sum"], "ce_unweighted": ce_unw,
+                    "kl": info["kl_mean"], "stop": info["stop_mean"],
+                    "tokens": len(ids) - 1, "sup_tokens": o["n_sup"]}
             if prog is not None:
                 mrec["prog"] = info.get("prog_sum", 0.0)
             metrics.append(mrec)
@@ -511,7 +539,8 @@ class LoopSFT:
         return head_fn
 
     def need_teacher(self):
-        return self.cfg.lam_kl > 0 or self.cfg.lam_stop > 0 or self.cfg.prog_margin_w > 0
+        return (self.cfg.lam_kl > 0 or self.cfg.lam_stop > 0
+                or self.cfg.prog_margin_w > 0 or self.cfg.surprisal_alpha > 0)
 
     # ---- one optimizer step
     def train_step(self):
@@ -619,6 +648,7 @@ class LoopSFT:
                "cot_elide": any(elides),
                "lora_frozen": lora_frozen, "lr_mult": entry_mult, "lora_lr_mult": lora_mult,
                "ce": float(np.mean([x["ce"] for x in sup])) if sup else None,
+               "ce_unweighted": float(np.mean([x["ce_unweighted"] for x in sup])) if sup else None,
                "prog": float(np.mean([x.get("prog", 0.0) for x in sup])) if sup else 0.0,
                "kl": float(np.mean([x["kl"] for x in metrics])), "stop": float(np.mean([x["stop"] for x in metrics])),
                "rows": len(metrics), "ret_rows": len(metrics) - len(sup), "tokens": sum(x["tokens"] for x in metrics),
