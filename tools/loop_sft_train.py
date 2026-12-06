@@ -142,6 +142,8 @@ def parse_args(argv=None):
     ap.add_argument("--ckpt-every", type=int, default=100)
     ap.add_argument("--val-rows", type=int, default=32, help="supervised rows held out for val NLL by depth")
     ap.add_argument("--val-every", type=int, default=100)
+    ap.add_argument("--skip-init-val", action="store_true",
+                    help="skip step-0 validation when warmstarting from an already-evaluated checkpoint")
     ap.add_argument("--probe-val-every", type=int, default=0,
                     help="> 0: also log a cheap 'probe_val' (loop gain on --probe-val-rows of the val rows) every N steps "
                          "between full vals - an early read; the full val stays the pre-registered measurement")
@@ -297,7 +299,7 @@ def main(argv=None):
                           long_rows=long_val if event == "val" else None, long_edges=long_edges,
                           stock_t1_cache=stock_t1_cache)
 
-    if val and tr.step == 0:
+    if val and tr.step == 0 and not a.skip_init_val:
         log(val_rec(0))
 
     def on_step(rec):
