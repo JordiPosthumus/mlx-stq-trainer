@@ -422,3 +422,64 @@ def test_loopanc_arm_sits_between_loop0_and_loop_and_has_its_own_cache(tmp_path)
     assert _arm_scores(m, f"l=loop:{d}@2", items, rows) == full  # the next arm runs the trained loop again
     arm = {"name": "a", "kind": "loopanc", "path": str(d), "T": 2}
     assert LE.arm_identity(arm, "i") != LE.arm_identity(dict(arm, kind="loop0"), "i")
+
+
+def test_stem_cache_shares_prefix_across_arms_exact(tmp_path):
+    """With stem_cache_gb > 0, multi-arm loop_eval loads each row and runs Pass-0 core once across base/loop/loop0/loopanc/loopcd while matching uncached run_arm bit-for-bit (including delta_rms_match loopanc)."""
+    from test_block_synthetic import CFG, D, NEXP, TOPK, SynthW, _inputs
+    LAYERS = (21, 22, 23, 24, 25)
+    V = 96
+    weights = {L: SynthW(seed=40 + i) for i, L in enumerate(LAYERS)}
+    for i, L in enumerate(LAYERS):
+        W = weights[L]
+        W.layer = L
+        fixed = mx.array(((np.arange(64)[:, None] * 3 + np.arange(TOPK)[None, :] * 2 + i) % NEXP).astype(np.int32))
+        W.gate.select = lambda scores, fixed=fixed: fixed[: scores.shape[0]]
+    g = np.random.default_rng(77)
+    norm = mx.array((1.0 + 0.05 * g.standard_normal(D)).astype(np.float32))
+    head = mx.array((0.05 * g.standard_normal((V, D))).astype(np.float32)).astype(mx.bfloat16)
+    loads = {"n": 0}
+
+    def load_row(entry_id, seq_len, comp=None):
+        loads["n"] += 1
+        h, pre, st, _, _ = _inputs(int(entry_id), s=seq_len)
+        return h, pre, st
+
+    spec = LP.LoopSpec(22, 24, passes=3, lora_mode="stem", entry_rank=8, lora_rank=4, seed=42,
+                       coda_lora_layers=1, b_init_scale=4.0, delta_rms_match=True)
+    m = LP.LoopModel.from_parts(spec, cfg={**CFG, "hidden_size": D}, layers=LAYERS, weights=weights,
+                                head=head, norm=norm, load_row=load_row)
+    loop = m.new_loop()
+    rg = np.random.default_rng(123)
+    for e in loop["entry"].values():
+        e["gs"] = mx.array((0.35 * rg.standard_normal(e["gs"].shape)).astype(np.float32))
+        e["gm"] = mx.array((0.25 * rg.standard_normal(e["gm"].shape)).astype(np.float32))
+    for part in ("core_lora", "coda_lora"):
+        for sites in loop[part].values():
+            for s, (a, b) in sites.items():
+                sites[s] = (a, mx.array((0.08 * rg.standard_normal(b.shape)).astype(np.float32)))
+    m.set_loop(loop)
+    ckpt = tmp_path / "step-000010"
+    LP.save_loop(ckpt / "loop", m.spec, m.loop, training={"cfg": {"scale": 2.0, "control": False}})
+
+    rows = [{"entry": 700 + i, "input_ids": list(range(1, 12 + i)), "loss_start": 3} for i in range(4)]
+    items = [{"id": f"r{i}", "task": "t", "kind": "nll", "input_ids": r["input_ids"], "loss_start": r["loss_start"]}
+             for i, r in enumerate(rows)]
+    arms = [
+        LE.parse_arm("base=base"),
+        LE.parse_arm(f"t2=loop:{ckpt}@2"),
+        LE.parse_arm(f"t2_g0=loop0:{ckpt}@2"),
+        LE.parse_arm(f"t2_anc=loopanc:{ckpt}@2"),
+        LE.parse_arm(f"t3_cd=loopcd:{ckpt}@3:0.2:first"),
+    ]
+    m.set_stem_cache_gb(0.0)
+    uncached = {arm["name"]: LE.run_arm(m, arm, items, rows, batch=2, log=lambda _: None) for arm in arms}
+    assert loads["n"] == len(rows) * len(arms)
+
+    loads["n"] = 0
+    m.set_stem_cache_gb(0.25)
+    cached = {arm["name"]: LE.run_arm(m, arm, items, rows, batch=2, log=lambda _: None) for arm in arms}
+    assert loads["n"] == len(rows)  # loaded once across all 5 arms
+    for name in uncached:
+        for u, c in zip(uncached[name], cached[name]):
+            assert abs(u["nll"] - c["nll"]) < 1e-12

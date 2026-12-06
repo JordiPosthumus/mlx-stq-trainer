@@ -24,7 +24,7 @@ All scripts referenced below live in [`tools/`](../tools/) and [`src/exl3_mlx/`]
 ### Why Fresh Multi-Effort On-Policy Traces Were Necessary
 Auditing Rounds 1–4 (`B-200` and `R4-B'`) uncovered three data-distribution artifacts that `R5-A` eliminated:
 1. **Effort-Header Conditioning Cliff:** Public `1017` coding distillations were generated exclusively at `max` effort (`100`) and retroactively relabeled (`<2k → 50`, `2k–8k → 75`, `>=8k → 100`), teaching the adapter that `Reasoning Effort: 75` (`high`) *never* exceeds `8,000` tokens. Sampling `DeepSeek-V4.1-Flash-1017` natively with `reasoning_effort="high"` (`75`), `"low"` (`50`), and `"none"` (`Direct`) restored the true `2k–28k` token length distribution under `Effort: 75`.
-2. **Zero Stripped Direct Fallbacks:** Earlier builds stripped `<think>...</think>` off `>16k` traces and kept the bare code as `Direct` mode, creating ungrounded answers. `R5-A` encodes with `--no-direct-fallback`: every `Direct` trace was genuinely generated with `thinking=False`.
+2. **Zero Stripped Direct Fallbacks:** Earlier builds stripped `<think>...</think>` off `>16k` traces and kept the bare code as `Direct` mode, creating ungrounded answers. In `R5-A`, every `Direct` trace was genuinely generated with `thinking=False` (never stripped from truncated `<think>` traces).
 3. **100% On-Policy `1017` Token Distribution:** All older `deepseek-v4-flash-0731` (`scale-swe`) trajectories were removed so neither CE nor the `T=1` KL anchor fought a cross-checkpoint distribution shift.
 
 ---

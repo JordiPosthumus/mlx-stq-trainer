@@ -388,6 +388,8 @@ def main():
                          " expert prefetch, lazy decode, fp32 experts, compile, the spec layer over a whole sub-batch and"
                          " a decoded-expert cache of --fast-cache-gb. Default OFF (the Mac evals are unchanged)")
     ap.add_argument("--fast-cache-gb", type=float, default=24.0)
+    ap.add_argument("--stem-cache-gb", type=float, default=None,
+                    help="host-RAM stem prefix cache budget in GB (overrides EXL3_STEM_CACHE_GB; shares frozen L20..pass-0 across arms while keeping per-arm disk checkpointing)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out = Path(a.out)
@@ -411,6 +413,8 @@ def main():
     spec = LP.load_loop(Path(first_loop["path"]) / "loop", block.SITES)[0] if first_loop else LP.LoopSpec(28, 36)
     t0 = time.perf_counter()
     model = LP.LoopModel(a.pack, spec, layers=LAYERS, boundary=20, frozen_spec_layers=(20,))
+    if a.stem_cache_gb is not None:
+        model.set_stem_cache_gb(a.stem_cache_gb)
     fast = apply_fast(model, a.fast_cache_gb) if a.fast else None
     log({"event": "loaded", "s": round(time.perf_counter() - t0, 1), "items": len(items), "arms": names,
          "entries_sha256": entries_sha, "producers": producers, "fast": fast})

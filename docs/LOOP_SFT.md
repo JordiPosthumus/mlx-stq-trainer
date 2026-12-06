@@ -20,7 +20,7 @@ Section 4 is the first thing to run.
 | Short traces compressed `<think>` and caused early `</think>` (v3: GPQA -4.6 pp, HumanEvalFix -6.1 pp) | Effort tag set by reasoning **token** count (`dsv41_chat`). `--stop-ce-mask-below` drops CE on `</think>` for short traces. `--lam-stop` adds the one-sided `</think>` guard |
 | Drop over-long rows; don't truncate mid-answer (v3) | `loop_data_build.py` drops them, and falls back to the direct answer when the reasoning doesn't fit |
 | Verify data; don't trust in-distribution evals (v2's 100/100 came from the training generator) | `--verified-ids`, `--exclude <eval items>`, public-task reads, and **`--control`**: the same LoRA and data trained at T = 1 with no loop. Looped Qwen never ran this control, so this is the first run that separates "loop" from "adapter fit" |
-| Gate/mixer lr 1e-4, LoRA lr 3e-5, AdamW wd 0.01 except gates, 5% warmup then cosine to 0.1 (v2) | Mixers 1e-4, LoRA 3e-5, but the gates train at `--lr × --gate-lr-mult` (default 20). Adam moves a zero-init gate by at most Σ lr_t, about 0.017 after 300 steps at 1e-4; Qwen v2's gates sat at that ceiling (absmax 0.0225 at step 600 of a 0.033 budget). At 1× the loop arm is the control in all but name. Clipping is per group (LoRA vs loop) |
+| Gate/mixer lr 1e-4, LoRA lr 3e-5, AdamW wd 0.01 except gates, 5% warmup then cosine to 0.1 (v2) | Mixers 1e-4, LoRA 3e-5, but the gates train at `--lr × --gate-lr-mult` (default 15 in `loop_sft_train.py`, 20 in `SFTConfig`). Adam moves a zero-init gate by at most Σ lr_t, about 0.017 after 300 steps at 1e-4; Qwen v2's gates sat at that ceiling (absmax 0.0225 at step 600 of a 0.033 budget). At 1× the loop arm is the control in all but name. Clipping is per group (LoRA vs loop) |
 | Estimate from 10 real steps, p90 × 1.15 (v3 estimation postmortem: 2.3× overrun) | `--time-steps 10` writes `timing.json` with the projection |
 | Exact resume (v3 auto-resume) | Checkpoints hold the loop params, Adam state and step. Data order and depth draws come from (seed, step). The resume test checks bit-exactness |
 
@@ -125,10 +125,10 @@ python tools/loop_data_build.py --tokenizer $PACK --out loopdata-agent --source 
 ## 4. First: the gate and a timing run
 
 ```sh
-H=/Users/jasontitus/kforge-mlxtrainer; VIEW=~/experiments/mlx-stq-trainer-cache/prefix-work/view
-MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-sft-gate -- $H/.venv/bin/python tools/loop_sft_gate.py \
+VIEW=~/experiments/mlx-stq-trainer-cache/prefix-work/view
+MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-sft-gate -- .venv/bin/python tools/loop_sft_gate.py \
   --pack $VIEW --entries loopdata/entries --rows loopdata/rows.jsonl --core 24-31 --out runs/loop-sft-gate
-MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-sft-time -- $H/.venv/bin/python tools/loop_sft_train.py \
+MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-sft-time -- .venv/bin/python tools/loop_sft_train.py \
   --pack $VIEW --entries loopdata/entries --rows loopdata/rows.jsonl --core 24-31 --steps 600 --time-steps 10 \
   --out runs/loop-sft-time
 ```
