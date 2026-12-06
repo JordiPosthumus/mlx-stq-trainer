@@ -313,11 +313,13 @@ def rows_digest(sup, ret):
 def check_row(r):
     """A multi-turn row's mask and spans must fit its ids: mask zero before loss_start, some supervised token after,
     every think span inside the supervised span with its </think> before the end."""
+    ids, ls = r["input_ids"], int(r["loss_start"])
+    if not 1 <= ls < len(ids):
+        raise ValueError(f"row {r.get('id')}: loss_start {ls} outside [1, {len(ids)})")
     m = r.get("loss_mask")
     if m is None:
         return
-    ids, ls = r["input_ids"], int(r["loss_start"])
-    if len(m) != len(ids) or not 1 <= ls < len(ids) or any(m[:ls]) or not any(m[ls:]):
+    if len(m) != len(ids) or any(m[:ls]) or not any(m[ls:]):
         raise ValueError(f"row {r.get('id')}: loss_mask does not fit input_ids / loss_start")
     for a, b in r.get("think_spans") or []:
         if not ls <= int(a) <= int(b) < len(ids):
@@ -489,13 +491,14 @@ class LoopSFT:
                 elif guard:
                     stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0], "w": cfg.lam_stop}
             if sup and not cfg.control and cfg.prog_margin_w > 0.0 and teacher is not None:
-                ref_nll = LP.token_nll(m, teacher[0], teacher[1], ids, ls)
+                am = (o["ce_w"] > 0.0) if r.get("loss_mask") is not None else None
+                ref_nll = LP.token_nll(m, teacher[0], teacher[1], ids, ls, active_mask=am)
                 if elide_masks is not None and elide_masks[i] is not None:
                     # Pass 0 saw un-elided anchor; don't force elided span tokens to beat un-elided d=1 token-by-token
                     em_sup = np.asarray(elide_masks[i][ls - 1:len(ids) - 1], np.float32)
                     ref_nll = np.where(em_sup > 0.0, 0.0, ref_nll)
                 ph, pp = getattr(m, "_last_prev_states", (None, None))
-                prev_nll = LP.token_nll(m, ph[i], pp[i], ids, ls) if (ph is not None and pp is not None) else None
+                prev_nll = LP.token_nll(m, ph[i], pp[i], ids, ls, active_mask=am) if (ph is not None and pp is not None) else None
                 prog = {"w": cfg.prog_margin_w, "ref_nll": ref_nll, "m_d1": cfg.prog_margin_d1,
                         "prev_nll": prev_nll, "m_prev": cfg.prog_margin_prev}
             head_kw = {"ce_w": o["ce_w"], "kl": kl, "stop": stop}
@@ -640,15 +643,31 @@ class LoopSFT:
 
     # ---- checkpoints
     def save(self, extra=None):
-        d = self.out / "ckpt" / f"step-{self.step:06d}"
-        d.mkdir(parents=True, exist_ok=False)
-        LP.save_loop(d / "loop", self.m.spec, self.m.loop, training={"step": self.step, "cfg": asdict(self.cfg)})
-        opt_t = {f"m.{k}": v for k, v in self.opt["m"].items()} | {f"v.{k}": v for k, v in self.opt["v"].items()}
-        osha = T.save_tensors(opt_t, d / "optimizer.safetensors")
-        (d / "state.json").write_text(json.dumps({"step": self.step, "adam_t": self.opt["t"],
-                                                  "entry_steps": {str(q): int(v) for q, v in self.entry_steps.items()},
-                                                  "optimizer_sha256": osha, "cfg": asdict(self.cfg),
-                                                  "rows_digest": self.rows_digest, **(extra or {})}, indent=1) + "\n")
+        import os
+        import shutil
+
+        ckpt_root = self.out / "ckpt"
+        ckpt_root.mkdir(parents=True, exist_ok=True)
+        d = ckpt_root / f"step-{self.step:06d}"
+        tmp = ckpt_root / f".step-{self.step:06d}.tmp.{os.getpid()}"
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        tmp.mkdir(parents=True, exist_ok=False)
+        try:
+            LP.save_loop(tmp / "loop", self.m.spec, self.m.loop, training={"step": self.step, "cfg": asdict(self.cfg)})
+            opt_t = {f"m.{k}": v for k, v in self.opt["m"].items()} | {f"v.{k}": v for k, v in self.opt["v"].items()}
+            osha = T.save_tensors(opt_t, tmp / "optimizer.safetensors")
+            (tmp / "state.json").write_text(json.dumps({"step": self.step, "adam_t": self.opt["t"],
+                                                        "entry_steps": {str(q): int(v) for q, v in self.entry_steps.items()},
+                                                        "optimizer_sha256": osha, "cfg": asdict(self.cfg),
+                                                        "rows_digest": self.rows_digest, **(extra or {})}, indent=1) + "\n")
+            if d.exists():
+                shutil.rmtree(d)
+            tmp.rename(d)
+        except Exception:
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+            raise
         return d
 
     def load(self, ckpt):

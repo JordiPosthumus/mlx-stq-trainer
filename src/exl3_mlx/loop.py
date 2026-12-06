@@ -527,8 +527,9 @@ def teacher_topk(model, h, pre, positions, k=128, extra_ids=(), chunk=None):
     return cat(idx), cat(lp), cat(ex)
 
 
-def token_nll(model, h, pre, ids, loss_start, chunk=None):
-    """Detached per-token NLL (numpy float32 [n]) over ids[loss_start:] for Dual Progressive Margin references."""
+def token_nll(model, h, pre, ids, loss_start, chunk=None, active_mask=None):
+    """Detached per-token NLL (numpy float32 [n]) over ids[loss_start:] for Dual Progressive Margin references.
+    When `active_mask` (bool/float [n]) is supplied, chunks with zero active positions skip head projection."""
     chunk = _head_chunk_default(chunk)
     ids = [int(t) for t in ids]
     s = len(ids) - 1
@@ -537,9 +538,12 @@ def token_nll(model, h, pre, ids, loss_start, chunk=None):
     hidden = final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
     rows = hidden[ls - 1:s]
     tgt = np.asarray(ids[ls:], np.int32)
+    am = np.asarray(active_mask, bool) if active_mask is not None else None
     out = np.zeros(n, np.float32)
     for c0 in range(0, n, chunk):
         c1 = min(n, c0 + chunk)
+        if am is not None and not np.any(am[c0:c1]):
+            continue
         lg = _logits(rows[c0:c1], model.head)
         lse = mx.logsumexp(lg, axis=-1)
         lp = mx.take_along_axis(lg, mx.array(tgt[c0:c1])[:, None], axis=-1)[:, 0] - lse

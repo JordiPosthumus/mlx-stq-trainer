@@ -504,3 +504,38 @@ def test_val_record_step0_and_ablations(tmp_path):
     assert list(p["nll_by_T"]) == [1, 2, 3]
     c = M.val_record(tr.m, rows, [1, 2, 3], 2.0, 0, True, 3)  # the control has no gates
     assert "nll_by_T_gates0" not in c and "loop_state_gain_by_T" not in c
+
+
+def test_check_row_validates_unmasked_loss_start_and_active_mask_token_nll(tmp_path):
+    for bad_ls in (0, -1, 10, 12):
+        with pytest.raises(ValueError):
+            S.check_row({"id": "bad", "input_ids": list(range(10)), "loss_start": bad_ls})
+    # Multi-turn masked row under prog_margin_w > 0 skips zero-mask tool chunks bit-identically
+    mrows = _multi_rows()
+    _, ret = _rows()
+    tr = _trainer(tmp_path, rows=(mrows, ret), prog_margin_w=0.2)
+    m = tr.m
+    r = mrows[0]
+    ids, ls = r["input_ids"], r["loss_start"]
+    m.passes = 1
+    (h,), (pre,) = m.final_states([r], tr.none, 2.0)
+    am = np.asarray(r["loss_mask"][ls:], bool)
+    full = LP.token_nll(m, h, pre, ids, ls, chunk=4)
+    masked = LP.token_nll(m, h, pre, ids, ls, chunk=4, active_mask=am)
+    assert np.array_equal(full[am], masked[am])
+    rec = tr.train_step()
+    assert np.isfinite(rec["grad_norm"])
+
+
+def test_atomic_checkpoint_save_replaces_partial_or_existing_step_dir(tmp_path):
+    tr = _trainer(tmp_path)
+    tr.train_step()
+    # Pre-seed a broken partial step-000001 dir (simulating crash mid-save)
+    partial = tr.out / "ckpt" / "step-000001"
+    partial.mkdir(parents=True)
+    (partial / "stale.tmp").write_text("incomplete")
+    saved = tr.save()
+    assert saved == partial and (saved / "state.json").is_file() and not (saved / "stale.tmp").exists()
+    # Saving again at the same step replaces cleanly without FileExistsError
+    saved2 = tr.save()
+    assert saved2 == partial and (saved2 / "state.json").is_file()
