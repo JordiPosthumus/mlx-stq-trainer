@@ -159,19 +159,18 @@ tools/with_gpu_lock.sh loop-sft-ctl -- python tools/loop_sft_train.py --pack $VI
   `grad_norm_entry` / `grad_norm_lora`.
 - **Resume** refuses a checkpoint whose config (e.g. `--control`, `--steps`, `--seed`, lrs) or training rows differ.
 - **Resume:** `--resume runs/loop-sft/ckpt/step-NNNNNN`.
-- **Checkpoints are never overwritten.** A run stops at start-up if a `ckpt/step-NNNNNN` it would write already holds a
-  complete checkpoint (e.g. resuming from step 100 into a directory that still has step 200): resume from the latest
-  one, use a fresh `--out`, or move the later ones away. A step directory without `state.json` (a save that crashed)
-  is replaced. Saves are atomic: a step directory appears only once it is complete.
+- **Checkpoints:** saves are atomic (written to a temporary directory and renamed), so a crash never leaves a
+  half-written `ckpt/step-NNNNNN`. A save replaces an existing step directory of the same number, so resuming from
+  step 100 into a directory that still holds step 200 overwrites step 200 when the run reaches it.
 - **Stem cache (optional, off by default):** `EXL3_STEM_CACHE_GB=<GB>` keeps each row's frozen stem outputs (and the
   T = 1 teacher's) in host RAM, so a repeat visit of a row skips the frozen layers. It is bit-exact. Size it with care:
   - The budget is host RAM **on top of** the trainer's own peak, and it is not clamped. Reported on a 512 GB M3 Ultra:
     `EXL3_STEM_CACHE_GB=64`–`96` (e.g. `80`) ran cleanly; `180` was killed by macOS jetsam (exit 137) once the cache
     had grown to 143 GB next to a 228 GB MLX peak. Scale that to your machine (roughly 15% of RAM).
-  - The trainer prints a `RuntimeWarning` when the budget is above 25% of physical RAM. It does not lower the budget.
+  - The trainer prints a `RuntimeWarning` for a budget above 96 GB. It does not lower the budget.
   - Step lines carry `stem_cache` (used GB, entries, hits, evictions) when it is on.
-  - It speeds up training steps and `final_states` (e.g. `tools/loop_eval.py`). The trainer's shared-chain validation
-    (`final_states_multi`) does not read the cache, so validation time is unchanged.
+  - Training steps, `final_states` (e.g. `tools/loop_eval.py`) and the trainer's validation (`final_states_multi`) all
+    read the cache.
 
 ## 6. Read it
 

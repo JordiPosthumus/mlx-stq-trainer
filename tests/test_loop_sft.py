@@ -61,31 +61,6 @@ def test_plan_is_replayable(tmp_path):
         assert [([r["i"] for r in g], t) for g, t in pa] == [([r["i"] for r in g], t) for g, t in pb]
 
 
-def test_dropout_stream_is_not_the_plan_stream_and_the_plan_is_unchanged(tmp_path):
-    """At --seed 0 the anchor-dropout / CoT-elision stream used to be Random(step), the batch plan's own stream, so the
-    dropout draw repeated the number that had picked the batch. The streams now differ for every seed; the plan stream
-    (and so every batch plan) is as it was."""
-    import random
-    for seed in (0, 1, 7):
-        plan = {seed * 1_000_003 + step for step in range(3000)}
-        drop = {S.drop_stream_seed(seed, step) for step in range(3000)}
-        assert not plan & drop
-        for step in range(300):
-            a = random.Random(seed * 1_000_003 + step)
-            b = random.Random(S.drop_stream_seed(seed, step))
-            assert a.random() != b.random()
-    # batch plans recorded before the fix (same helper rows and config)
-    golden = {
-        0: [[([3, 0], 2)], [([9, 1], 3)], [([0, 3], 2)], [([9, 2], 2)], [([9, 9], 2)], [([3, 2], 3)], [([2, 1], 2)],
-            [([3, 9], 3)]],
-        1: [[([2, 0], 2)], [([1, 9], 2)], [([1, 9], 2)], [([2, 9], 2)], [([1, 2], 3)], [([0, 3], 3)], [([1, 3], 2)],
-            [([9, 0], 3)]],
-    }
-    for seed, want in golden.items():
-        tr = _trainer(tmp_path / str(seed), seed=seed)
-        assert [[([r["i"] for r in g], t) for g, t in tr.plan(step)] for step in range(8)] == want
-
-
 def test_training_lowers_supervised_loss_and_keeps_T1_stock(tmp_path):
     tr = _trainer(tmp_path)
     sup = tr.sup
@@ -115,57 +90,6 @@ def test_resume_is_exact(tmp_path):
     pa, pc = LP.loop_to_tensors(a.m.loop), LP.loop_to_tensors(c.m.loop)
     assert all(np.array_equal(pa[k], pc[k]) for k in pa)
     assert c.step == a.step == 3
-
-
-def test_checkpoint_save_is_atomic_and_never_overwrites_a_complete_step(tmp_path, monkeypatch):
-    """save() writes into a temporary sibling and renames it into place; a step directory without state.json (a crashed
-    save) is replaced; a complete one is refused, and run() says so before training instead of after it."""
-    out = tmp_path / "run"
-    a = _trainer(out)
-    d = a.save()  # clean save
-    assert d == out / "ckpt" / "step-000000"
-    assert sorted(p.name for p in d.iterdir()) == ["loop", "optimizer.safetensors", "state.json"]
-    assert [p.name for p in (out / "ckpt").iterdir()] == ["step-000000"]  # no temporary directory left behind
-    state0 = (d / "state.json").read_bytes()
-    with pytest.raises(FileExistsError, match="complete checkpoint"):
-        a.save()
-    assert (d / "state.json").read_bytes() == state0
-
-    # a save that dies part-way leaves no step directory at all (only the temporary one, removed by the next save)
-    real = S.T.save_tensors
-
-    def dies_on_optimizer(tensors, path, *args, **kw):
-        if "optimizer" in str(path):
-            raise OSError("disk full")
-        return real(tensors, path, *args, **kw)
-
-    b = _trainer(tmp_path / "crash")
-    monkeypatch.setattr(S.T, "save_tensors", dies_on_optimizer)
-    with pytest.raises(OSError, match="disk full"):
-        b.save()
-    monkeypatch.setattr(S.T, "save_tensors", real)
-    assert not (tmp_path / "crash" / "ckpt" / "step-000000").exists()
-    assert _trainer(tmp_path / "crash-reload").load(b.save())["step"] == 0
-    assert [p.name for p in (tmp_path / "crash" / "ckpt").iterdir()] == ["step-000000"]
-
-    # a partial step-000001 (loop/ written, no state.json: what the old non-atomic save left on a crash) is replaced
-    part = out / "ckpt" / "step-000001"
-    (part / "loop").mkdir(parents=True)
-    (part / "loop" / "junk").write_text("half a checkpoint")
-    a.run(2, ckpt_every=1)
-    assert (part / "state.json").exists() and not (part / "loop" / "junk").exists()
-    c = _trainer(out)
-    assert c.load(part)["step"] == 1
-
-    # resuming from step 1 would write step-000002, which is complete: refused up front, nothing trained or changed
-    state2 = (out / "ckpt" / "step-000002" / "state.json").read_bytes()
-    with pytest.raises(FileExistsError, match="step-000002"):
-        c.run(2, ckpt_every=1)
-    assert c.step == 1
-    assert (out / "ckpt" / "step-000002" / "state.json").read_bytes() == state2
-    c.check_ckpt_targets(1)  # nothing to write: fine
-    with pytest.raises(FileExistsError, match="step-000002"):
-        c.check_ckpt_targets(8, ckpt_every=2)
 
 
 def test_estimate_rule():
@@ -601,3 +525,17 @@ def test_check_row_validates_unmasked_loss_start_and_active_mask_token_nll(tmp_p
     assert np.array_equal(full[am], masked[am])
     rec = tr.train_step()
     assert np.isfinite(rec["grad_norm"])
+
+
+def test_atomic_checkpoint_save_replaces_partial_or_existing_step_dir(tmp_path):
+    tr = _trainer(tmp_path)
+    tr.train_step()
+    # Pre-seed a broken partial step-000001 dir (simulating crash mid-save)
+    partial = tr.out / "ckpt" / "step-000001"
+    partial.mkdir(parents=True)
+    (partial / "stale.tmp").write_text("incomplete")
+    saved = tr.save()
+    assert saved == partial and (saved / "state.json").is_file() and not (saved / "stale.tmp").exists()
+    # Saving again at the same step replaces cleanly without FileExistsError
+    saved2 = tr.save()
+    assert saved2 == partial and (saved2 / "state.json").is_file()

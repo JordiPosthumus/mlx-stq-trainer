@@ -153,12 +153,6 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
-def val_due(step, val_every, until):
-    """Full validation runs every `val_every` steps and at the run's last step (`until`), so a run shorter than
-    `val_every`, or one whose length it does not divide, still logs a trained validation."""
-    return step % val_every == 0 or step == until
-
-
 def probe_rows(val, n):
     """n val rows spread evenly over the val list (the val file is stratified by source, in order), never by outcome."""
     if n <= 0 or not val:
@@ -287,13 +281,6 @@ def main(argv=None):
         (out / "timing.json").write_text(json.dumps(est, indent=1) + "\n")
         log({"event": "timing", **est})
         return
-    until = int(a.until_step) if int(a.until_step) > 0 else int(a.steps)
-    if until > int(a.steps):
-        raise SystemExit(f"--until-step {until} > --steps {a.steps}")
-    try:  # before the step-0 validation and any training: a checkpoint this run would write must not already exist
-        tr.check_ckpt_targets(until, a.ckpt_every)
-    except FileExistsError as e:
-        raise SystemExit(str(e)) from None
     probe = probe_rows(val, a.probe_val_rows) if a.probe_val_every > 0 else []
     long_edges = [int(x) for x in a.long_val_edges.split(",") if x.strip()]
     stock_t1_cache = {}
@@ -317,11 +304,14 @@ def main(argv=None):
                     d = tr.save({"power_stop": why})
                 log({"event": "power_stop", "step": tr.step, "reason": why, "ckpt": str(d)})
                 raise SystemExit(f"power stop: {why}")
-        if val and val_due(tr.step, a.val_every, until):
+        if val and (tr.step % a.val_every == 0 or tr.step == until):
             log(val_rec(tr.step))
         elif probe and tr.step % a.probe_val_every == 0:
             log(val_rec(tr.step, probe, "probe_val"))
 
+    until = int(a.until_step) if int(a.until_step) > 0 else int(a.steps)
+    if until > int(a.steps):
+        raise SystemExit(f"--until-step {until} > --steps {a.steps}")
     tr.run(until, ckpt_every=a.ckpt_every, on_step=on_step)
     log({"event": "end", "step": tr.step, "until": until, "total_steps": a.steps})
 

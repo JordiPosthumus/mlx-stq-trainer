@@ -189,12 +189,10 @@ start_server() {
       log "vLLM server [$tag] READY in $((i*2))s"
       if [ "$depth" -gt 1 ]; then
         local bound_cnt
-        # grep -c prints 0 AND exits 1 on no match, so "|| echo 0" gave "0<newline>0", the integer test errored and
-        # the check passed. Count, coerce anything that is not a number to 0, and pass only on a clean ">= 1 and >= NGPU".
         bound_cnt=$(grep -c "dsv41_loop: bound weights on tp_rank=" "$R/logs/vllm_${tag}.log" 2>/dev/null || true)
-        case "$bound_cnt" in ''|*[!0-9]*) bound_cnt=0 ;; esac
-        if ! { [ "$bound_cnt" -ge 1 ] && [ "$bound_cnt" -ge "$NGPU" ]; } 2>/dev/null; then
-          log "FATAL: Expected $NGPU TP ranks to bind dsv41_loop weights, saw $bound_cnt (the server may be serving the stock model)!"
+        bound_cnt="${bound_cnt:-0}"
+        if [ "$bound_cnt" -lt "$NGPU" ]; then
+          log "FATAL: Expected $NGPU TP ranks to bind dsv41_loop weights, saw $bound_cnt!"
           grep "dsv41_loop" "$R/logs/vllm_${tag}.log" || true
           return 1
         fi

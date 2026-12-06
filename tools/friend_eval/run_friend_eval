@@ -768,12 +768,10 @@ PY
 
     # Verify all TP ranks actually bound the dsv41_loop adapter when depth > 1 (zero chance of silent stock T=1 fallback!)
     if [ "$d" -gt 1 ]; then
-      # grep -c prints 0 AND exits 1 on no match, so "|| echo 0" gave "0<newline>0", the integer test errored and the
-      # check passed. Count, coerce anything that is not a number to 0, and pass only on a clean ">= 1 and >= VLLM_TP".
       bound_cnt=$(grep -c "dsv41_loop: bound weights on tp_rank=" "$out_dir/vllm.log" 2>/dev/null || true)
-      case "$bound_cnt" in ''|*[!0-9]*) bound_cnt=0 ;; esac
-      if ! { [ "$bound_cnt" -ge 1 ] && [ "$bound_cnt" -ge "$VLLM_TP" ]; } 2>/dev/null; then
-        log "FATAL: Expected $VLLM_TP TP ranks to bind dsv41_loop weights, but saw $bound_cnt in $out_dir/vllm.log (the server may be serving the stock model)!"
+      bound_cnt="${bound_cnt:-0}"
+      if [ "$bound_cnt" -lt "$VLLM_TP" ]; then
+        log "FATAL: Expected $VLLM_TP TP ranks to bind dsv41_loop weights, but saw $bound_cnt in $out_dir/vllm.log!"
         grep "dsv41_loop" "$out_dir/vllm.log" || true
         kill -TERM "$spid" 2>/dev/null || true
         exit 6

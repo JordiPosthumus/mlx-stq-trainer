@@ -225,20 +225,30 @@ def test_stem_cache_skips_frozen_layers_on_hit(monkeypatch):
     assert m.stem_cache_stats()["teacher_hits"] == 2
 
 
-def test_stem_cache_budget_warns_above_a_quarter_of_physical_ram(monkeypatch):
-    """No clamp, but an oversized budget is called out: 180 GB on a 512 GB machine warns, 80 GB and 0 (off) do not."""
-    import warnings
+def test_stem_cache_wired_to_final_states_multi_and_val_nll_multi():
+    """Shared-chain final_states_multi / val_nll_multi must reuse _stem_cache bit-identically with zero extra loads."""
+    rows = _rows(n=3, s=(20, 18, 22))
+    m_ref = _stem_model(core=(22, 23), passes=3)
+    m_c = _stem_model(core=(22, 23), passes=3)
+    loop = _open_loop(m_ref.new_loop(), seed=41)
+    m_ref.set_loop(loop)
+    m_c.set_loop(loop)
+    m_c.set_stem_cache_gb(1.0)
 
-    monkeypatch.setattr(LP, "_physical_ram_bytes", lambda: int(512e9))
-    with pytest.warns(RuntimeWarning, match="EXL3_STEM_CACHE_GB"):
-        LP.StemHostCache(180.0)
-    c = LP.StemHostCache(0.0)
-    with pytest.warns(RuntimeWarning, match="more than 25%"):
-        c.set_budget_gb(180.0)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        LP.StemHostCache(80.0).set_budget_gb(96.0)
-        LP.StemHostCache(0.0).set_budget_gb(0.0)
-        monkeypatch.setattr(LP, "_physical_ram_bytes", lambda: None)  # unreadable RAM: stay quiet
-        LP.StemHostCache(180.0)
+    loads = [0]
+    orig = m_c.load_row
 
+    def counted(e, n, comp=None):
+        loads[0] += 1
+        return orig(e, n, comp)
+
+    m_c.load_row = counted
+
+    ref = S.val_nll_multi(m_ref, rows, [1, 2, 3], 2.0, include_control_t1=True, include_anchor_t2=True)
+    fast1 = S.val_nll_multi(m_c, rows, [1, 2, 3], 2.0, include_control_t1=True, include_anchor_t2=True)
+    assert loads[0] == 3
+    fast2 = S.val_nll_multi(m_c, rows, [1, 2, 3], 2.0, include_control_t1=True, include_anchor_t2=True)
+    assert loads[0] == 3
+    assert m_c.stem_cache_stats()["hits"] >= 3 and m_c.stem_cache_stats()["teacher_hits"] >= 3
+    for k in (1, 2, 3, "control_t1", "anchor_t2"):
+        assert fast1[k] == ref[k] and fast2[k] == ref[k]

@@ -14,9 +14,7 @@ Arms (repeat --arm NAME=SPEC):
   loopanc:<ckpt dir>[@T]  the checkpoint with the looped state cut out but the entry's anchor adapter kept
                           (LP.anchor_only_loop: gs = 0, the mixer's state half = 0). loop0 also drops that adapter, so
                           loop vs loop0 credits the loop with adapter capacity; loop vs loopanc is the looped state's own
-                          contribution (review 2026-11-28). For a delta_rms_match checkpoint the anchor adapter's
-                          gm is zeroed too, as in the trainer's validation (rms_match would re-inflate it), so
-                          loopanc then equals loop0.
+                          contribution (review 2026-11-28)
   loopcd:<ckpt dir>@T:<omega>[:first|prev]
                           the loop arm at depth T (>= 2) with eval-only LoopCD-Hidden (LP.loop_cd) before the coda,
                           reference pass first or prev (default); omega 0 is the loop arm bit for bit
@@ -273,8 +271,8 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
                                      "(no entries)")
                 if arm["kind"] == "loop0":
                     model.set_loop(LP.zero_loop(loop))
-                else:  # as the trainer's validation (loop_sft.val_nll_multi): under delta_rms_match gm goes to 0 too
-                    model.set_loop(LP.anchor_only_loop(loop, delta_rms_match=bool(spec.delta_rms_match)))
+                else:
+                    model.set_loop(LP.anchor_only_loop(loop, delta_rms_match=bool(getattr(spec, "delta_rms_match", False))))
             model.passes = 1 if model.control else int(arm["T"] or spec.passes)
             if arm["kind"] == "loopcd" and model.passes < 2:
                 raise SystemExit(f"arm {arm['name']}: LoopCD needs a loop at T >= 2 (a --control checkpoint runs T = 1)")

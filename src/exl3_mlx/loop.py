@@ -649,6 +649,137 @@ def head_ce_kl(model, h, pre, ids, loss_start, *, ce_w, kl=None, stop=None, prog
     return dh, dpre, info
 
 
+def _sparse_kl_vec(lg, lse, idx, rlp):
+    """Per-position (K+1)-bucket sparse KL(p_teacher || q_student) with non-negative sum clamp."""
+    s_top = mx.take_along_axis(lg, idx, axis=-1) - lse[:, None]
+    p_top = mx.exp(rlp)
+    kl_top = mx.sum(p_top * (rlp - s_top), axis=-1)
+    p_tail = mx.maximum(1.0 - mx.sum(p_top, axis=-1), 1e-7)
+    q_tail = mx.maximum(1.0 - mx.minimum(mx.sum(mx.exp(s_top), axis=-1), 1.0 - 1e-7), 1e-7)
+    return mx.maximum(kl_top + p_tail * (mx.log(p_tail) - mx.log(q_tail)), 0.0)
+
+
+def token_kl_to_teacher(model, h, pre, positions, idx, lp, *, chunk=None, active_mask=None):
+    """Detached per-position sparse (K+1)-bucket KL(p_priv || q_student) (numpy float32 [n]) at `positions`
+    for OPSD + Dual Progressive Margin reference terms (`d=1` and `T-1`)."""
+    chunk = _head_chunk_default(chunk)
+    pos = np.asarray(positions, np.int32)
+    if pos.ndim != 1:
+        raise ValueError(f"positions must be 1-D, got shape {pos.shape}")
+    n = int(pos.shape[0])
+    if idx.ndim != 2 or lp.ndim != 2 or tuple(idx.shape) != tuple(lp.shape) or idx.shape[0] != n:
+        raise ValueError(f"idx {tuple(idx.shape)} and lp {tuple(lp.shape)} must be 2-D with leading dim {n}")
+    am = np.asarray(active_mask, bool) if active_mask is not None else None
+    if am is not None and am.shape != (n,):
+        raise ValueError(f"active_mask shape {am.shape} != ({n},)")
+    out = np.zeros(n, np.float32)
+    if n == 0:
+        return out
+    hidden = final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
+    if np.any(pos < 0) or np.any(pos >= hidden.shape[0]):
+        raise IndexError(f"positions out of bounds for sequence length {hidden.shape[0]}")
+    rows = hidden[mx.array(pos)]
+    for c0 in range(0, n, chunk):
+        c1 = min(n, c0 + chunk)
+        if am is not None and not np.any(am[c0:c1]):
+            continue
+        lg = _logits(rows[c0:c1], model.head)
+        lse = mx.logsumexp(lg, axis=-1)
+        kl_c = _sparse_kl_vec(lg, lse, idx[c0:c1], lp[c0:c1])
+        mx.eval(kl_c)
+        out[c0:c1] = np.array(kl_c, np.float32)
+    return out
+
+
+def head_opsd_kl(model, h, pre, positions, idx, lp, *, weights=None, prog=None, chunk=None):
+    """Chunked-head On-Policy Self-Distillation (OPSD) + Dual Progressive Margin objective:
+        L = sum_t w_t * ( D_T(t)
+                        + w_d1   * 1[D_ref(t) > min_ref1] * max(0, D_T(t) - sg(D_ref(t))  + m_d1)
+                        + w_prev * 1[D_prv(t) > min_ref2] * max(0, D_T(t) - sg(D_prv(t)) + m_prev) )
+    where D_T(t) = KL(p_priv(. | x, y*, y_<t) || q_T(. | x, y_<t)) is computed via sparse top-K + tail mass
+    on student-sampled rollout `positions`. Returns (dh, dpre, info) with zero full-vocab materialization."""
+    chunk = _head_chunk_default(chunk)
+    pos = np.asarray(positions, np.int32)
+    if pos.ndim != 1:
+        raise ValueError(f"positions must be 1-D, got shape {pos.shape}")
+    n = int(pos.shape[0])
+    if idx.ndim != 2 or lp.ndim != 2 or tuple(idx.shape) != tuple(lp.shape) or idx.shape[0] != n:
+        raise ValueError(f"idx {tuple(idx.shape)} and lp {tuple(lp.shape)} must be 2-D with leading dim {n}")
+    if n == 0:
+        return mx.zeros_like(h), mx.zeros_like(pre), {"kl_sum": 0.0, "kl_mean": 0.0, "prog_sum": 0.0, "kl": np.zeros(0, np.float32), "n": 0}
+    w_arr = np.full(n, 1.0 / n, np.float32) if weights is None else np.asarray(weights, np.float32)
+    if w_arr.shape != (n,):
+        raise ValueError(f"weights shape {w_arr.shape} != ({n},)")
+    if not np.all(np.isfinite(w_arr)) or np.any(w_arr < 0.0):
+        raise ValueError("weights must be finite and non-negative")
+    prog_w1 = float(prog.get("w_d1", prog.get("w", 0.0))) if prog else 0.0
+    prog_w2 = float(prog.get("w_prev", prog.get("w", 0.0))) if prog else 0.0
+    ref_kl = np.asarray(prog["ref_kl"], np.float32) if (prog and prog_w1 > 0.0 and prog.get("ref_kl") is not None) else None
+    prev_kl = np.asarray(prog["prev_kl"], np.float32) if (prog and prog_w2 > 0.0 and prog.get("prev_kl") is not None) else None
+    if ref_kl is not None and ref_kl.shape != (n,):
+        raise ValueError(f"prog['ref_kl'] shape {ref_kl.shape} != ({n},)")
+    if prev_kl is not None and prev_kl.shape != (n,):
+        raise ValueError(f"prog['prev_kl'] shape {prev_kl.shape} != ({n},)")
+    m_d1 = float(prog.get("m_d1", 0.05)) if prog else 0.0
+    m_prev = float(prog.get("m_prev", 0.025)) if prog else 0.0
+    min_ref1 = float(prog.get("min_ref1", max(0.05, m_d1 + 0.02))) if prog else 0.0
+    min_ref2 = float(prog.get("min_ref2", max(0.04, m_prev + 0.02))) if prog else 0.0
+
+    hidden = final_collapse(h, pre, model.norm, model.cfg["rms_norm_eps"])
+    if np.any(pos < 0) or np.any(pos >= hidden.shape[0]):
+        raise IndexError(f"positions out of bounds for sequence length {hidden.shape[0]}")
+    rows = hidden[mx.array(pos)]
+    parts = []
+    tot_kl, tot_prog = 0.0, 0.0
+    kl_out = np.zeros(n, np.float32)
+    for c0 in range(0, n, chunk):
+        c1 = min(n, c0 + chunk)
+        x = rows[c0:c1]
+        w_c = mx.array(w_arr[c0:c1])
+        idx_c = idx[c0:c1]
+        lp_c = lp[c0:c1]
+        ref_c = mx.array(ref_kl[c0:c1]) if ref_kl is not None else None
+        prev_c = mx.array(prev_kl[c0:c1]) if prev_kl is not None else None
+
+        def f(xx, w_c=w_c, idx_c=idx_c, lp_c=lp_c, ref_c=ref_c, prev_c=prev_c):
+            lg = _logits(xx, model.head)
+            lse = mx.logsumexp(lg, axis=-1)
+            kl_v = _sparse_kl_vec(lg, lse, idx_c, lp_c)
+            base = mx.sum(w_c * kl_v)
+            prgv = mx.array(0.0)
+            if ref_c is not None:
+                h1 = mx.where(ref_c > min_ref1, mx.maximum(kl_v - ref_c + m_d1, 0.0), 0.0)
+                prgv = prgv + prog_w1 * mx.sum(w_c * h1)
+            if prev_c is not None:
+                h2 = mx.where(prev_c > min_ref2, mx.maximum(kl_v - prev_c + m_prev, 0.0), 0.0)
+                prgv = prgv + prog_w2 * mx.sum(w_c * h2)
+            return base + prgv, base, prgv, kl_v
+
+        outs, (dx,) = mx.vjp(
+            lambda xx: list(f(xx)), [x],
+            [mx.array(1.0), mx.array(0.0), mx.array(0.0), mx.zeros((c1 - c0,))],
+        )
+        _, base_v, prg_v, kl_v = outs
+        mx.eval(dx, base_v, prg_v, kl_v)
+        parts.append(dx)
+        tot_kl += float(base_v.item())
+        tot_prog += float(prg_v.item())
+        kl_out[c0:c1] = np.array(kl_v, np.float32)
+
+    drows = mx.concatenate(parts, axis=0).astype(mx.float32)
+    dhidden = mx.zeros(hidden.shape, dtype=mx.float32).at[mx.array(pos)].add(drows).astype(hidden.dtype)
+    _, (dh, dpre) = mx.vjp(lambda a, b: final_collapse(a, b, model.norm, model.cfg["rms_norm_eps"]), [h, pre], [dhidden])
+    mx.eval(dh, dpre)
+    info = {
+        "kl_sum": tot_kl,
+        "kl_mean": float(np.mean(kl_out)),
+        "prog_sum": tot_prog,
+        "kl": kl_out,
+        "n": n,
+    }
+    return dh, dpre, info
+
+
 # ---------------------------------------------------------------------------------------------------------------- grads
 def _add(a, b):
     if a is None:
@@ -662,44 +793,20 @@ def _add(a, b):
 
 # ---------------------------------------------------------------------------------------------------------------- stem cache
 def _stem_cache_gb_default() -> float:
-    """EXL3_STEM_CACHE_GB: host-RAM budget of the stem cache in GB; unset or 0 = off (the default). There is no upper
-    clamp, only a warning above STEM_CACHE_WARN_FRAC of physical RAM: see docs/LOOP_SFT.md section 5 for sizing."""
     raw = os.environ.get("EXL3_STEM_CACHE_GB")
     if raw is None or not raw.strip():
         return 0.0
     val = float(raw)
-    if val < 0.0:
-        raise ValueError(f"EXL3_STEM_CACHE_GB must be >= 0, got {val}")
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"EXL3_STEM_CACHE_GB must be finite and >= 0, got {val}")
+    if val > 96.0:
+        warnings.warn(
+            f"EXL3_STEM_CACHE_GB={val:.1f} GB exceeds the 96 GB safe guideline on macOS Unified Memory "
+            "(budgets >=160 GB have triggered jetsam on 512 GB Macs; 64–96 GB is recommended).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return val
-
-
-STEM_CACHE_WARN_FRAC = 0.25  # of physical RAM; above this the budget draws a warning (there is no clamp)
-
-
-def _physical_ram_bytes() -> int | None:
-    """Physical RAM (or the cgroup limit when lower) in bytes, or None when it cannot be read."""
-    try:
-        ram = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
-    except (AttributeError, ValueError, OSError):
-        return None
-    if ram <= 0:
-        return None
-    lim = block._cgroup_limit_bytes()
-    return min(ram, lim) if lim else ram
-
-
-def _warn_stem_cache_budget(budget_gb: float):
-    """The stem cache is host RAM on top of the trainer's own peak. Reported on a 512 GB Mac: 64-96 GB ran cleanly,
-    180 GB tripped macOS jetsam (exit 137) once the cache had grown to 143 GB."""
-    ram = _physical_ram_bytes()
-    if ram is None or float(budget_gb) * 1e9 <= STEM_CACHE_WARN_FRAC * ram:
-        return
-    warnings.warn(
-        f"stem cache budget {float(budget_gb):g} GB is more than {STEM_CACHE_WARN_FRAC:.0%} of this machine's "
-        f"{ram / 1e9:.0f} GB of memory. The cache is host RAM on top of the trainer's own peak and is not clamped: "
-        "on a 512 GB Mac 64-96 GB ran cleanly and 180 GB was killed by jetsam. Lower EXL3_STEM_CACHE_GB "
-        f"(about {0.15 * ram / 1e9:.0f} GB here) if the run is killed for memory.",
-        RuntimeWarning, stacklevel=3)
 
 
 def _mx_to_host(x: mx.array):
@@ -731,8 +838,10 @@ class StemHostCache:
     Stores plain CPU numpy arrays (uint16 bit-views for bf16) so cached rows consume zero MLX/Metal GPU budget."""
 
     def __init__(self, budget_gb: float = 0.0):
-        self.budget_bytes = max(0, int(float(budget_gb) * 1e9))
-        _warn_stem_cache_budget(budget_gb)
+        gb = float(budget_gb)
+        if not math.isfinite(gb) or gb < 0.0:
+            raise ValueError(f"stem cache budget_gb must be finite and >= 0, got {budget_gb}")
+        self.budget_bytes = max(0, int(gb * 1e9))
         self._od: OrderedDict = OrderedDict()
         self._bytes = 0
         self.hits = 0
@@ -750,10 +859,10 @@ class StemHostCache:
         self._bytes = 0
 
     def set_budget_gb(self, budget_gb: float):
-        if float(budget_gb) < 0.0:
-            raise ValueError(f"stem cache budget_gb must be >= 0, got {budget_gb}")
-        self.budget_bytes = int(float(budget_gb) * 1e9)
-        _warn_stem_cache_budget(budget_gb)
+        gb = float(budget_gb)
+        if not math.isfinite(gb) or gb < 0.0:
+            raise ValueError(f"stem cache budget_gb must be finite and >= 0, got {budget_gb}")
+        self.budget_bytes = int(gb * 1e9)
         if self.budget_bytes <= 0:
             self.clear()
         else:
@@ -761,17 +870,12 @@ class StemHostCache:
 
     def _evict(self, protect=None):
         while self._bytes > self.budget_bytes and self._od:
-            evicted = False
-            for k in list(self._od):
-                if k == protect:
-                    continue
-                rec = self._od.pop(k)
-                self._bytes -= _stem_rec_bytes(rec)
-                self.evictions += 1
-                evicted = True
+            k = next((key for key in self._od if key != protect), None)
+            if k is None:
                 break
-            if not evicted:
-                break
+            rec = self._od.pop(k)
+            self._bytes -= _stem_rec_bytes(rec)
+            self.evictions += 1
 
     def get(self, key):
         rec = self._od.get(key)
@@ -799,9 +903,9 @@ class StemHostCache:
             return False
         add = _host_nbytes(teacher_h) + _host_nbytes(teacher_pre)
         cur = _stem_rec_bytes(rec)
-        if cur + add > self.budget_bytes:
-            return False
         old_add = _host_nbytes(rec.get("teacher_h")) + _host_nbytes(rec.get("teacher_pre"))
+        if cur - old_add + add > self.budget_bytes:
+            return False
         rec["teacher_h"] = teacher_h
         rec["teacher_pre"] = teacher_pre
         self._bytes += add - old_add
@@ -1295,7 +1399,7 @@ class LoopModel(T.Model):
         if need_loop and self.loop is None:
             raise ValueError("depths > 1 / ablations need set_loop(params)")
         drm = bool(self.spec.delta_rms_match)
-        hs, pres, state = self._load_rows(rows, self._comp_for(lora, scale))
+        comp = self._comp_for(lora, scale)
 
         def run_stack(layers, hs_in, pres_in, lora_map):
             h_cur, p_cur = hs_in, pres_in
@@ -1309,23 +1413,32 @@ class LoopModel(T.Model):
             cmap = self.loop["coda_lora"] if adapted else {}
             return run_stack(self.coda, hs_in, pres_in, cmap)
 
-        # 1. Shared prelude (layers < core_start)
-        hs, pres = run_stack(self.prelude, hs, pres, {})
-        anchor = (hs, pres)
-        sel0 = list(state["selected"])
+        # 1. Shared prelude (and pass-0 / teacher when stem host-RAM cache is enabled)
+        if self._can_use_stem_cache(comp):
+            state, anchor, sel0, s0, sel_p0, t_pair = self._resolve_stem_batch(
+                rows, scale, need_teacher=(1 in depths)
+            )
+        else:
+            hs, pres, state = self._load_rows(rows, comp)
+            hs, pres = run_stack(self.prelude, hs, pres, {})
+            anchor = (hs, pres)
+            sel0 = list(state["selected"])
+            s0 = sel_p0 = t_pair = None
 
         out = {}
         max_d = max(depths) if depths else 0
         need_s0 = max_d >= 1 or include_anchor_t2
-        s0 = None
         if need_s0:
             # Pass 0 (stock core, shared by T=1, T=2..max_d, and anchor_t2)
-            state["selected"] = list(sel0)
-            hs, pres = run_stack(self.core, anchor[0], anchor[1], {})
-            s0 = (hs, pres)
-            sel_p0 = list(state["selected"])
+            if s0 is None:
+                state["selected"] = list(sel0)
+                hs, pres = run_stack(self.core, anchor[0], anchor[1], {})
+                s0 = (hs, pres)
+                sel_p0 = list(state["selected"])
+            else:
+                hs, pres = s0
             if 1 in depths:
-                out[1] = run_coda(hs, pres, sel_p0, adapted=False)
+                out[1] = t_pair if t_pair is not None else run_coda(hs, pres, sel_p0, adapted=False)
             # Passes 1..max_d-1 (shared core_lora chain)
             for p in range(1, max_d):
                 q = self._q(p)

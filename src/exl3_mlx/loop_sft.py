@@ -35,7 +35,6 @@ import hashlib
 import json
 import math
 import random
-import shutil
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -107,17 +106,6 @@ def pass_groups(picks, rows_per_pass, pass_tokens=0):
         cur.append(r)
         n += t
     return groups + [cur] if cur else groups
-
-
-# The batch plan draws from random.Random(seed * 1_000_003 + step); the anchor-dropout / CoT-elision draws need their
-# own stream. A different multiplier alone is not enough: at seed 0 both reduce to Random(step). The offset is half the
-# gap between the multipliers, so the two integers differ for every seed at every pair of steps < 500,015 apart.
-_DROP_STREAM_OFFSET = 500_015
-
-
-def drop_stream_seed(seed, step):
-    """Seed of the anchor-dropout / CoT-elision stream for optimizer step `step` (never the plan stream's)."""
-    return int(seed) * 2_000_033 + int(step) + _DROP_STREAM_OFFSET
 
 
 def sample_depth(rng, max_train_passes, t2_prob):
@@ -533,7 +521,7 @@ class LoopSFT:
         cfg, m = self.cfg, self.m
         t0 = time.perf_counter()
         lora_frozen = bool(cfg.freeze_lora_steps > 0 and self.step < cfg.freeze_lora_steps and not cfg.control)
-        drop_rng = random.Random(drop_stream_seed(cfg.seed, self.step))
+        drop_rng = random.Random(cfg.seed * 2_000_033 + self.step + 0x9E3779B9)
         acc, metrics, depths, carries, elides = None, [], [], [], []
         for rows, depth in self.plan(self.step):
             m.passes = depth
@@ -657,44 +645,32 @@ class LoopSFT:
         return rec
 
     # ---- checkpoints
-    def _ckpt_dir(self, step):
-        return self.out / "ckpt" / f"step-{int(step):06d}"
-
-    def check_ckpt_targets(self, until, ckpt_every=100):
-        """Fail before training, not hours later at the save, when run(until, ckpt_every=...) would write a step
-        directory that already holds a complete checkpoint (a state.json). A directory without state.json is what a
-        crashed save leaves; save() replaces it."""
-        steps = [s for s in range(self.step + 1, int(until) + 1) if s % int(ckpt_every) == 0 or s == int(until)]
-        taken = [self._ckpt_dir(s).name for s in steps if (self._ckpt_dir(s) / "state.json").exists()]
-        if taken:
-            raise FileExistsError(
-                f"{self.out / 'ckpt'} already holds complete checkpoint(s) this run would write (from step {self.step} "
-                f"to {int(until)}, every {int(ckpt_every)}): {', '.join(taken)}. They are not overwritten. Resume from "
-                "the latest of them, use a fresh --out, or move them away first.")
-
     def save(self, extra=None):
-        """Write ckpt/step-NNNNNN atomically: everything goes into a temporary sibling directory that is renamed into
-        place once state.json (the last file) is written, so a crash never leaves a half-written step-NNNNNN. An
-        existing step-NNNNNN without state.json (a crashed save from before this, or a copy cut short) is replaced; a
-        complete one is never overwritten."""
-        d = self._ckpt_dir(self.step)
-        if (d / "state.json").exists():
-            raise FileExistsError(f"{d} already holds a complete checkpoint; it is not overwritten")
-        tmp = d.with_name(f".{d.name}.saving")
-        if tmp.exists():  # left by a save that crashed
+        import os
+        import shutil
+
+        ckpt_root = self.out / "ckpt"
+        ckpt_root.mkdir(parents=True, exist_ok=True)
+        d = ckpt_root / f"step-{self.step:06d}"
+        tmp = ckpt_root / f".step-{self.step:06d}.tmp.{os.getpid()}"
+        if tmp.exists():
             shutil.rmtree(tmp)
-        tmp.mkdir(parents=True)
-        LP.save_loop(tmp / "loop", self.m.spec, self.m.loop, training={"step": self.step, "cfg": asdict(self.cfg)})
-        opt_t = {f"m.{k}": v for k, v in self.opt["m"].items()} | {f"v.{k}": v for k, v in self.opt["v"].items()}
-        osha = T.save_tensors(opt_t, tmp / "optimizer.safetensors")
-        (tmp / "state.json").write_text(json.dumps({"step": self.step, "adam_t": self.opt["t"],
-                                                    "entry_steps": {str(q): int(v)
-                                                                    for q, v in self.entry_steps.items()},
-                                                    "optimizer_sha256": osha, "cfg": asdict(self.cfg),
-                                                    "rows_digest": self.rows_digest, **(extra or {})}, indent=1) + "\n")
-        if d.exists():  # incomplete (no state.json): replace it
-            shutil.rmtree(d)
-        tmp.rename(d)
+        tmp.mkdir(parents=True, exist_ok=False)
+        try:
+            LP.save_loop(tmp / "loop", self.m.spec, self.m.loop, training={"step": self.step, "cfg": asdict(self.cfg)})
+            opt_t = {f"m.{k}": v for k, v in self.opt["m"].items()} | {f"v.{k}": v for k, v in self.opt["v"].items()}
+            osha = T.save_tensors(opt_t, tmp / "optimizer.safetensors")
+            (tmp / "state.json").write_text(json.dumps({"step": self.step, "adam_t": self.opt["t"],
+                                                        "entry_steps": {str(q): int(v) for q, v in self.entry_steps.items()},
+                                                        "optimizer_sha256": osha, "cfg": asdict(self.cfg),
+                                                        "rows_digest": self.rows_digest, **(extra or {})}, indent=1) + "\n")
+            if d.exists():
+                shutil.rmtree(d)
+            tmp.rename(d)
+        except Exception:
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+            raise
         return d
 
     def load(self, ckpt):
@@ -725,7 +701,6 @@ class LoopSFT:
         return st
 
     def run(self, until, *, ckpt_every=100, on_step=None):
-        self.check_ckpt_targets(until, ckpt_every)
         while self.step < until:
             rec = self.train_step()
             self.log(rec)
