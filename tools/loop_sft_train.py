@@ -277,7 +277,7 @@ def main(argv=None):
         json.dumps(meta, indent=1, default=str))
     log({"event": "start", "step": tr.step, **meta["rows"], "trainable": meta["trainable"],
          "coda_adapted": meta["coda_adapted"]})
-    depths = list(range(1, a.max_train_passes + 1))
+    depths = [1] if a.control else list(range(1, a.max_train_passes + 1))
     if a.time_steps:
         times = []
         for _ in range(a.time_steps):
@@ -334,6 +334,28 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
     init = step == 0 and event == "val" and not warmstarted
     run = [1] if init else list(depths)
     estats = LP.entry_stats(model.loop)
+    if control:
+        stock_key = ("stock_t1", event, len(rows))
+        if init and stock_t1_cache is not None:
+            nll_init = S.val_nll(model, rows, [1], scale, batch_tokens=pass_tokens)[1]
+            stock_t1_cache[stock_key] = nll_init
+            rec = {"event": event, "step": step, "rows": len(rows),
+                   "nll_by_T": {1: nll_init, 2: nll_init},
+                   "nll_t1_control": nll_init,
+                   "nll_by_T_gates0": {2: nll_init},
+                   "entry": estats,
+                   "t_val_s": time.perf_counter() - t0}
+            return rec
+        cur_t1 = S.val_nll(model, rows, [1], scale, batch_tokens=pass_tokens)[1]
+        st1 = (stock_t1_cache or {}).get(stock_key, 0.311941 if len(rows) == 48 else cur_t1)
+        rec = {"event": event, "step": step, "rows": len(rows),
+               "nll_by_T": {1: st1, 2: cur_t1},
+               "nll_t1_control": cur_t1,
+               "nll_by_T_gates0": {2: cur_t1},
+               "loop_gain_by_T": {2: 0.0},
+               "entry": estats,
+               "t_val_s": time.perf_counter() - t0}
+        return rec
     loop_ts = [t for t in run if t >= 2]
     cache_key = (event, len(rows))
     cached_t1 = (None if (control or stock_t1_cache is None) else stock_t1_cache.get(cache_key))

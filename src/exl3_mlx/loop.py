@@ -829,7 +829,7 @@ class LoopModel(T.Model):
         return self._stem_cache.stats()
 
     def _can_use_stem_cache(self, comp) -> bool:
-        return bool(self.stem and (not self.control) and comp is None and self._stem_cache.enabled)
+        return bool(self.stem and comp is None and self._stem_cache.enabled)
 
     @classmethod
     def from_parts(cls, spec, *, cfg, layers, weights, head, norm, load_row, boundary=20, spec_layers=(),
@@ -1049,11 +1049,16 @@ class LoopModel(T.Model):
         cd_ref = None
         if stem_precomputed is not None:
             anchor, sel0, s0, sel_p0 = stem_precomputed
-            hs, pres = s0
-            state["selected"] = list(sel_p0)
-            start_p = 1
-            if cd_at == 0:
-                cd_ref = hs
+            if self.control:
+                hs, pres = anchor
+                state["selected"] = list(sel0)
+                start_p = 0
+            else:
+                hs, pres = s0
+                state["selected"] = list(sel_p0)
+                start_p = 1
+                if cd_at == 0:
+                    cd_ref = hs
         else:
             for L in self.prelude:
                 hs, pres = run(L, 0, "prelude", hs, pres)
@@ -1221,7 +1226,7 @@ class LoopModel(T.Model):
         """Forward-only (h_last, pre_last) per row, layer-major (the eval scorer's entry point)."""
         comp = self._comp_for(lora, scale)
         if self._can_use_stem_cache(comp):
-            need_t = self.passes == 1
+            need_t = (self.passes == 1) and (not self.control)
             state, anchor, sel0, s0, sel_p0, t_pair = self._resolve_stem_batch(rows, scale, need_teacher=need_t)
             if need_t:
                 return t_pair
