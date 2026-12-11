@@ -314,8 +314,10 @@ def main(argv=None):
                 raise SystemExit(f"power stop: {why}")
         if val and tr.step % a.val_every == 0:
             log(val_rec(tr.step))
+            mx.clear_cache()
         elif probe and tr.step % a.probe_val_every == 0:
             log(val_rec(tr.step, probe, "probe_val"))
+            mx.clear_cache()
 
     until = int(a.until_step) if int(a.until_step) > 0 else int(a.steps)
     if until > int(a.steps):
